@@ -19,14 +19,12 @@ Prism-T 采用「Go 控制平面 + Python 算子平面」双进程本地架构�
 | prism-t-engine (Python, FastAPI, stateless)                       |
 |  - /health                                                        |
 |  - /v1/check_seam       (Webtoon boundary continuity test)        |
-|  - /v1/detect_layout    (CTD + OCR geometry + bubble topology)    |
-|  - /v1/restore_page     (Z0 clean-plate + Z2 occluders + style)   |
-|  - /v1/analyze          (Combined layout + restoration)           |
+|  - /v1/analyze         (layout detection and layer restoration)  |
 |  - /v1/render           (SDF Knuth-Plass typeset + Z0/Z1/Z2 comp) |
 +-------------------------------------------------------------------+
 ```
 
-- **两阶段流水线重叠**：翻译单页时，`prismtd` 先调用 `/v1/detect_layout` 获取版面与节点框，随后并行发起 `/v1/restore_page`（GPU 去字修复）与远端 LLM 视觉翻译，将 GPU 修复耗时隐藏在网络等待中。
+- **两阶段闭环流水线**：翻译单页时，`prismtd` 先调用 `/v1/analyze?stage=layout` 获取版面与节点框，随后并行发起 `/v1/analyze?stage=restore`（仅传 `layout_token` 复用缓存视觉状态，命中淘汰仅在 `410 Gone` 时回传原图重试）与远端 LLM 视觉翻译；若被叙事拒绝的非文字框与相邻保留节点发生空间重叠，自动触发带 `ExcludeNodeIDs` 的增量去污重修；排版阶段若字号退化超限（`< 0.72 * source_font_size_px`），触发锁定原文的闭环二次压缩重排并在渲染缓存未失效节点上复用既有 `Z1` 图层。
 - **毫秒级局部重排**：用户在 Web Studio 修改译文、字号或位置时，仅调用 `/v1/render` 复用缓存的 `clean_z0`、`z2_occluder_mask` 与 `shading_map`，不重复执行 OCR 与去字修复。
 
 ## 2. Comic DOM 与三层可逆合成
@@ -58,12 +56,11 @@ Prism-T 采用「Go 控制平面 + Python 算子平面」双进程本地架构�
 - **Weickert 各向异性扩散 / 双调和方程 / 局部掩膜 LaMa**：在复杂画作上通过隐藏可观测背景环的交叉验证误差择优，仅写回实测掩膜支持。
 
 ### 3.4 4D 光学解混与 SDF 排版
-- **半透明涂层反演**：沿笔画内外边界对做协方差线性回归求解不透明度与前景墨色。
-- **`Z2` 前景穿字提取**：结合外背景中位/75 分位异质性检验（避免双区背景误判）、颜色段外偏离度与神经文本概率否决，防止将原文残影误提为 `Z2` 盖回新译文。
-- **气泡 SDF 动态规划与墨量守恒**：计算气泡内腔欧氏 SDF 与不可达极点，以广义 Knuth-Plass 动态规划折行，内置 JIS X 4051 / GB/T 15834 避头尾禁则与 Brent 根求解描边/字重守恒。
+- **4D 光学解混与 `Z2` 延拓羽化**：在 sRGB / 线性光双域自适应反演半透明涂层不透明度与前景墨色，利用异质局部条带连通性与外围 1px 软抗锯齿羽化提取 `Z2` 前景遮挡层，并在重排文字超出原掩膜时按连通色容差安全延拓 `Z2`（同时在所有未改写像素严格守恒 `L_inf == 0`）；SFX 采样以 2D 调和扩展保留真实渐变场纹理。
+- **气泡测地线 SDF 与无锁多线程排版**：利用彩色分格暗谷补偿切分彩漫分格；对连体多叶气泡在内腔执行规范化测地线 Voronoi 归属划分；对倾斜封闭气泡按主轴旋转对齐求解后逆变换回贴，并对 `1..3` 行弯曲表面支持紧凑裁切 TPS 形变；引擎层使用线程局域 `FT_Face` 与纯数值度量缓存消除渲染锁竞争；修复验证除逐像素 MSE 与 Scharr 梯度差外，并入白化梯度能量守恒约束防止过度模糊。
 
-## 4. 叙事编译与并发流式编排
+## 4. 叙事编译与并发因果流式编排
 
-- **严格输出契约**：使用 Chat Completions SSE 流配合 `response_format.type=json_schema`，按节点 ID 键控输出 `target_segments`，校验数字串、伏字符号串与分段拼接一致性，并对瞬时网络/限流错误做有限次指数退避重试。
-- **语义上下文增强**：注入滑动章节上下文（`preceding_chapter_context`）、64 维外观聚类角色人设、称谓关系图、作品术语表与跨节点分句续接拓扑提示；支持可选轻量推理档位与整页二审复核。
-- **恒定内存流式续译**：`TranslatePageStream` 支持 `PRISM_T_CONCURRENCY` 多路并发工作池与每页完成回调（`OnPageDone`），在百万像素级长篇目录翻译中保持恒定内存占用与断点续译。
+- **SQLite 读写分离与内容寻址去重**：写入连接池限定单连接 `_txlock=immediate` 事务锁，读连接池以多连接 `query_only(1)` 并发服务；所有重型 Base64 掩膜通过独立 `patch_blobs` 表以全长 `blake3` 摘要去重脱水存储，并维护归一化 `page_dialogue_turns` 索引实现毫秒级近期滑动窗口与跨话情景记忆召回，结合严格紧阈值角色重识别与单对假名/译名术语自举回写。
+- **严格输出契约与反馈压缩**：使用 Chat Completions SSE 流配合 `response_format.type=json_schema`，按节点 ID 键控输出 `target_segments`，校验数字串、伏字符号串与分段拼接一致性；提供 `CompressShrunkNodes` 锁定 `source_text` 专攻排版超限节点二次精简。
+- **三段式因果流式管线**：`TranslatePageStream` 解耦为「Stage A 序贯条漫跨缝聚合（`/v1/check_seam`） -> Stage B 有界并发 `/v1/analyze?stage=layout` + `/v1/analyze?stage=restore` 视觉工人池 -> Stage C 严格按单元因果序串行执行 `CompilePageTranslations`、重叠去污、`/v1/render`、压缩重排、无损重切与即时持久化」，兼具高并发吞吐与跨页对话/术语连续性。

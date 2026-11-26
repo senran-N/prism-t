@@ -5,17 +5,23 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/zeebo/blake3"
 	_ "modernc.org/sqlite"
 
 	"prism-t/internal/archive"
@@ -24,9 +30,13 @@ import (
 
 const SchemaVersion = 1
 
+const blobRefPrefix = "@blob:"
+
 type Store struct {
-	db        *sql.DB
-	speakerMu sync.Mutex
+	db          *sql.DB
+	readDB      *sql.DB
+	speakerMu   sync.Mutex
+	syncedWorks sync.Map
 }
 
 type Work struct {
@@ -106,6 +116,20 @@ type PageRecord struct {
 	CompositePNG []byte
 }
 
+func (p PageRecord) HasExportableComposite() bool {
+	if len(p.CompositePNG) == 0 {
+		return false
+	}
+	switch p.Summary.Status {
+	case "translated", "reviewed":
+		return true
+	case "analyzed":
+		return p.DOM.TranslationProgress == nil && p.DOM.RecognitionProgress == nil
+	default:
+		return false
+	}
+}
+
 type Stats struct {
 	Works        int `json:"works"`
 	Pages        int `json:"pages"`
@@ -115,25 +139,71 @@ type Stats struct {
 }
 
 func Open(dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir db dir: %w", err)
+	isMem := dbPath == ":memory:" || strings.Contains(dbPath, ":memory:") || strings.Contains(dbPath, "mode=memory")
+	if !isMem {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("mkdir db dir: %w", err)
+		}
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+	var dsn string
+	if isMem {
+		dsn = dbPath
+		if !strings.HasPrefix(dsn, "file:") {
+			dsn = "file:" + dsn
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	} else {
+		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate", filepath.ToSlash(dbPath))
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, readDB: db}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if !isMem {
+		readDSN := fmt.Sprintf("file:%s?_pragma=query_only(1)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+		readDB, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite read pool: %w", err)
+		}
+		maxReadConns := runtime.NumCPU()
+		if maxReadConns < 4 {
+			maxReadConns = 4
+		}
+		readDB.SetMaxOpenConns(maxReadConns)
+		if err := readDB.Ping(); err != nil {
+			_ = readDB.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("ping sqlite read pool: %w", err)
+		}
+		s.readDB = readDB
 	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
-	return s.db.Close()
+	var errs []error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Store) migrate() error {
@@ -170,6 +240,35 @@ func (s *Store) migrate() error {
 		updated_at TEXT NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_pages_work_chap ON pages(work_id, chapter_title, page_index);
+
+	CREATE TABLE IF NOT EXISTS patch_blobs (
+		hash TEXT PRIMARY KEY,
+		data BLOB NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS page_dialogue_turns (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+		work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+		chapter_title TEXT NOT NULL,
+		page_index INTEGER NOT NULL,
+		reading_order INTEGER NOT NULL,
+		track TEXT NOT NULL,
+		speaker_cluster_id TEXT NOT NULL DEFAULT '',
+		source_text TEXT NOT NULL,
+		target_text TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_turns_work_chap_page ON page_dialogue_turns(work_id, chapter_title, page_index, reading_order);
+	CREATE INDEX IF NOT EXISTS idx_turns_work_spk ON page_dialogue_turns(work_id, speaker_cluster_id, page_index);
+	CREATE INDEX IF NOT EXISTS idx_turns_page ON page_dialogue_turns(page_id);
+
+	CREATE TABLE IF NOT EXISTS page_name_spellings (
+		page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+		target_lang TEXT NOT NULL COLLATE NOCASE,
+		source_name TEXT NOT NULL,
+		target_name TEXT NOT NULL,
+		PRIMARY KEY(page_id, source_name, target_name)
+	);
 
 	CREATE TABLE IF NOT EXISTS characters (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,11 +363,11 @@ func (s *Store) EnsureWork(ctx context.Context, title, sourceLang, targetLang, p
 }
 
 func (s *Store) GetWork(ctx context.Context, workID int64) (Work, error) {
-	return scanWork(s.db.QueryRowContext(ctx, `SELECT `+workSelectCols+` FROM works w WHERE w.id = ?`, workID))
+	return scanWork(s.readDB.QueryRowContext(ctx, `SELECT `+workSelectCols+` FROM works w WHERE w.id = ?`, workID))
 }
 
 func (s *Store) ListWorks(ctx context.Context) ([]Work, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+workSelectCols+` FROM works w ORDER BY w.id DESC`)
+	rows, err := s.readDB.QueryContext(ctx, `SELECT `+workSelectCols+` FROM works w ORDER BY w.id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -309,22 +408,26 @@ func (s *Store) DeleteWork(ctx context.Context, workID int64) error {
 	if n == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	s.syncedWorks.Delete(workID)
+	return s.pruneOrphanPatchBlobs(ctx)
 }
 
 func (s *Store) DeletePage(ctx context.Context, pageID int64) (int64, error) {
 	var workID int64
-	if err := s.db.QueryRowContext(ctx, `SELECT work_id FROM pages WHERE id = ?`, pageID).Scan(&workID); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT work_id FROM pages WHERE id = ?`, pageID).Scan(&workID); err != nil {
 		return 0, err
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM pages WHERE id = ?`, pageID); err != nil {
+		return 0, err
+	}
+	if err := s.pruneOrphanPatchBlobs(ctx); err != nil {
 		return 0, err
 	}
 	return workID, nil
 }
 
 func (s *Store) ListComicSources(ctx context.Context) ([]ComicSource, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, name, kind, base_url, headers_json, default_profile, created_at
 		FROM comic_sources ORDER BY id DESC
 	`)
@@ -402,6 +505,281 @@ func computeNeedsReview(pageDOM dom.PageDOM, status string) int {
 	return 0
 }
 
+type patchBlobEntry struct {
+	hash string
+	data []byte
+}
+
+func patchLayerFieldPtrs(p *dom.PatchLayers) []*string {
+	return []*string{
+		&p.CleanZ0PNGB64,
+		&p.StrokeAlphaPNGB64,
+		&p.SourceObservedInkPNGB64,
+		&p.SourceDomainPNGB64,
+		&p.LetteringDomainPNGB64,
+		&p.RefinedStrokePNGB64,
+		&p.InpaintUnknownPNGB64,
+		&p.InferredBackgroundPNGB64,
+		&p.BoundaryOpacityPNGB64,
+		&p.Z2OccluderMaskB64,
+		&p.ShadingMapPNGB64,
+		&p.ExemplarPatchPNGB64,
+		&p.RenderedZ1PNGB64,
+		&p.RenderedZ2ExtensionB64,
+	}
+}
+
+func dehydratePageDOM(pageDOM dom.PageDOM) (dom.PageDOM, []patchBlobEntry) {
+	if len(pageDOM.Nodes) == 0 {
+		return pageDOM, nil
+	}
+	slim := pageDOM
+	slim.Nodes = make([]dom.TextNode, len(pageDOM.Nodes))
+	copy(slim.Nodes, pageDOM.Nodes)
+
+	seen := make(map[string]bool)
+	var blobs []patchBlobEntry
+	for i := range slim.Nodes {
+		for _, fp := range patchLayerFieldPtrs(&slim.Nodes[i].Patches) {
+			val := *fp
+			if len(val) < 64 || strings.HasPrefix(val, blobRefPrefix) {
+				continue
+			}
+			raw, err := base64.StdEncoding.DecodeString(val)
+			if err != nil || len(raw) == 0 || base64.StdEncoding.EncodeToString(raw) != val {
+				continue
+			}
+			sum := blake3.Sum256(raw)
+			h := hex.EncodeToString(sum[:])
+			if !seen[h] {
+				seen[h] = true
+				blobs = append(blobs, patchBlobEntry{hash: h, data: raw})
+			}
+			*fp = blobRefPrefix + h
+		}
+	}
+	return slim, blobs
+}
+
+func (s *Store) hydratePageDOM(ctx context.Context, pageDOM *dom.PageDOM) error {
+	if pageDOM == nil || len(pageDOM.Nodes) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var hashes []string
+	for i := range pageDOM.Nodes {
+		for _, fp := range patchLayerFieldPtrs(&pageDOM.Nodes[i].Patches) {
+			if strings.HasPrefix(*fp, blobRefPrefix) {
+				h := strings.TrimPrefix(*fp, blobRefPrefix)
+				if h != "" && !seen[h] {
+					seen[h] = true
+					hashes = append(hashes, h)
+				}
+			}
+		}
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+
+	b64ByHash := make(map[string]string, len(hashes))
+	const chunkSize = 200
+	for start := 0; start < len(hashes); start += chunkSize {
+		end := start + chunkSize
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		chunk := hashes[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		rows, err := s.readDB.QueryContext(ctx, `SELECT hash, data FROM patch_blobs WHERE hash IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return fmt.Errorf("query patch_blobs: %w", err)
+		}
+		for rows.Next() {
+			var h string
+			var raw []byte
+			if scanErr := rows.Scan(&h, &raw); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			b64ByHash[h] = base64.StdEncoding.EncodeToString(raw)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+
+	for i := range pageDOM.Nodes {
+		for _, fp := range patchLayerFieldPtrs(&pageDOM.Nodes[i].Patches) {
+			if strings.HasPrefix(*fp, blobRefPrefix) {
+				h := strings.TrimPrefix(*fp, blobRefPrefix)
+				b64, ok := b64ByHash[h]
+				if !ok {
+					return fmt.Errorf("missing patch blob %q", h)
+				}
+				*fp = b64
+			}
+		}
+	}
+	return nil
+}
+
+func insertPatchBlobsTx(ctx context.Context, tx *sql.Tx, blobs []patchBlobEntry) error {
+	if len(blobs) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO patch_blobs(hash, data) VALUES(?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, b := range blobs {
+		if _, err := stmt.ExecContext(ctx, b.hash, b.data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncPageDialogueTurnsTx(ctx context.Context, tx *sql.Tx, pageID, workID int64, chapterTitle string, pageIndex int, pageDOM dom.PageDOM) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM page_name_spellings WHERE page_id = ?`, pageID); err != nil {
+		return err
+	}
+	if pageDOM.TargetLang != "" {
+		for _, name := range dom.PrintedNames(pageDOM.Nodes, pageDOM.NameBindings) {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO page_name_spellings(page_id,target_lang,source_name,target_name) VALUES(?,?,?,?)`, pageID, pageDOM.TargetLang, name.Source, name.Target); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM page_dialogue_turns WHERE page_id = ?`, pageID); err != nil {
+		return err
+	}
+	if len(pageDOM.Nodes) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(pageDOM.Nodes))
+	for i, n := range pageDOM.Nodes {
+		if n.Track == "primary" && n.SourceText != "" && n.TargetText != "" {
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	sort.SliceStable(indices, func(a, b int) bool {
+		return pageDOM.Nodes[indices[a]].ReadingOrder < pageDOM.Nodes[indices[b]].ReadingOrder
+	})
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO page_dialogue_turns(
+			page_id, work_id, chapter_title, page_index, reading_order,
+			track, speaker_cluster_id, source_text, target_text
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, idx := range indices {
+		n := pageDOM.Nodes[idx]
+		if _, err := stmt.ExecContext(ctx, pageID, workID, chapterTitle, pageIndex, n.ReadingOrder, n.Track, n.SpeakerClusterID, n.SourceText, n.TargetText); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) pruneOrphanPatchBlobs(ctx context.Context) error {
+	var pageCount int
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&pageCount); err != nil {
+		return err
+	}
+	if pageCount == 0 {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM patch_blobs`)
+		return err
+	}
+	rows, err := s.readDB.QueryContext(ctx, `SELECT dom_json FROM pages`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	live := make(map[string]bool)
+	type slimPatchDOM struct {
+		Nodes []struct {
+			Patches dom.PatchLayers `json:"patches"`
+		} `json:"nodes"`
+	}
+	for rows.Next() {
+		var domStr string
+		if err := rows.Scan(&domStr); err != nil {
+			return err
+		}
+		if !strings.Contains(domStr, blobRefPrefix) {
+			continue
+		}
+		var sd slimPatchDOM
+		if err := json.Unmarshal([]byte(domStr), &sd); err != nil {
+			continue
+		}
+		for i := range sd.Nodes {
+			for _, fp := range patchLayerFieldPtrs(&sd.Nodes[i].Patches) {
+				if strings.HasPrefix(*fp, blobRefPrefix) {
+					live[strings.TrimPrefix(*fp, blobRefPrefix)] = true
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	blobRows, err := s.readDB.QueryContext(ctx, `SELECT hash FROM patch_blobs`)
+	if err != nil {
+		return err
+	}
+	defer blobRows.Close()
+	var dead []string
+	for blobRows.Next() {
+		var h string
+		if err := blobRows.Scan(&h); err != nil {
+			return err
+		}
+		if !live[h] {
+			dead = append(dead, h)
+		}
+	}
+	if err := blobRows.Err(); err != nil {
+		return err
+	}
+	if len(dead) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM patch_blobs WHERE hash = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, h := range dead {
+		if _, err := stmt.ExecContext(ctx, h); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) SavePage(
 	ctx context.Context,
 	workID int64,
@@ -414,21 +792,33 @@ func (s *Store) SavePage(
 	compositePNG []byte,
 	status string,
 ) (int64, error) {
-	domBytes, err := json.Marshal(pageDOM)
+	slimDOM, blobs := dehydratePageDOM(pageDOM)
+	domBytes, err := json.Marshal(slimDOM)
 	if err != nil {
 		return 0, fmt.Errorf("marshal PageDOM: %w", err)
 	}
 	needsRev := computeNeedsReview(pageDOM, status)
 	now := time.Now().UTC().Format(time.RFC3339)
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
+		return 0, err
+	}
+
 	// Upsert if (work_id, chapter_title, filename) already exists
 	var existingID int64
-	qErr := s.db.QueryRowContext(ctx, `
+	qErr := tx.QueryRowContext(ctx, `
 		SELECT id FROM pages WHERE work_id = ? AND chapter_title = ? AND filename = ?
 	`, workID, chapterTitle, filename).Scan(&existingID)
 
+	var pageID int64
 	if qErr == nil && existingID > 0 {
-		_, err = s.db.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			UPDATE pages SET
 				page_index = ?, blake3_hash = ?, width = ?, height = ?, format_profile = ?,
 				status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
@@ -437,22 +827,36 @@ func (s *Store) SavePage(
 		`, pageIndex, blake3Hash, pageDOM.Width, pageDOM.Height, pageDOM.FormatProfile,
 			status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio,
 			string(domBytes), rawPNG, compositePNG, now, existingID)
-		return existingID, err
+		if err != nil {
+			return 0, err
+		}
+		pageID = existingID
+	} else {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO pages(
+				work_id, chapter_title, page_index, filename, blake3_hash,
+				width, height, format_profile, status, needs_review, total_nodes,
+				bit_exact_ratio, dom_json, raw_png, composite_png, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, workID, chapterTitle, pageIndex, filename, blake3Hash,
+			pageDOM.Width, pageDOM.Height, pageDOM.FormatProfile, status, needsRev, len(pageDOM.Nodes),
+			pageDOM.Metrics.BitExactUnmaskedRatio, string(domBytes), rawPNG, compositePNG, now)
+		if err != nil {
+			return 0, err
+		}
+		pageID, err = res.LastInsertId()
+		if err != nil {
+			return 0, err
+		}
 	}
 
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO pages(
-			work_id, chapter_title, page_index, filename, blake3_hash,
-			width, height, format_profile, status, needs_review, total_nodes,
-			bit_exact_ratio, dom_json, raw_png, composite_png, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, workID, chapterTitle, pageIndex, filename, blake3Hash,
-		pageDOM.Width, pageDOM.Height, pageDOM.FormatProfile, status, needsRev, len(pageDOM.Nodes),
-		pageDOM.Metrics.BitExactUnmaskedRatio, string(domBytes), rawPNG, compositePNG, now)
-	if err != nil {
+	if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return pageID, nil
 }
 
 func (s *Store) SaveTranslationProgress(ctx context.Context, workID int64, chapter string, pageIndex int, progress *dom.TranslationProgress) error {
@@ -481,15 +885,32 @@ func (s *Store) UpdatePageDOMAndStatus(
 	compositePNG []byte,
 	status string,
 ) error {
-	domBytes, err := json.Marshal(pageDOM)
+	slimDOM, blobs := dehydratePageDOM(pageDOM)
+	domBytes, err := json.Marshal(slimDOM)
 	if err != nil {
 		return fmt.Errorf("marshal PageDOM: %w", err)
 	}
 	needsRev := computeNeedsReview(pageDOM, status)
 	now := time.Now().UTC().Format(time.RFC3339)
-	var res sql.Result
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var workID int64
+	var chapterTitle string
+	var pageIndex int
+	if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index FROM pages WHERE id = ?`, pageID).Scan(&workID, &chapterTitle, &pageIndex); err != nil {
+		return err
+	}
+	if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
+		return err
+	}
+
 	if compositePNG != nil {
-		res, err = s.db.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			UPDATE pages SET
 				width = ?, height = ?, format_profile = ?,
 				status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
@@ -499,7 +920,7 @@ func (s *Store) UpdatePageDOMAndStatus(
 			status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio,
 			string(domBytes), compositePNG, now, pageID)
 	} else {
-		res, err = s.db.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			UPDATE pages SET
 				width = ?, height = ?, format_profile = ?,
 				status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
@@ -512,18 +933,15 @@ func (s *Store) UpdatePageDOMAndStatus(
 	if err != nil {
 		return err
 	}
-	rows, err := res.RowsAffected()
-	if err != nil {
+	if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
 		return err
 	}
-	if rows == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.PageDOM, compositePNG []byte, markReviewed bool) error {
-	domBytes, err := json.Marshal(pageDOM)
+	slimDOM, blobs := dehydratePageDOM(pageDOM)
+	domBytes, err := json.Marshal(slimDOM)
 	if err != nil {
 		return err
 	}
@@ -533,20 +951,41 @@ func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.
 	}
 	needsRev := computeNeedsReview(pageDOM, status)
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = s.db.ExecContext(ctx, `
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var workID int64
+	var chapterTitle string
+	var pageIndex int
+	if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index FROM pages WHERE id = ?`, pageID).Scan(&workID, &chapterTitle, &pageIndex); err != nil {
+		return err
+	}
+	if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE pages SET
 			status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
 			dom_json = ?, composite_png = ?, updated_at = ?
 		WHERE id = ?
-	`, status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio, string(domBytes), compositePNG, now, pageID)
-	return err
+	`, status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio, string(domBytes), compositePNG, now, pageID); err != nil {
+		return err
+	}
+	if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetPage(ctx context.Context, pageID int64) (PageRecord, error) {
 	var rec PageRecord
 	var needsRev int
 	var domStr string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, work_id, chapter_title, page_index, filename, blake3_hash,
 		       width, height, format_profile, status, needs_review, total_nodes,
 		       bit_exact_ratio, dom_json, raw_png, composite_png, updated_at
@@ -563,6 +1002,9 @@ func (s *Store) GetPage(ctx context.Context, pageID int64) (PageRecord, error) {
 	rec.Summary.NeedsReview = needsRev != 0
 	if err := json.Unmarshal([]byte(domStr), &rec.DOM); err != nil {
 		return PageRecord{}, fmt.Errorf("unmarshal PageDOM: %w", err)
+	}
+	if err := s.hydratePageDOM(ctx, &rec.DOM); err != nil {
+		return PageRecord{}, fmt.Errorf("hydrate PageDOM: %w", err)
 	}
 	return rec, nil
 }
@@ -583,7 +1025,7 @@ func (s *Store) ListPages(ctx context.Context, workID int64, onlyReview bool) ([
 	}
 	query += ` ORDER BY work_id DESC, id ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -640,6 +1082,7 @@ func (s *Store) MatchOrRegisterSpeaker(ctx context.Context, workID int64, appear
 
 	bestIdx := -1
 	bestSim := float64(-1.0)
+	secondBestSim := float64(-1.0)
 	for idx, ch := range chars {
 		if len(ch.Appearance) == dim {
 			var dot float64
@@ -647,33 +1090,41 @@ func (s *Store) MatchOrRegisterSpeaker(ctx context.Context, workID int64, appear
 				dot += float64(vec[k]) * float64(ch.Appearance[k])
 			}
 			if dot > bestSim {
+				secondBestSim = bestSim
 				bestSim = dot
 				bestIdx = idx
+			} else if dot > secondBestSim {
+				secondBestSim = dot
 			}
 		}
 	}
 
 	cosThresh := math.Cos(math.Pi / 7.0)
+	tightThresh := math.Cos(math.Pi / 9.0)
 	if bestIdx >= 0 && bestSim >= cosThresh {
 		matched := chars[bestIdx]
-		// Exponential moving average update on unit hypersphere
-		merged := make([]float32, dim)
-		var normSq float64
-		for k := 0; k < dim; k++ {
-			v := 0.8*matched.Appearance[k] + 0.2*vec[k]
-			merged[k] = v
-			normSq += float64(v) * float64(v)
+		// Only update the hypersphere centroid when the sample is tightly consistent
+		// and cleanly separated from runner-up speakers, preventing centroid drift.
+		clearMargin := len(chars) < 2 || (bestSim-secondBestSim) >= 0.025
+		if bestSim >= tightThresh && clearMargin {
+			merged := make([]float32, dim)
+			var normSq float64
+			for k := 0; k < dim; k++ {
+				v := 0.85*matched.Appearance[k] + 0.15*vec[k]
+				merged[k] = v
+				normSq += float64(v) * float64(v)
+			}
+			inv := float32(1.0 / math.Max(math.Sqrt(normSq), 1e-8))
+			blob := make([]byte, dim*4)
+			for k := 0; k < dim; k++ {
+				merged[k] *= inv
+				binary.LittleEndian.PutUint32(blob[k*4:(k+1)*4], math.Float32bits(merged[k]))
+			}
+			if _, uErr := s.db.ExecContext(ctx, `UPDATE characters SET appearance_blob = ? WHERE id = ?`, blob, matched.ID); uErr != nil {
+				return Character{}, uErr
+			}
+			matched.Appearance = merged
 		}
-		inv := float32(1.0 / math.Max(math.Sqrt(normSq), 1e-8))
-		blob := make([]byte, dim*4)
-		for k := 0; k < dim; k++ {
-			merged[k] *= inv
-			binary.LittleEndian.PutUint32(blob[k*4:(k+1)*4], math.Float32bits(merged[k]))
-		}
-		if _, uErr := s.db.ExecContext(ctx, `UPDATE characters SET appearance_blob = ? WHERE id = ?`, blob, matched.ID); uErr != nil {
-			return Character{}, uErr
-		}
-		matched.Appearance = merged
 		return matched, nil
 	}
 
@@ -711,7 +1162,7 @@ func (s *Store) MatchOrRegisterSpeaker(ctx context.Context, workID int64, appear
 }
 
 func (s *Store) ListCharacters(ctx context.Context, workID int64) ([]Character, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, work_id, cluster_key, name_raw, name_target, first_person, speech_style, appearance_blob
 		FROM characters WHERE work_id = ? ORDER BY id ASC
 	`, workID)
@@ -771,8 +1222,21 @@ func (s *Store) UpsertGlossaryTerm(ctx context.Context, t GlossaryTerm) error {
 	return err
 }
 
+// InsertAutoGlossaryTermIfAbsent records an automatically discovered term only
+// when no manual or previously recorded glossary entry exists for SourceTerm.
+func (s *Store) InsertAutoGlossaryTermIfAbsent(ctx context.Context, t GlossaryTerm) error {
+	if strings.TrimSpace(t.SourceTerm) == "" || strings.TrimSpace(t.TargetTerm) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO glossary_terms(work_id, source_term, target_term, ruby_override, notes)
+		VALUES(?, ?, ?, ?, ?)
+	`, t.WorkID, t.SourceTerm, t.TargetTerm, t.RubyOverride, t.Notes)
+	return err
+}
+
 func (s *Store) ListGlossary(ctx context.Context, workID int64) ([]GlossaryTerm, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, work_id, source_term, target_term, ruby_override, notes
 		FROM glossary_terms WHERE work_id = ? ORDER BY length(source_term) DESC, id ASC
 	`, workID)
@@ -802,11 +1266,106 @@ func (s *Store) UpsertRelation(ctx context.Context, r CharacterRelation) error {
 	return err
 }
 
+// Only completed pages contribute spellings. Prefer a reviewed occurrence,
+// then this chapter. Reading a different target language cannot seed names.
+func (s *Store) PreviousNameSpellings(ctx context.Context, workID int64, chapter string, before int, lang string) ([]dom.NameBinding, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT n.source_name,n.target_name
+		FROM pages p JOIN page_name_spellings n ON n.page_id=p.id
+		WHERE p.work_id=? AND n.target_lang=? AND p.status IN ('translated','reviewed')
+			AND (p.chapter_title<>? OR p.page_index<?)
+		ORDER BY (p.status='reviewed') DESC,(p.chapter_title=?) DESC,p.page_index DESC,p.id DESC,n.source_name,n.target_name`, workID, lang, chapter, before, chapter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var names []dom.NameBinding
+	for rows.Next() {
+		var name dom.NameBinding
+		if err := rows.Scan(&name.Source, &name.Target); err != nil {
+			return nil, err
+		}
+		if !seen[name.Source] {
+			names = append(names, name)
+			seen[name.Source] = true
+		}
+	}
+	return names, rows.Err()
+}
+
 type DialogueTurn struct {
 	PageIndex  int    `json:"page_index"`
 	Speaker    string `json:"speaker"`
 	SourceText string `json:"source_text"`
 	TargetText string `json:"target_text"`
+}
+
+func (s *Store) ensureDialogueTurnsSynced(ctx context.Context, workID int64) error {
+	if _, ok := s.syncedWorks.Load(workID); ok {
+		return nil
+	}
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT p.id, p.chapter_title, p.page_index, p.dom_json
+		FROM pages p
+		WHERE p.work_id = ? AND p.status IN ('translated', 'reviewed') AND p.total_nodes > 0
+		  AND NOT EXISTS (SELECT 1 FROM page_dialogue_turns t WHERE t.page_id = p.id)
+	`, workID)
+	if err != nil {
+		return err
+	}
+	type legacyPage struct {
+		id           int64
+		chapterTitle string
+		pageIndex    int
+		pageDOM      dom.PageDOM
+	}
+	var toBackfill []legacyPage
+	for rows.Next() {
+		var lp legacyPage
+		var domStr string
+		if scanErr := rows.Scan(&lp.id, &lp.chapterTitle, &lp.pageIndex, &domStr); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if uErr := json.Unmarshal([]byte(domStr), &lp.pageDOM); uErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("unmarshal legacy dialogue dom for page_id=%d: %w", lp.id, uErr)
+		}
+		hasPrimary := false
+		for _, n := range lp.pageDOM.Nodes {
+			if n.Track == "primary" && n.SourceText != "" && n.TargetText != "" {
+				hasPrimary = true
+				break
+			}
+		}
+		if hasPrimary {
+			toBackfill = append(toBackfill, lp)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(toBackfill) > 0 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, lp := range toBackfill {
+			if err := syncPageDialogueTurnsTx(ctx, tx, lp.id, workID, lp.chapterTitle, lp.pageIndex, lp.pageDOM); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	s.syncedWorks.Store(workID, true)
+	return nil
 }
 
 // GetRecentChapterDialogue retrieves up to `limit` preceding primary-track dialogue turns from the same
@@ -815,68 +1374,229 @@ func (s *Store) GetRecentChapterDialogue(ctx context.Context, workID int64, chap
 	if limit <= 0 {
 		limit = 16
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT page_index, dom_json FROM pages
-		WHERE work_id = ? AND chapter_title = ? AND page_index < ?
-		ORDER BY page_index DESC LIMIT 6
-	`, workID, chapterTitle, beforePageIdx)
+	if err := s.ensureDialogueTurnsSynced(ctx, workID); err != nil {
+		return nil, err
+	}
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT page_index, speaker_cluster_id, source_text, target_text
+		FROM (
+			SELECT page_index, reading_order, id, speaker_cluster_id, source_text, target_text
+			FROM page_dialogue_turns
+			WHERE work_id = ? AND chapter_title = ? AND page_index < ? AND track = 'primary'
+			  AND page_index IN (
+				  SELECT DISTINCT page_index FROM page_dialogue_turns
+				  WHERE work_id = ? AND chapter_title = ? AND page_index < ? AND track = 'primary'
+				  ORDER BY page_index DESC LIMIT 6
+			  )
+			ORDER BY page_index DESC, reading_order DESC, id DESC
+			LIMIT ?
+		) sub
+		ORDER BY page_index ASC, reading_order ASC, id ASC
+	`, workID, chapterTitle, beforePageIdx, workID, chapterTitle, beforePageIdx, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	type slimNode struct {
-		Track            string `json:"track"`
-		SpeakerClusterID string `json:"speaker_cluster_id"`
-		SourceText       string `json:"source_text"`
-		TargetText       string `json:"target_text"`
-	}
-	type slimDOM struct {
-		Nodes []slimNode `json:"nodes"`
-	}
-	type pageChunk struct {
-		idx   int
-		nodes []slimNode
-	}
-	var chunks []pageChunk
+	var turns []DialogueTurn
 	for rows.Next() {
-		var pIdx int
-		var dStr string
-		if err := rows.Scan(&pIdx, &dStr); err != nil {
+		var t DialogueTurn
+		if err := rows.Scan(&t.PageIndex, &t.Speaker, &t.SourceText, &t.TargetText); err != nil {
 			return nil, err
 		}
-		var sd slimDOM
-		if err := json.Unmarshal([]byte(dStr), &sd); err != nil {
-			return nil, fmt.Errorf("unmarshal slim dialogue dom for page_index=%d: %w", pIdx, err)
+		turns = append(turns, t)
+	}
+	return turns, rows.Err()
+}
+
+// RecallEpisodicDialogue retrieves recurring terms even within the recent page
+// window, where a dense page can push its opening turns out of the dialogue budget.
+// Speaker-only recall remains limited to the older context.
+func (s *Store) RecallEpisodicDialogue(
+	ctx context.Context,
+	workID int64,
+	chapterTitle string,
+	beforePageIdx int,
+	speakerIDs []string,
+	queryTerms []string,
+	limit int,
+) ([]DialogueTurn, error) {
+	if limit <= 0 {
+		limit = 6
+	}
+	if len(speakerIDs) == 0 && len(queryTerms) == 0 {
+		return nil, nil
+	}
+	if err := s.ensureDialogueTurnsSynced(ctx, workID); err != nil {
+		return nil, err
+	}
+
+	spkSet := make(map[string]bool, len(speakerIDs))
+	for _, id := range speakerIDs {
+		if id != "" {
+			spkSet[id] = true
 		}
-		chunks = append(chunks, pageChunk{idx: pIdx, nodes: sd.Nodes})
+	}
+	var cleanTerms []string
+	seenTerm := make(map[string]bool, len(queryTerms))
+	for _, term := range queryTerms {
+		term = strings.ToLower(strings.TrimSpace(term))
+		if len([]rune(term)) >= 2 && !seenTerm[term] {
+			seenTerm[term] = true
+			cleanTerms = append(cleanTerms, term)
+		}
+	}
+	if len(spkSet) == 0 && len(cleanTerms) == 0 {
+		return nil, nil
+	}
+
+	// Determine earliest page_index inside the recent 6-page window of the current chapter.
+	cutoffPageIdx := beforePageIdx
+	recentRows, err := s.readDB.QueryContext(ctx, `
+		SELECT DISTINCT page_index FROM page_dialogue_turns
+		WHERE work_id = ? AND chapter_title = ? AND page_index < ? AND track = 'primary'
+		ORDER BY page_index DESC LIMIT 6
+	`, workID, chapterTitle, beforePageIdx)
+	if err != nil {
+		return nil, err
+	}
+	for recentRows.Next() {
+		var pIdx int
+		if sErr := recentRows.Scan(&pIdx); sErr != nil {
+			_ = recentRows.Close()
+			return nil, sErr
+		}
+		if pIdx < cutoffPageIdx {
+			cutoffPageIdx = pIdx
+		}
+	}
+	if err := recentRows.Err(); err != nil {
+		_ = recentRows.Close()
+		return nil, err
+	}
+	_ = recentRows.Close()
+
+	searchBefore := cutoffPageIdx
+	if len(cleanTerms) > 0 {
+		searchBefore = beforePageIdx
+	}
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT chapter_title, page_index, reading_order, speaker_cluster_id, source_text, target_text
+		FROM page_dialogue_turns
+		WHERE work_id = ? AND track = 'primary'
+		  AND ((chapter_title = ? AND page_index < ?) OR (chapter_title != ?))
+		ORDER BY page_index DESC, reading_order DESC, id DESC
+		LIMIT 400
+	`, workID, chapterTitle, searchBefore, chapterTitle)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type scoredTurn struct {
+		turn         DialogueTurn
+		chapter      string
+		readingOrder int
+		score        int
+		seq          int
+	}
+	var candidates []scoredTurn
+	seq := 0
+	for rows.Next() {
+		var chTitle string
+		var pIdx, rOrd int
+		var spk, srcTxt, tgtTxt string
+		if err := rows.Scan(&chTitle, &pIdx, &rOrd, &spk, &srcTxt, &tgtTxt); err != nil {
+			return nil, err
+		}
+		if chTitle != chapterTitle && archive.NaturalLess(chapterTitle, chTitle) {
+			continue
+		}
+		score := 0
+		if spk != "" && spkSet[spk] && (chTitle != chapterTitle || pIdx < cutoffPageIdx) {
+			score += 3
+		}
+		normalized := strings.ToLower(srcTxt)
+		for _, term := range cleanTerms {
+			if containsDialogueTerm(normalized, term) {
+				score += 3 + utf8.RuneCountInString(term)
+			}
+		}
+		if score > 0 {
+			candidates = append(candidates, scoredTurn{
+				turn: DialogueTurn{
+					PageIndex:  pIdx,
+					Speaker:    spk,
+					SourceText: srcTxt,
+					TargetText: tgtTxt,
+				},
+				chapter:      chTitle,
+				readingOrder: rOrd,
+				score:        score,
+				seq:          seq,
+			})
+			seq++
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
 
-	var turns []DialogueTurn
-	for i := len(chunks) - 1; i >= 0; i-- {
-		ch := chunks[i]
-		for _, n := range ch.nodes {
-			if n.Track == "primary" && n.SourceText != "" && n.TargetText != "" {
-				turns = append(turns, DialogueTurn{
-					PageIndex:  ch.idx,
-					Speaker:    n.SpeakerClusterID,
-					SourceText: n.SourceText,
-					TargetText: n.TargetText,
-				})
-			}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
 		}
+		return candidates[i].seq < candidates[j].seq
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
 	}
-	if len(turns) > limit {
-		turns = turns[len(turns)-limit:]
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.chapter != b.chapter {
+			return archive.NaturalLess(a.chapter, b.chapter)
+		}
+		if a.turn.PageIndex != b.turn.PageIndex {
+			return a.turn.PageIndex < b.turn.PageIndex
+		}
+		return a.readingOrder < b.readingOrder
+	})
+
+	out := make([]DialogueTurn, len(candidates))
+	for i, c := range candidates {
+		out[i] = c.turn
 	}
-	return turns, nil
+	return out, nil
+}
+
+func containsDialogueTerm(source, term string) bool {
+	first, _ := utf8.DecodeRuneInString(term)
+	if !unicode.In(first, unicode.Latin) {
+		return strings.Contains(source, term)
+	}
+	for start := 0; start < len(source); {
+		relative := strings.Index(source[start:], term)
+		if relative < 0 {
+			return false
+		}
+		left := start + relative
+		right := left + len(term)
+		prev, _ := utf8.DecodeLastRuneInString(source[:left])
+		next, _ := utf8.DecodeRuneInString(source[right:])
+		if !unicode.In(prev, unicode.Latin, unicode.Digit) && !unicode.In(next, unicode.Latin, unicode.Digit) {
+			return true
+		}
+		_, size := utf8.DecodeRuneInString(source[left:])
+		start = left + size
+	}
+	return false
 }
 
 func (s *Store) ListRelations(ctx context.Context, workID int64) ([]CharacterRelation, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT work_id, from_char_id, to_char_id, honorific_target, register_note
 		FROM character_relations WHERE work_id = ?
 	`, workID)
@@ -897,19 +1617,19 @@ func (s *Store) ListRelations(ctx context.Context, workID int64) ([]CharacterRel
 
 func (s *Store) GetStats(ctx context.Context) (Stats, error) {
 	var st Stats
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM works`).Scan(&st.Works); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM works`).Scan(&st.Works); err != nil {
 		return Stats{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&st.Pages); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&st.Pages); err != nil {
 		return Stats{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages WHERE needs_review = 1`).Scan(&st.NeedsReview); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages WHERE needs_review = 1`).Scan(&st.NeedsReview); err != nil {
 		return Stats{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM characters`).Scan(&st.Characters); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM characters`).Scan(&st.Characters); err != nil {
 		return Stats{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM glossary_terms`).Scan(&st.GlossarySize); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM glossary_terms`).Scan(&st.GlossarySize); err != nil {
 		return Stats{}, err
 	}
 	return st, nil

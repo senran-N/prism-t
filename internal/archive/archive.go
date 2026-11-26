@@ -255,32 +255,44 @@ func BuildVirtualUnits(
 			j++
 		}
 
-		if len(group) == 1 {
-			units = append(units, VirtualUnit{
-				Name:       group[0].Filename,
-				PNGBytes:   group[0].PNGBytes,
-				Blake3Hash: group[0].Blake3Hash,
-				Width:      group[0].Width,
-				Height:     group[0].Height,
-			})
-		} else {
-			stitchedBytes, slices, err := StitchPagesPNG(group)
-			if err != nil {
-				return nil, err
-			}
-			sum := blake3.Sum256(stitchedBytes)
-			units = append(units, VirtualUnit{
-				Name:       fmt.Sprintf("%s__%s", strings.TrimSuffix(group[0].Filename, filepath.Ext(group[0].Filename)), group[len(group)-1].Filename),
-				PNGBytes:   stitchedBytes,
-				Blake3Hash: hex.EncodeToString(sum[:16]),
-				Width:      group[0].Width,
-				Height:     slices[len(slices)-1].YOffset + slices[len(slices)-1].Height,
-				SeamSlices: slices,
-			})
+		unit, err := BuildSingleVirtualUnit(group)
+		if err != nil {
+			return nil, err
 		}
+		units = append(units, unit)
 		i = j
 	}
 	return units, nil
+}
+
+// BuildSingleVirtualUnit wraps one page or stitches multiple same-width Webtoon slices
+// into a single VirtualUnit with a deterministic blake3 digest and SeamSlice metadata.
+func BuildSingleVirtualUnit(group []InputPage) (VirtualUnit, error) {
+	if len(group) == 0 {
+		return VirtualUnit{}, fmt.Errorf("empty page group")
+	}
+	if len(group) == 1 {
+		return VirtualUnit{
+			Name:       group[0].Filename,
+			PNGBytes:   group[0].PNGBytes,
+			Blake3Hash: group[0].Blake3Hash,
+			Width:      group[0].Width,
+			Height:     group[0].Height,
+		}, nil
+	}
+	stitchedBytes, slices, err := StitchPagesPNG(group)
+	if err != nil {
+		return VirtualUnit{}, err
+	}
+	sum := blake3.Sum256(stitchedBytes)
+	return VirtualUnit{
+		Name:       fmt.Sprintf("%s__%s", strings.TrimSuffix(group[0].Filename, filepath.Ext(group[0].Filename)), group[len(group)-1].Filename),
+		PNGBytes:   stitchedBytes,
+		Blake3Hash: hex.EncodeToString(sum[:16]),
+		Width:      group[0].Width,
+		Height:     slices[len(slices)-1].YOffset + slices[len(slices)-1].Height,
+		SeamSlices: slices,
+	}, nil
 }
 
 // StitchPagesPNG vertically concatenates a slice of same-width InputPages into one lossless PNG
@@ -339,6 +351,9 @@ func EnsurePNGExt(name string) string {
 // SliceCompositePNG re-slices a stitched composite PNG back into its constituent SeamSlice files.
 // When slices is empty, it returns the single image under fallbackFilename.
 func SliceCompositePNG(compositePNG []byte, slices []dom.SeamSlice, fallbackFilename string) ([]OutputEntry, error) {
+	if len(compositePNG) == 0 {
+		return nil, fmt.Errorf("composite PNG is unavailable for %s", fallbackFilename)
+	}
 	if len(slices) == 0 {
 		return []OutputEntry{{
 			Filename: EnsurePNGExt(fallbackFilename),
@@ -355,13 +370,7 @@ func SliceCompositePNG(compositePNG []byte, slices []dom.SeamSlice, fallbackFile
 	for _, sl := range slices {
 		y0 := bounds.Min.Y + sl.YOffset
 		y1 := y0 + sl.Height
-		if y0 < bounds.Min.Y {
-			y0 = bounds.Min.Y
-		}
-		if y1 > bounds.Max.Y {
-			y1 = bounds.Max.Y
-		}
-		if y1 <= y0 {
+		if y0 < bounds.Min.Y || y1 > bounds.Max.Y || y1 <= y0 {
 			return nil, fmt.Errorf("invalid seam slice bounds [%d,%d) for %s", y0, y1, sl.Filename)
 		}
 		rect := image.Rect(bounds.Min.X, y0, bounds.Max.X, y1)
@@ -380,13 +389,22 @@ func SliceCompositePNG(compositePNG []byte, slices []dom.SeamSlice, fallbackFile
 }
 
 func WriteCBZ(outPath string, entries []OutputEntry) error {
+	if len(entries) == 0 {
+		return fmt.Errorf("no completed pages to archive")
+	}
+	for _, e := range entries {
+		if len(e.Data) == 0 {
+			return fmt.Errorf("page %s has no rendered image", e.Filename)
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(outPath)
+	f, err := os.CreateTemp(filepath.Dir(outPath), ".prism-cbz-*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(f.Name())
 	defer f.Close()
 
 	zw := zip.NewWriter(f)
@@ -405,5 +423,11 @@ func WriteCBZ(outPath string, entries []OutputEntry) error {
 			return err
 		}
 	}
-	return zw.Close()
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), outPath)
 }

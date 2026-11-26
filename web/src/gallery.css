@@ -1,0 +1,2743 @@
+/* ============================================================================
+ * Prism-T · Sakuga VFX Manga Studio Theme
+ * Visual reference: https://sakuga-vfx.vercel.app/gallery/
+ * Architecture:
+ *   - Pure white gallery stage (#FFFFFF) + quiet lavender hairlines (#DCDAF0)
+ *   - Deep midnight-indigo sumi ink (#1D1A4A) + thick inked cel controls
+ *   - Hard lavender offset shadows (#B8B3FF) & Sakura pink focus/highlights (#FF5FA8)
+ *   - Authentic manga touches: subtle Ben-Day screentone dots, lifted folder tabs,
+ *     glossy cel-shaded progress bars, speech-bubble callouts & canvas VFX overlay
+ *   - Editable page image & SVG mask overlays retain exact pixel coordinates.
+ * ============================================================================ */
+
+:root {
+  /* Core Sakuga VFX Palette */
+  --sk-page: #ffffff;
+  --sk-card: #ffffff;
+  --sk-ink: #1d1a4a;
+  --sk-mute: #6e699b;
+  --sk-dim: #8580b0;
+  --sk-line: #dcdaf0;
+  --sk-wash: #f4f3fc;
+  --sk-wash-deep: #ece9ff;
+  --sk-soft: #b8b3ff;
+  --sk-pri: #8f8df7;
+  --sk-pri-deep: #5148b2;
+  --sk-acc: #ff5fa8;
+  --sk-acc-soft: #ffe4f1;
+  --sk-crimson: #d91b60;
+  --sk-track: #c9cbe0;
+  --sk-emerald: #059669;
+  --sk-emerald-bg: #d1fae5;
+  --sk-amber: #b45309;
+  --sk-amber-bg: #fef3c7;
+
+  /* Compatibility aliases for styles.css */
+  --canvas-gray: var(--sk-wash);
+  --panel-white: var(--sk-page);
+  --screentone-muted: var(--sk-wash);
+  --sumi-ink: var(--sk-ink);
+  --zinc-note: var(--sk-mute);
+  --hairline-rule: var(--sk-line);
+  --manga-crimson: var(--sk-crimson);
+  --focus-cyan: var(--sk-pri-deep);
+  --gallery-ink: var(--sk-ink);
+  --gallery-lilac: var(--sk-soft);
+  --gallery-wash: var(--sk-wash);
+  --gallery-pink: var(--sk-acc);
+
+  /* Sakuga Stroke & Shadow Tokens */
+  --sk-bw: 2.8px;
+  --sk-bw-sm: 2px;
+  --sk-r: 14px;
+  --sk-r-card: 18px;
+  --sk-sh: 5px 6px 0 var(--sk-soft);
+  --sk-sh-sm: 3px 4px 0 var(--sk-soft);
+  --sk-sh-pink: 4px 5px 0 var(--sk-acc);
+
+  /* Typography */
+  --gallery-display: "Avenir Next", "Nunito", "Hiragino Kaku Gothic ProN", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-sans: "Inter", "Hiragino Sans GB", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Subtle Manga Screentone Dot Pattern */
+  --sk-halftone: radial-gradient(circle, rgb(29 26 74 / 0.085) 1.15px, transparent 1.25px);
+  --sk-halftone-pink: radial-gradient(circle, rgb(255 95 168 / 0.14) 1.2px, transparent 1.3px);
+}
+
+/* ==================== Full-Viewport Canvas VFX Layer ==================== */
+canvas.sakuga-fx {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+}
+
+/* ==================== Base Typography & Global Polish ==================== */
+body {
+  background: var(--sk-page);
+  color: var(--sk-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.studio-shell {
+  width: 100%;
+  height: 100dvh;
+  background: var(--sk-page);
+  position: relative;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sakuga Signature Sakura-Pink Focus Ring */
+:is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2.5px solid var(--sk-acc);
+  outline-offset: 3px;
+}
+
+/* Custom Sleek Scrollbars */
+.studio-shell ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.studio-shell ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-shell ::-webkit-scrollbar-thumb {
+  background: var(--sk-line);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.studio-shell ::-webkit-scrollbar-thumb:hover {
+  background: var(--sk-soft);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+/* ==================== Top Navigation Bar ==================== */
+.studio-topbar {
+  height: auto;
+  min-height: 62px;
+  padding: 10px 20px;
+  background: var(--sk-page);
+  border-bottom: 1.5px solid var(--sk-line);
+  position: relative;
+  z-index: 24;
+}
+
+.view-bookshelf .studio-topbar {
+  width: min(100%, 1140px);
+  margin-inline: auto;
+  padding: 22px 24px 16px;
+  border-bottom: 1.5px solid var(--sk-line);
+  align-items: center;
+}
+
+.topbar-left,
+.topbar-right {
+  gap: 10px;
+}
+
+/* Brand Mark: Kinetic Italic Wordmark + Cel Prism Badge + Manga Stamp */
+.brand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 10px 2px 2px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  color: var(--sk-ink);
+  transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.brand-btn:hover {
+  transform: translateY(-1px);
+}
+
+.brand-btn:active {
+  transform: translateY(1px) scale(0.98);
+}
+
+.brand-wordmark {
+  font: italic 900 24px/1 var(--gallery-display);
+  letter-spacing: -0.045em;
+  color: var(--sk-ink);
+  position: relative;
+}
+
+.view-bookshelf .brand-wordmark {
+  font-size: 27px;
+}
+
+.brand-manga-stamp {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 2px solid var(--sk-ink);
+  border-radius: 7px;
+  background: var(--sk-wash);
+  color: var(--sk-ink);
+  font: italic 800 10px/1.2 var(--gallery-display);
+  letter-spacing: 0.04em;
+  box-shadow: 2px 2.5px 0 var(--sk-soft);
+  transform: skewX(-10deg);
+}
+
+/* Reader Contextual Chapter Plate */
+.topbar-context {
+  background: var(--sk-page);
+  border: 2px solid var(--sk-ink);
+  border-radius: 999px;
+  padding: 4px 13px;
+  box-shadow: 3px 3px 0 var(--sk-soft);
+  gap: 8px;
+}
+
+.topbar-work-name {
+  font-weight: 800;
+  color: var(--sk-ink);
+}
+
+.topbar-page-num {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--sk-wash);
+  border: 1.5px solid var(--sk-line);
+  color: var(--sk-pri-deep);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+/* ==================== Sakuga Lifted Folder Tabs ==================== */
+/* Modeled after <sakuga-tabs> on sakuga-vfx.vercel.app/gallery */
+.segmented-control,
+.import-tabs {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0;
+  gap: 0;
+  background: var(--sk-card);
+  border: 2.5px solid var(--sk-ink);
+  border-radius: 13px;
+  box-shadow: 4px 5px 0 var(--sk-soft);
+  overflow: visible;
+}
+
+.seg-btn,
+.import-tab-btn {
+  position: relative;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--sk-mute);
+  padding: 6px 13px;
+  font: 700 12.5px/1.25 var(--font-sans);
+  cursor: pointer;
+  transition: color 0.14s ease, transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.14s ease;
+}
+
+.seg-btn + .seg-btn,
+.import-tab-btn + .import-tab-btn {
+  border-left: 1.5px solid var(--sk-line);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.seg-btn:hover:not(.active):not(.active-cyan),
+.import-tab-btn:hover:not(.active) {
+  color: var(--sk-ink);
+  background: var(--sk-wash);
+}
+
+/* Active Folder-Tab Lift Effect */
+.seg-btn.active,
+.seg-btn.active-cyan,
+.import-tab-btn.active {
+  z-index: 2;
+  color: var(--sk-ink);
+  font-weight: 850;
+  background: var(--sk-card);
+  border: 2.5px solid var(--sk-ink);
+  border-bottom-color: var(--sk-card);
+  border-radius: 11px 11px 5px 5px;
+  margin: -2.5px -1.5px -2.5px -1.5px;
+  transform: translateY(-4px);
+  box-shadow: 0 -2px 0 transparent, 0 4px 0 var(--sk-card);
+}
+
+.seg-btn.active::after,
+.seg-btn.active-cyan::after,
+.import-tab-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: 2px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--sk-acc);
+  animation: sk-ink-stroke 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.seg-btn.active-cyan::after {
+  background: var(--sk-pri);
+}
+
+@keyframes sk-ink-stroke {
+  from {
+    transform: scaleX(0.25);
+    opacity: 0.4;
+  }
+  to {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+/* Inspector & Filter Tabs: Clean Raised Manga Folder Tabs */
+.inspector-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  padding: 9px 9px 0;
+  background: var(--sk-wash);
+  border-bottom: 2px solid var(--sk-ink);
+}
+
+.tab-btn {
+  position: relative;
+  border: 2px solid transparent;
+  border-bottom: 0;
+  border-radius: 11px 11px 0 0;
+  background: transparent;
+  color: var(--sk-mute);
+  padding: 8px 6px 9px;
+  font: 750 12px/1.25 var(--font-sans);
+  cursor: pointer;
+  transition: color 0.14s ease, transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.14s ease;
+}
+
+.tab-btn + .tab-btn {
+  border-left: 0;
+}
+
+.tab-btn:hover:not(.active) {
+  color: var(--sk-ink);
+  background: rgb(255 255 255 / 0.65);
+}
+
+.tab-btn.active {
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  font-weight: 850;
+  border-color: var(--sk-ink);
+  margin-bottom: -2px;
+  padding-bottom: 11px;
+  transform: translateY(-2px);
+  box-shadow: 3px -2px 0 var(--sk-soft);
+}
+
+.tab-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 4px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--sk-acc);
+  animation: sk-ink-stroke 0.2s ease-out;
+}
+
+.dirty-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sk-acc);
+  border: 1.5px solid var(--sk-ink);
+  box-shadow: 0 0 0 2px rgb(255 95 168 / 0.25);
+}
+
+/* Left Sidebar Filter Pills */
+.filter-pills {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.pill-btn {
+  border: 2px solid var(--sk-line);
+  border-radius: 999px;
+  background: var(--sk-card);
+  color: var(--sk-mute);
+  padding: 5px 10px;
+  font: 750 11.5px/1.25 var(--font-sans);
+  cursor: pointer;
+  transition: all 0.16s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.pill-btn:hover:not(.active) {
+  border-color: var(--sk-ink);
+  color: var(--sk-ink);
+}
+
+.pill-btn.active {
+  border-color: var(--sk-ink);
+  background: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+/* ==================== Sakuga Buttons & Controls ==================== */
+/* Quiet gallery pills for utility actions, bold inked cards for primary/accent CTAs */
+.btn,
+.task-pill,
+.system-pill,
+.subtab-pill,
+.preset-pill,
+.icon-mini-btn,
+.job-tab-chip {
+  border-radius: 999px;
+  border: 1.5px solid var(--sk-line);
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  font-family: var(--font-sans);
+  font-weight: 700;
+  box-shadow: none;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.btn {
+  padding: 6px 13px;
+  font-size: 12.5px;
+}
+
+.btn.btn-sm {
+  padding: 4.5px 10px;
+  font-size: 11.5px;
+}
+
+.btn:hover:not(:disabled),
+.task-pill:hover,
+.system-pill:hover,
+.icon-mini-btn:hover,
+.subtab-pill:hover:not(.active),
+.job-tab-chip:hover:not(.active) {
+  border-color: var(--sk-ink);
+  background: var(--sk-wash);
+  color: var(--sk-ink);
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+  transform: translateY(-1px);
+}
+
+.btn:active:not(:disabled) {
+  transform: translate(1.5px, 2px) scale(0.98);
+  box-shadow: 1px 1px 0 var(--sk-soft);
+}
+
+/* HERO Primary Button — Authentic <sakuga-button> with Impact Frame! */
+.btn.primary,
+.studio-topbar .btn.primary {
+  position: relative;
+  color: var(--sk-ink);
+  background: var(--sk-card);
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  box-shadow: var(--sk-sh);
+  font-family: var(--gallery-display);
+  font-style: italic;
+  font-weight: 850;
+  letter-spacing: -0.015em;
+  padding: 8px 17px;
+  font-size: 13.5px;
+}
+
+.btn.primary.btn-sm,
+.studio-topbar .btn.primary.btn-sm {
+  border-width: 2.5px;
+  border-radius: 12px;
+  box-shadow: 3.5px 4.5px 0 var(--sk-soft);
+  padding: 5.5px 13px;
+  font-size: 12.5px;
+}
+
+.btn.primary:hover:not(:disabled) {
+  color: var(--sk-ink);
+  background: var(--sk-wash);
+  border-color: var(--sk-ink);
+  box-shadow: 6px 7.5px 0 var(--sk-soft);
+  transform: translateY(-2px);
+}
+
+.btn.primary:active:not(:disabled) {
+  color: #ffffff;
+  background: var(--sk-ink);
+  transform: translate(3px, 4px) scale(1.03, 0.93);
+  box-shadow: 1px 1px 0 var(--sk-soft);
+}
+
+/* Anime Black-and-White Impact Frame Flash on Primary Click */
+.btn.primary.sk-impact-frame {
+  background: var(--sk-ink) !important;
+  color: #ffffff !important;
+  box-shadow: 0 0 0 3px var(--sk-acc) !important;
+  transform: scale(1.04, 0.92) !important;
+}
+
+/* Sakuga Periwinkle / Violet Accent Button (.btn.cyan) */
+.btn.cyan {
+  color: var(--sk-ink);
+  background: var(--sk-wash-deep);
+  border: 2.2px solid var(--sk-ink);
+  border-radius: 12px;
+  box-shadow: 3px 4px 0 var(--sk-soft);
+  font-weight: 800;
+}
+
+.btn.cyan:hover:not(:disabled) {
+  background: var(--sk-pri);
+  color: #ffffff;
+  border-color: var(--sk-ink);
+  box-shadow: 4px 5px 0 var(--sk-ink);
+  transform: translateY(-1.5px);
+}
+
+.btn.cyan:active:not(:disabled) {
+  transform: translate(2px, 2.5px);
+  box-shadow: 1px 1px 0 var(--sk-ink);
+}
+
+/* Ink Active Toggle Button (Zoom Fit / Active Tool Pills) */
+.btn.ink-active {
+  background: var(--sk-ink);
+  color: #ffffff;
+  border-color: var(--sk-ink);
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+.btn.ink-active:hover:not(:disabled) {
+  background: var(--sk-pri-deep);
+  color: #ffffff;
+  border-color: var(--sk-ink);
+}
+
+.btn.danger-btn:hover:not(:disabled) {
+  background: var(--sk-acc-soft);
+  border-color: var(--sk-crimson);
+  color: var(--sk-crimson);
+  box-shadow: 2.5px 3px 0 var(--sk-acc);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none !important;
+}
+
+.panel-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+}
+
+.panel-toggle-group .btn.icon-only {
+  width: 31px;
+  height: 31px;
+  border-radius: 10px;
+  border: 1.5px solid var(--sk-line);
+  background: var(--sk-card);
+  color: var(--sk-mute);
+}
+
+.panel-toggle-group .btn.icon-only + .btn.icon-only {
+  border-left: 1.5px solid var(--sk-line);
+}
+
+.panel-toggle-group .btn.icon-only.is-on {
+  border-color: var(--sk-ink);
+  background: var(--sk-wash-deep);
+  color: var(--sk-ink);
+  box-shadow: 2px 2.5px 0 var(--sk-soft);
+}
+
+/* Task Pill & System Pill */
+.task-pill,
+.system-pill {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 11.5px;
+  font-weight: 750;
+  flex-shrink: 0;
+}
+
+.system-pill {
+  max-width: 260px;
+}
+
+.task-pill.is-running {
+  border: 2px solid var(--sk-ink);
+  background: var(--sk-wash-deep);
+  color: var(--sk-ink);
+  box-shadow: 3px 3.5px 0 var(--sk-soft);
+}
+
+.task-pill.is-failed {
+  border: 2px solid var(--sk-crimson);
+  background: var(--sk-acc-soft);
+  color: var(--sk-crimson);
+  box-shadow: 3px 3px 0 var(--sk-acc);
+}
+
+.task-pill-bar {
+  height: 3.5px;
+  background: rgb(29 26 74 / 0.12);
+}
+
+.task-pill-bar > span {
+  background: linear-gradient(90deg, var(--sk-pri), var(--sk-acc));
+}
+
+.system-pill .dot {
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--sk-ink);
+}
+
+.system-pill.warn {
+  border-color: var(--sk-ink);
+  background: var(--sk-amber-bg);
+  color: var(--sk-amber);
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+.system-pill.err {
+  border-color: var(--sk-crimson);
+  background: var(--sk-acc-soft);
+  color: var(--sk-crimson);
+}
+
+/* Subtabs & Job History Chips */
+.subtab-pill {
+  padding: 5.5px 12px;
+  font-size: 12px;
+}
+
+.subtab-pill.active,
+.job-tab-chip.active {
+  background: var(--sk-ink);
+  border-color: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 3px 3.5px 0 var(--sk-soft);
+}
+
+/* ==================== Sakuga Inputs, Selects, Textareas ==================== */
+.studio-shell :is(input[type="text"], input[type="number"], input[type="password"], input[type="url"], select, textarea) {
+  border: 2px solid var(--sk-ink);
+  border-radius: 11px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  padding: 7px 11px;
+  font-size: 13px;
+  font-weight: 550;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+  transition: box-shadow 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.studio-shell :is(input[type="text"], input[type="number"], input[type="password"], input[type="url"], select, textarea)::placeholder {
+  color: var(--sk-dim);
+  font-weight: 500;
+}
+
+.studio-shell :is(input[type="text"], input[type="number"], input[type="password"], input[type="url"], select, textarea):focus {
+  outline: none;
+  border-color: var(--sk-ink);
+  box-shadow: 0 0 0 3px var(--sk-acc), 4px 5px 0 var(--sk-soft);
+}
+
+.studio-shell select {
+  height: 36px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.style-card .settings-grid-2 select,
+.style-card .settings-grid-2 input {
+  font-size: 12px;
+  padding: 6px 8px;
+}
+
+/* Sakuga Checkboxes & Radios */
+.studio-shell input:is([type="checkbox"], [type="radio"], [type="range"]) {
+  accent-color: var(--sk-pri);
+}
+
+@media (forced-colors: none) {
+  .studio-shell input[type="checkbox"] {
+    appearance: none;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    margin: 0 6px 0 1px;
+    vertical-align: middle;
+    border: 2.6px solid var(--sk-ink);
+    border-radius: 7px;
+    background: var(--sk-card);
+    box-shadow: 2.5px 3px 0 var(--sk-soft);
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.14s ease;
+  }
+
+  .studio-shell input[type="checkbox"]:hover:not(:disabled) {
+    transform: translateY(-1px);
+  }
+
+  .studio-shell input[type="checkbox"]:checked {
+    background: var(--sk-card);
+  }
+
+  .studio-shell input[type="checkbox"]:checked::after {
+    content: "";
+    width: 9px;
+    height: 5px;
+    border: solid var(--sk-ink);
+    border-width: 0 0 2.8px 2.8px;
+    transform: translateY(-1px) rotate(-45deg);
+    animation: sk-ink-pop 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .studio-shell input[type="checkbox"]:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  :is(.format-choices, .quality-choices) input[type="radio"] {
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    margin: 0;
+    flex: none;
+    align-self: center;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    border: 2.6px solid var(--sk-ink);
+    background: var(--sk-card);
+    box-shadow: 2.5px 3px 0 var(--sk-soft);
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  :is(.format-choices, .quality-choices) input[type="radio"]:checked::after {
+    content: "";
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--sk-pri);
+    border: 1.5px solid var(--sk-ink);
+    animation: sk-ink-pop 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+}
+
+@keyframes sk-ink-pop {
+  0% {
+    scale: 0.3;
+    opacity: 0.4;
+  }
+  70% {
+    scale: 1.2;
+  }
+  100% {
+    scale: 1;
+    opacity: 1;
+  }
+}
+
+/* ==================== Sakuga Cel-Shaded Progress Bar ==================== */
+/* Modeled after <sakuga-progress>: thick ink capsule + Sakura pink fill + skewed white anime cel shine */
+.progress-track {
+  height: 16px;
+  border: 2.8px solid var(--sk-ink);
+  border-radius: 999px;
+  background: var(--sk-card);
+  box-shadow: 3px 4px 0 var(--sk-soft);
+  overflow: hidden;
+  position: relative;
+}
+
+.progress-fill {
+  position: relative;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--sk-acc);
+  border-right: 2.5px solid var(--sk-ink);
+  transition: width 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+}
+
+.progress-fill.cyan {
+  background: var(--sk-pri);
+}
+
+.progress-fill.done {
+  background: var(--sk-emerald);
+}
+
+.progress-fill.crimson {
+  background: var(--sk-crimson);
+}
+
+/* Glossy Skewed White Anime Cel Highlights */
+.progress-fill::before,
+.progress-fill::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  height: 4px;
+  background: rgb(255 255 255 / 0.92);
+  border-radius: 999px;
+  transform: skewX(-28deg);
+  pointer-events: none;
+}
+
+.progress-fill::before {
+  left: 8px;
+  width: 24px;
+}
+
+.progress-fill::after {
+  left: 38px;
+  width: 9px;
+}
+
+/* ==================== Bookshelf Gallery View (The Manga Showcase) ==================== */
+.bookshelf-page {
+  max-width: 1140px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 26px 24px 72px;
+  gap: 24px;
+  position: relative;
+}
+
+/* Hero Banner with Tasteful Manga Halftone Corner */
+.bookshelf-hero {
+  flex-shrink: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 22px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: var(--sk-r-card);
+  background: var(--sk-card);
+  overflow: hidden;
+}
+
+.bookshelf-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto auto;
+  width: 280px;
+  height: 150px;
+  background-image: var(--sk-halftone);
+  background-size: 9px 9px;
+  -webkit-mask-image: radial-gradient(ellipse at top right, #000 10%, transparent 72%);
+  mask-image: radial-gradient(ellipse at top right, #000 10%, transparent 72%);
+  pointer-events: none;
+}
+
+.bookshelf-header {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.bookshelf-title-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.shelf-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: italic 800 11px/1 var(--gallery-display);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sk-pri-deep);
+}
+
+.bookshelf-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bookshelf-title-block h1 {
+  margin: 0;
+  font: italic 900 30px/1.1 var(--gallery-display);
+  letter-spacing: -0.025em;
+  color: var(--sk-ink);
+}
+
+.shelf-stats-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shelf-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--sk-wash);
+  border: 1.5px solid var(--sk-line);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--sk-ink);
+}
+
+.shelf-stat-chip.is-warn {
+  background: var(--sk-amber-bg);
+  border-color: var(--sk-ink);
+  color: var(--sk-amber);
+}
+
+.bookshelf-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bookshelf-actions .btn.primary {
+  min-height: 42px;
+  padding: 8px 18px;
+}
+
+/* Sakuga Search Input */
+.search-input-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 14px;
+  border: 2.5px solid var(--sk-ink);
+  border-radius: 14px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: 4px 5px 0 var(--sk-soft);
+  transition: box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.search-input-wrap:focus-within {
+  box-shadow: 0 0 0 3px var(--sk-acc), 5px 6px 0 var(--sk-soft);
+}
+
+.search-input-wrap .bookshelf-search {
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  width: 200px !important;
+  height: 100% !important;
+  padding: 0 !important;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sk-ink);
+}
+
+.search-input-wrap .bookshelf-search:focus {
+  box-shadow: none !important;
+}
+
+/* Format Filter Ribbon */
+.shelf-filter-bar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1.5px solid var(--sk-line);
+}
+
+.shelf-format-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.format-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 999px;
+  background: var(--sk-card);
+  color: var(--sk-mute);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.16s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.format-pill:hover:not(.active) {
+  border-color: var(--sk-ink);
+  color: var(--sk-ink);
+  transform: translateY(-1px);
+}
+
+.format-pill.active {
+  border: 2px solid var(--sk-ink);
+  background: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+.format-pill .pill-num {
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+
+.shelf-hint-note {
+  font-size: 11.5px;
+  color: var(--sk-mute);
+}
+
+/* Manga Tankobon Gallery Grid */
+.bookshelf-grid {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 244px), 1fr));
+  gap: 24px 20px;
+  align-items: stretch;
+}
+
+/* Quiet Outer Gallery Frame + Chunky Inked Inner Tankobon Cover */
+.book-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--sk-card);
+  border: 1.5px solid var(--sk-line);
+  border-radius: var(--sk-r-card);
+  box-shadow: none;
+  overflow: visible;
+  transition:
+    transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1),
+    border-color 0.16s ease,
+    box-shadow 0.2s ease;
+}
+
+.book-card:hover {
+  border-color: var(--sk-ink);
+  transform: translateY(-4px);
+  box-shadow: 6px 7px 0 var(--sk-soft);
+}
+
+.book-card.is-running-card {
+  border: 2px solid var(--sk-ink);
+  box-shadow: 5px 6px 0 var(--sk-pri);
+}
+
+.book-media {
+  position: relative;
+  min-width: 0;
+  padding: 16px 16px 14px;
+  border-radius: 16.5px 16.5px 0 0;
+  background-color: var(--sk-wash);
+  background-image: var(--sk-halftone);
+  background-size: 9px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.book-cover {
+  position: relative;
+  width: 100%;
+  height: clamp(238px, 23vw, 316px);
+  padding: 0;
+  border: 2.6px solid var(--sk-ink);
+  border-radius: 10px;
+  background: var(--sk-card);
+  box-shadow: 5px 6px 0 var(--sk-soft);
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.22s ease;
+}
+
+.book-card:hover .book-cover {
+  transform: translateY(-3px) rotate(-0.6deg);
+  box-shadow: 7px 8px 0 var(--sk-soft);
+}
+
+.book-cover img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: cover;
+  object-position: top center;
+  display: block;
+  transition: transform 0.28s ease-out;
+}
+
+.book-card:hover .book-cover img {
+  transform: scale(1.025);
+}
+
+.book-cover-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  background: var(--sk-card);
+  color: var(--sk-mute);
+  font-weight: 800;
+}
+
+/* Tankobon Format & Status Stamps on Stage */
+.book-stamp-tl,
+.book-stamp-tr {
+  position: absolute;
+  top: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2.5px 8px;
+  border: 2px solid var(--sk-ink);
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 850;
+  line-height: 1.25;
+  pointer-events: none;
+  box-shadow: 2px 2.5px 0 var(--sk-soft);
+}
+
+.book-stamp-tl {
+  left: 10px;
+  background: var(--sk-ink);
+  color: #ffffff;
+  font-style: italic;
+  transform: skewX(-8deg);
+}
+
+.book-stamp-tr {
+  right: 10px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+}
+
+.book-stamp-tr.is-warn {
+  background: var(--sk-amber-bg);
+  color: var(--sk-amber);
+}
+
+.book-stamp-tr.is-ok {
+  background: var(--sk-emerald-bg);
+  color: var(--sk-emerald);
+}
+
+/* Hover Slide-In Manga Action Ribbon */
+.book-hover-cta {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 3;
+  padding: 4px 10px;
+  border: 2px solid var(--sk-ink);
+  border-radius: 999px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  font: italic 800 11px/1.2 var(--gallery-display);
+  box-shadow: 3px 3px 0 var(--sk-acc);
+  opacity: 0;
+  transform: translateY(8px) scale(0.92);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.book-card:hover .book-hover-cta {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* Live Job Ribbon over Cover */
+.book-live-ribbon {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 4;
+  width: auto;
+  padding: 7px 10px 8px;
+  border: 2.2px solid var(--sk-ink);
+  border-radius: 12px;
+  background: rgb(29 26 74 / 0.94);
+  color: #ffffff;
+  box-shadow: 3px 4px 0 var(--sk-acc);
+  cursor: pointer;
+}
+
+.book-live-ribbon-text {
+  color: #ffffff;
+  font-size: 11px;
+}
+
+.book-live-hairline {
+  height: 6px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.22);
+  overflow: hidden;
+}
+
+.book-live-hairline > span {
+  background: linear-gradient(90deg, var(--sk-soft), var(--sk-acc));
+  border-radius: 999px;
+}
+
+/* Card Footer — Echoing Sakuga Gallery's Clean Hairline Action Footer */
+.book-body {
+  flex: 1;
+  padding: 13px 15px 15px;
+  border-top: 1.5px solid var(--sk-line);
+  background: var(--sk-card);
+  border-radius: 0 0 16.5px 16.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.book-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.book-title-row h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 850;
+  line-height: 1.32;
+  color: var(--sk-ink);
+  -webkit-line-clamp: 2;
+}
+
+.book-open,
+.thumb-name {
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.book-open:hover,
+.thumb-name:hover {
+  color: var(--sk-pri-deep);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+.book-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--sk-mute);
+  margin-top: auto;
+}
+
+.book-lang-pill {
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: var(--sk-wash);
+  border: 1.5px solid var(--sk-line);
+  color: var(--sk-ink);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.book-delete-confirm {
+  background: var(--sk-acc-soft);
+  border: 2px solid var(--sk-crimson);
+  border-radius: 12px;
+  padding: 10px;
+}
+
+/* Single-Work Featured Editorial Showcase */
+@media (min-width: 761px) {
+  .single-work {
+    grid-template-columns: 1fr;
+  }
+
+  .single-work .book-card {
+    display: grid;
+    grid-template-columns: minmax(260px, 370px) minmax(0, 1fr);
+    align-items: stretch;
+    border: 2px solid var(--sk-ink);
+    box-shadow: 7px 8px 0 var(--sk-soft);
+  }
+
+  .single-work .book-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 9px 10px 0 var(--sk-soft);
+  }
+
+  .single-work .book-media {
+    border-radius: 16px 0 0 16px;
+    border-right: 1.5px solid var(--sk-line);
+    padding: 24px;
+  }
+
+  .single-work .book-cover {
+    height: min(46vh, 410px);
+    max-width: 295px;
+  }
+
+  .single-work .book-body {
+    border-top: 0;
+    border-radius: 0 16px 16px 0;
+    padding: 28px 32px;
+    justify-content: center;
+    gap: 14px;
+  }
+
+  .single-work .book-title-row h3 {
+    font: italic 900 clamp(24px, 2.5vw, 34px)/1.15 var(--gallery-display);
+    -webkit-line-clamp: 3;
+  }
+
+  .single-work .book-meta {
+    margin-top: 0;
+    justify-content: flex-start;
+    gap: 12px;
+    font-size: 13px;
+  }
+}
+
+.shelf-featured-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+/* Empty Bookshelf Welcome Hero Card */
+.bookshelf-empty {
+  flex-shrink: 0;
+  position: relative;
+  margin: 12px auto 0;
+  width: min(100%, 660px);
+  padding: 36px 34px;
+  border: 3px solid var(--sk-ink);
+  border-radius: 22px;
+  background: var(--sk-card);
+  box-shadow: 8px 9px 0 var(--sk-soft);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  overflow: hidden;
+}
+
+.bookshelf-empty::after {
+  content: "";
+  position: absolute;
+  inset: auto -20px -20px auto;
+  width: 220px;
+  height: 150px;
+  background-image: var(--sk-halftone-pink);
+  background-size: 9px 9px;
+  -webkit-mask-image: radial-gradient(ellipse at bottom right, #000 10%, transparent 72%);
+  mask-image: radial-gradient(ellipse at bottom right, #000 10%, transparent 72%);
+  pointer-events: none;
+}
+
+.empty-speech-tag {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border: 2.2px solid var(--sk-ink);
+  border-radius: 999px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  font: italic 850 12px/1.2 var(--gallery-display);
+  box-shadow: 3px 3.5px 0 var(--sk-acc);
+}
+
+.bookshelf-empty h2 {
+  margin: 0;
+  font: italic 900 26px/1.18 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+.bookshelf-empty p {
+  margin: 0;
+  color: var(--sk-mute);
+  font-size: 14px;
+  line-height: 1.65;
+  max-width: 48ch;
+}
+
+.empty-steps-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+
+.empty-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 10px;
+  background: var(--sk-wash);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--sk-ink);
+}
+
+.empty-step-pill strong {
+  color: var(--sk-pri-deep);
+  font-style: italic;
+}
+
+/* ==================== Studio Reader / Editor Layout ==================== */
+.left-sidebar {
+  border-right: 1.5px solid var(--sk-line);
+  background: var(--sk-card);
+}
+
+.right-sidebar {
+  border-left: 1.5px solid var(--sk-line);
+  background: var(--sk-card);
+}
+
+.sidebar-section-header {
+  padding: 11px 11px 10px;
+  border-bottom: 1.5px solid var(--sk-line);
+  background: var(--sk-page);
+  gap: 9px;
+}
+
+.count-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sk-wash);
+  border: 1.5px solid var(--sk-line);
+  color: var(--sk-ink);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+/* Filmstrip Manga Contact-Sheet Thumbnails */
+.filmstrip-scroll {
+  padding: 9px 8px;
+  gap: 7px;
+}
+
+.chapter-divider {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 2px solid var(--sk-ink);
+  background: var(--sk-ink);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 850;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+  margin: 6px 0 6px;
+}
+
+.thumb-card {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 1.5px solid transparent;
+  border-radius: 12px;
+  background: var(--sk-card);
+  box-shadow: none;
+  transform: none;
+  transition: all 0.16s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.thumb-card:hover {
+  border-color: var(--sk-line);
+  background: var(--sk-wash);
+  transform: translateX(2px);
+  box-shadow: none;
+}
+
+.thumb-card.active {
+  border: 2.2px solid var(--sk-ink);
+  background: var(--sk-wash);
+  box-shadow: 3.5px 4px 0 var(--sk-soft);
+  transform: none;
+}
+
+.thumb-img-wrap {
+  position: relative;
+  border: 2px solid var(--sk-ink);
+  border-radius: 7px;
+  padding: 0;
+  background: var(--sk-card);
+  cursor: pointer;
+  overflow: hidden;
+  aspect-ratio: 3 / 4;
+}
+
+.thumb-img-wrap img {
+  object-fit: cover;
+  object-position: top center;
+}
+
+.thumb-page-stamp {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--sk-ink);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 850;
+  line-height: 1.2;
+}
+
+.thumb-card.active .thumb-page-stamp {
+  background: var(--sk-acc);
+  color: #ffffff;
+}
+
+.thumb-meta {
+  min-width: 0;
+  gap: 4px;
+}
+
+.thumb-meta-row {
+  min-width: 0;
+}
+
+.thumb-name {
+  font: 750 12.5px/1.35 var(--font-sans);
+  color: var(--sk-ink);
+}
+
+.thumb-sub {
+  font-size: 10.5px;
+  color: var(--sk-mute);
+}
+
+.thumb-status {
+  position: static;
+  align-self: flex-start;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  border: 1.5px solid var(--sk-ink);
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.thumb-status.ok {
+  background: var(--sk-emerald-bg);
+  color: var(--sk-emerald);
+}
+
+.thumb-status.warn {
+  background: var(--sk-amber-bg);
+  color: var(--sk-amber);
+}
+
+.thumb-status.syncing {
+  background: var(--sk-pri);
+  color: #ffffff;
+}
+
+.thumb-del-btn {
+  border-radius: 7px;
+}
+
+.empty-filmstrip {
+  padding: 24px 12px;
+  border: 2px dashed var(--sk-line);
+  border-radius: 14px;
+  background: var(--sk-wash);
+}
+
+/* ==================== Center Canvas Drafting Stage ==================== */
+.canvas-column {
+  background: var(--sk-wash);
+}
+
+.canvas-toolbar {
+  padding: 10px 14px;
+  background: var(--sk-page);
+  border-bottom: 1.5px solid var(--sk-line);
+  gap: 10px;
+}
+
+/* Drafting Board Backdrop with Subtle Ben-Day Dots */
+.canvas-viewport {
+  background-color: var(--sk-wash);
+  background-image: var(--sk-halftone);
+  background-size: 12px 12px;
+  container-type: size;
+  padding: 20px;
+}
+
+/* Manuscript Frame — Preserves Exact Inner Image & Overlay Coordinates */
+.stage-frame {
+  border: 2.5px solid var(--sk-ink);
+  border-radius: 4px;
+  box-shadow: 7px 8px 0 var(--sk-soft);
+  background: #ffffff;
+}
+
+/* Split-Screen Curtain in Sakuga Pink & Indigo Ink */
+.split-divider {
+  width: 3px;
+  background: var(--sk-acc);
+  box-shadow: 0 0 0 1px var(--sk-ink);
+}
+
+.split-handle {
+  padding: 5px 11px;
+  line-height: 1.25;
+  border-radius: 999px;
+  border: 2.5px solid var(--sk-ink);
+  background: var(--sk-acc);
+  color: #ffffff;
+  font-weight: 900;
+  box-shadow: 3px 3px 0 var(--sk-ink);
+}
+
+.split-tag {
+  padding: 4px 11px;
+  line-height: 1.25;
+  border-radius: 999px;
+  border: 2px solid var(--sk-ink);
+  background: rgb(255 255 255 / 0.96);
+  color: var(--sk-ink);
+  box-shadow: 3px 3px 0 var(--sk-soft);
+}
+
+.split-tag.right {
+  background: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 3px 3px 0 var(--sk-acc);
+}
+
+.side-pane-label {
+  padding: 3px 12px;
+  border-radius: 999px;
+  border: 2px solid var(--sk-ink);
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+.side-pane-label.accent {
+  background: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 2.5px 3px 0 var(--sk-acc);
+}
+
+/* Manga Shout Banners (Peek Raw & Draw Tool Hint) */
+.peek-banner,
+.tool-hint-banner {
+  padding: 7px 16px;
+  border: 2.5px solid var(--sk-ink);
+  border-radius: 999px;
+  background: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 4px 5px 0 var(--sk-acc);
+  font-style: italic;
+  font-weight: 850;
+}
+
+.tool-hint-banner {
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: 4px 5px 0 var(--sk-acc);
+}
+
+/* Manga Speech-Bubble Tooltip on Node Hover */
+.hover-bubble-tip {
+  bottom: 46px;
+  padding: 8px 14px;
+  border: 2.6px solid var(--sk-ink);
+  border-radius: 15px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: 4px 5px 0 var(--sk-soft);
+  animation: sk-bubble-pop 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.hover-bubble-tip::before,
+.hover-bubble-tip::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+}
+
+.hover-bubble-tip::after {
+  bottom: -10px;
+  border: 8px solid transparent;
+  border-top-color: var(--sk-ink);
+  border-bottom: 0;
+}
+
+.hover-bubble-tip::before {
+  bottom: -7px;
+  z-index: 1;
+  border: 6px solid transparent;
+  border-top-color: var(--sk-card);
+  border-bottom: 0;
+}
+
+@keyframes sk-bubble-pop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.tip-id {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--sk-acc);
+  border: 1.5px solid var(--sk-ink);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 850;
+}
+
+/* Bottom Telemetry Statusbar */
+.canvas-statusbar {
+  padding: 6px 14px;
+  background: var(--sk-page);
+  border-top: 1.5px solid var(--sk-line);
+  font-size: 11px;
+  color: var(--sk-mute);
+  gap: 12px;
+}
+
+.canvas-statusbar > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-statusbar > span:nth-child(2) {
+  flex-shrink: 0;
+}
+
+.canvas-statusbar strong {
+  color: var(--sk-emerald);
+  font-weight: 850;
+}
+
+.hero-card {
+  max-width: 480px;
+  padding: 32px 28px;
+  background: var(--sk-card);
+  border: 3px solid var(--sk-ink);
+  border-radius: 20px;
+  box-shadow: 7px 8px 0 var(--sk-soft);
+}
+
+.hero-card h2 {
+  font: italic 900 22px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+/* ==================== Right Inspector Panel ==================== */
+.inspector-scroll {
+  padding: 14px;
+  scrollbar-gutter: stable;
+}
+
+.inspector-body {
+  gap: 16px;
+}
+
+.stepper-label {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--sk-wash);
+  border: 1.5px solid var(--sk-line);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--sk-ink);
+}
+
+.node-quick-actions {
+  gap: 6px;
+}
+
+/* Manga Dialogue Source Quote Card */
+.source-quote-box {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px 11px 14px;
+  border: 1.5px solid var(--sk-line);
+  border-left: 4px solid var(--sk-pri);
+  border-radius: 12px;
+  background: var(--sk-wash);
+}
+
+.quote-head {
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--sk-mute);
+}
+
+.quote-text {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--sk-ink);
+}
+
+.budget-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sk-wash);
+  border: 1.5px solid var(--sk-line);
+  font-size: 10.5px;
+  color: var(--sk-ink);
+}
+
+.budget-pill.over {
+  background: var(--sk-acc-soft);
+  border-color: var(--sk-crimson);
+  color: var(--sk-crimson);
+}
+
+.style-card {
+  padding: 13px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 15px;
+  background: var(--sk-card);
+  gap: 11px;
+}
+
+.style-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: italic 850 13.5px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+.style-card-title::before {
+  content: "";
+  width: 6px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--sk-pri);
+  border: 1.5px solid var(--sk-ink);
+  transform: skewX(-12deg);
+}
+
+.color-chip {
+  padding: 5px 8px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 10px;
+  background: var(--sk-wash);
+  font-weight: 700;
+}
+
+.color-chip input[type="color"] {
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+  border: 2px solid var(--sk-ink);
+}
+
+.subtle-details {
+  padding: 10px 12px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 13px;
+  background: var(--sk-wash);
+}
+
+.subtle-details summary {
+  color: var(--sk-ink);
+  font-size: 12.5px;
+  font-weight: 750;
+}
+
+.reason-tag {
+  border-radius: 999px;
+  border: 1.5px solid var(--sk-ink);
+  padding: 2px 8px;
+  font-weight: 750;
+}
+
+/* Script Cards */
+.script-card {
+  padding: 11px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 14px;
+  background: var(--sk-card);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.script-card:hover {
+  border-color: var(--sk-ink);
+}
+
+.script-card.active {
+  border: 2.2px solid var(--sk-ink);
+  background: var(--sk-wash);
+  box-shadow: 3.5px 4px 0 var(--sk-soft);
+}
+
+/* Inspector Sticky Footer */
+.inspector-footer {
+  padding: 11px 13px;
+  border-top: 1.5px solid var(--sk-line);
+  background: var(--sk-page);
+  gap: 8px;
+}
+
+.dirty-banner {
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 2px solid var(--sk-ink);
+  background: var(--sk-acc-soft);
+  color: var(--sk-crimson);
+  box-shadow: 2.5px 3px 0 var(--sk-acc);
+}
+
+.empty-inspector {
+  padding: 32px 16px;
+  border: 2px dashed var(--sk-line);
+  border-radius: 16px;
+  background: var(--sk-wash);
+}
+
+/* ==================== Modals, Dropdowns & Global Drop ==================== */
+.modal-backdrop,
+.drawer-backdrop {
+  background: rgb(29 26 74 / 0.34);
+  backdrop-filter: blur(3px);
+}
+
+.panel-card,
+.modal-dialog,
+.shortcuts-dialog {
+  background: var(--sk-card);
+  border: 3px solid var(--sk-ink);
+  border-radius: 20px;
+  box-shadow: 8px 9px 0 var(--sk-soft);
+  animation: sk-dialog-pop 0.2s cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+.modal-dialog {
+  max-height: calc(100dvh - 32px);
+}
+
+.shortcuts-dialog {
+  width: min(470px, 100%);
+  padding: 18px 20px;
+}
+
+@keyframes sk-dialog-pop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.panel-title {
+  font: italic 850 16px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+  padding-bottom: 11px;
+  border-bottom: 1.5px solid var(--sk-line);
+}
+
+.shortcuts-grid kbd {
+  padding: 3.5px 9px;
+  border: 2px solid var(--sk-ink);
+  border-radius: 8px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+  font-weight: 850;
+}
+
+/* Crisp Sakuga Dropdown Menus */
+.dropdown-menu {
+  border: 2.5px solid var(--sk-ink);
+  border-radius: 14px;
+  background: var(--sk-card);
+  box-shadow: 5px 6px 0 var(--sk-soft);
+  padding: 5px;
+}
+
+.dropdown-item {
+  border-radius: 9px;
+  font-weight: 700;
+}
+
+.dropdown-item:hover {
+  background: var(--sk-wash);
+}
+
+.dropdown-item.danger:hover {
+  background: var(--sk-acc-soft);
+}
+
+/* Global Drag-and-Drop Manga Splash Overlay */
+.global-drop-overlay {
+  background: rgb(29 26 74 / 0.56);
+  backdrop-filter: blur(4px);
+}
+
+.global-drop-box {
+  position: relative;
+  padding: 44px 58px;
+  border: 3.5px solid var(--sk-ink);
+  border-radius: 24px;
+  background-color: var(--sk-card);
+  background-image: var(--sk-halftone);
+  background-size: 10px 10px;
+  box-shadow: 10px 11px 0 var(--sk-acc);
+  text-align: center;
+}
+
+/* ==================== Import Modal ==================== */
+.import-header {
+  padding: 13px 16px;
+  background: var(--sk-page);
+  border-bottom: 1.5px solid var(--sk-line);
+}
+
+.import-body {
+  padding: 18px;
+  scrollbar-gutter: stable;
+}
+
+.import-dropzone {
+  border: 2.5px dashed var(--sk-ink);
+  border-radius: 16px;
+  background-color: var(--sk-wash);
+  background-image: var(--sk-halftone);
+  background-size: 10px 10px;
+  padding: 26px 18px;
+  transition: all 0.16s ease;
+}
+
+.import-dropzone:hover {
+  border-color: var(--sk-pri-deep);
+  background-color: var(--sk-wash-deep);
+}
+
+.import-dropzone.has-files {
+  border-style: solid;
+  border-color: var(--sk-ink);
+  background-image: none;
+  background-color: var(--sk-wash);
+  box-shadow: 4px 5px 0 var(--sk-soft);
+}
+
+.import-dropzone.drag-active {
+  border-style: solid;
+  border-color: var(--sk-acc);
+  background-color: var(--sk-acc-soft);
+  box-shadow: 0 0 0 3px var(--sk-acc), 6px 7px 0 var(--sk-soft);
+}
+
+.import-drop-title {
+  font: italic 850 15px/1.3 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+.import-thumb-item {
+  border: 2px solid var(--sk-ink);
+  border-radius: 10px;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+.import-thumb-remove {
+  border-radius: 6px;
+  border: 1.5px solid var(--sk-ink);
+}
+
+.import-upload-progress {
+  border: 2.2px solid var(--sk-ink);
+  border-radius: 14px;
+  background: var(--sk-wash);
+  box-shadow: 3px 4px 0 var(--sk-soft);
+}
+
+.format-choices,
+.quality-choices {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.format-choices legend {
+  padding: 0;
+  margin-bottom: 6px;
+  color: var(--sk-mute);
+  font-size: 11.5px;
+  font-weight: 750;
+}
+
+.field .format-choices label {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 3px 12px 3px 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--sk-ink);
+}
+
+.source-comic-card {
+  padding: 9px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 14px;
+  background: var(--sk-card);
+  transition: all 0.16s ease;
+}
+
+.source-comic-card:hover {
+  border-color: var(--sk-ink);
+  background: var(--sk-wash);
+  box-shadow: 3px 4px 0 var(--sk-soft);
+  transform: translateY(-1px);
+}
+
+.source-comic-cover {
+  border: 2px solid var(--sk-ink);
+  border-radius: 8px;
+}
+
+.direct-ready-box {
+  border: 2px solid var(--sk-ink);
+  border-radius: 14px;
+  background: var(--sk-wash);
+  box-shadow: 3px 4px 0 var(--sk-soft);
+}
+
+/* ==================== Settings Modal ==================== */
+.settings-section-title {
+  font: italic 850 15.5px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+.settings-section-title small {
+  font-style: normal;
+  font-family: var(--font-sans);
+  color: var(--sk-mute);
+  font-weight: 600;
+  font-size: 12px;
+  margin-left: 6px;
+}
+
+.provider-choice {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1.5px solid var(--sk-line);
+  background: var(--sk-card);
+  color: var(--sk-mute);
+  font: 700 12px/1.3 var(--font-sans);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.provider-choice:hover {
+  border-color: var(--sk-ink);
+  color: var(--sk-ink);
+}
+
+.provider-choice[aria-pressed="true"] {
+  border: 2px solid var(--sk-ink);
+  background: var(--sk-ink);
+  color: #ffffff;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+}
+
+.quality-choices {
+  display: grid;
+  gap: 8px;
+}
+
+.quality-choices legend {
+  padding: 0;
+  margin-bottom: 6px;
+}
+
+.quality-choices label {
+  width: 100%;
+  padding: 10px 13px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 13px;
+  background: var(--sk-card);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.quality-choices label:hover {
+  border-color: var(--sk-ink);
+  background: var(--sk-wash);
+}
+
+.quality-choices label:has(input:checked) {
+  border: 2.2px solid var(--sk-ink);
+  background: var(--sk-wash);
+  box-shadow: 3.5px 4px 0 var(--sk-soft);
+}
+
+.quality-choices strong,
+.quality-choices small {
+  display: block;
+}
+
+.quality-choices strong {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--sk-ink);
+}
+
+.quality-choices small {
+  color: var(--sk-mute);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-auth {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 2px solid var(--sk-ink);
+  border-left: 5px solid var(--sk-amber);
+  border-radius: 14px;
+  background: var(--sk-amber-bg);
+}
+
+.error-banner,
+.ok-banner,
+.warn-banner {
+  border-radius: 12px;
+  border-width: 2.2px;
+  box-shadow: 3px 3.5px 0 var(--sk-soft);
+}
+
+.kv-grid {
+  padding: 9px 12px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 12px;
+  background: var(--sk-wash);
+}
+
+/* ==================== Slide-Over Job Monitor Drawer ==================== */
+.job-drawer {
+  border-left: 3px solid var(--sk-ink);
+  border-radius: 22px 0 0 22px;
+  box-shadow: -7px 0 0 var(--sk-soft);
+  max-width: 100vw;
+  animation: sk-drawer-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sk-drawer-in {
+  from {
+    transform: translateX(36px);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.job-drawer-head {
+  height: 58px;
+  padding: 0 18px;
+  background: var(--sk-page);
+  border-bottom: 1.5px solid var(--sk-line);
+}
+
+.job-drawer-head strong {
+  font: italic 850 16px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+.sse-pill {
+  border-radius: 999px;
+  padding: 2.5px 9px;
+  border: 1.8px solid var(--sk-ink);
+}
+
+.job-hero-card {
+  padding: 16px;
+  border: 2.5px solid var(--sk-ink);
+  border-radius: 16px;
+  background: var(--sk-card);
+  box-shadow: 5px 6px 0 var(--sk-soft);
+}
+
+.job-hero-title {
+  font: italic 900 17px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+}
+
+.job-state-tag {
+  border-radius: 999px;
+  border: 2px solid var(--sk-ink);
+  padding: 3px 10px;
+}
+
+.job-bar-pct {
+  font-style: italic;
+  font-weight: 900;
+  color: var(--sk-ink);
+  transform: skewX(-10deg);
+}
+
+.job-kpi {
+  padding: 8px 10px;
+  border: 1.5px solid var(--sk-line);
+  border-radius: 12px;
+  background: var(--sk-wash);
+}
+
+.job-kpi strong {
+  font-style: italic;
+  font-weight: 900;
+}
+
+/* Per-Page Pipeline Matrix Tiles */
+.unit-cell {
+  border: 2px solid var(--sk-ink);
+  border-radius: 10px;
+  box-shadow: 2.5px 3px 0 var(--sk-soft);
+  transition: transform 0.14s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.14s ease;
+}
+
+.unit-cell.clickable:hover {
+  transform: translateY(-2px);
+  box-shadow: 3.5px 4.5px 0 var(--sk-acc);
+}
+
+.unit-cell.is-queued {
+  border-color: var(--sk-line);
+  box-shadow: none;
+}
+
+.unit-cell.is-hot {
+  background: var(--sk-acc-soft);
+  border-color: var(--sk-ink);
+  color: var(--sk-crimson);
+  box-shadow: 2.5px 3px 0 var(--sk-acc);
+}
+
+.unit-cell.is-done {
+  background: var(--sk-emerald-bg);
+  border-color: var(--sk-ink);
+  color: var(--sk-emerald);
+}
+
+/* ==================== Sakuga Skid-In Toast Cards ==================== */
+/* Modeled directly after <sakuga-toast>: thick ink border, white card, lavender shadow, circular icon badge */
+.toast-stack {
+  right: 20px;
+  bottom: 42px;
+  gap: 10px;
+}
+
+.toast-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px 10px 12px;
+  border: 2.8px solid var(--sk-ink);
+  border-radius: 15px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: 5px 6px 0 var(--sk-soft);
+  font-size: 13px;
+  font-weight: 800;
+  max-width: 380px;
+  animation: sk-toast-skid 0.3s cubic-bezier(0.2, 0.9, 0.25, 1.18);
+}
+
+.toast-item.ok,
+.toast-item.info,
+.toast-item.err {
+  background: var(--sk-card);
+  color: var(--sk-ink);
+}
+
+.toast-item.err {
+  box-shadow: 5px 6px 0 var(--sk-acc);
+}
+
+.toast-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--sk-ink);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: #ffffff;
+}
+
+.toast-item.ok .toast-badge {
+  background: var(--sk-pri);
+}
+
+.toast-item.info .toast-badge {
+  background: var(--sk-ink);
+}
+
+.toast-item.err .toast-badge {
+  background: var(--sk-acc);
+}
+
+@keyframes sk-toast-skid {
+  0% {
+    opacity: 0;
+    transform: translateX(46px) skewX(-8deg);
+  }
+  65% {
+    opacity: 1;
+    transform: translateX(-5px) skewX(3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) skewX(0);
+  }
+}
+
+.modal-scroll-body {
+  padding-bottom: 10px;
+}
+
+.job-drawer-empty {
+  margin: auto;
+  width: min(100%, 340px);
+  padding: 28px 22px;
+  border: 2.5px dashed var(--sk-line);
+  border-radius: 18px;
+  background-color: var(--sk-wash);
+  background-image: var(--sk-halftone);
+  background-size: 9px 9px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.job-drawer-empty-title {
+  font: italic 900 18px/1.2 var(--gallery-display);
+  color: var(--sk-ink);
+  margin: 0;
+}
+
+.job-drawer-empty p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--sk-mute);
+}
+
+/* ==================== Responsive Breakpoints ==================== */
+/* Compact Studio Reader Topbar for Medium Desktop / Split Panes (761px - 1280px) */
+@media (max-width: 1280px) {
+  .view-reader .brand-manga-stamp {
+    display: none;
+  }
+
+  .view-reader .topbar-center {
+    display: none;
+  }
+
+  .view-reader .studio-topbar {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 8px 14px;
+    gap: 10px;
+  }
+
+  .view-reader .topbar-right {
+    justify-content: flex-end;
+    gap: 7px;
+  }
+}
+
+@media (max-width: 1040px) {
+  .view-reader .system-pill-text {
+    display: none;
+  }
+
+  .view-reader .system-pill {
+    padding: 0 10px;
+  }
+
+  .view-reader .brand-wordmark {
+    font-size: 20px;
+  }
+}
+
+@media (max-width: 760px) {
+  .studio-topbar,
+  .view-bookshelf .studio-topbar {
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .topbar-center,
+  .brand-manga-stamp {
+    display: none;
+  }
+
+  .view-bookshelf .studio-topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .view-bookshelf .topbar-left {
+    display: contents;
+  }
+
+  .view-bookshelf .brand-btn {
+    grid-area: 1 / 1;
+    justify-self: start;
+  }
+
+  .view-bookshelf .topbar-right {
+    grid-area: 1 / 2;
+    flex-wrap: nowrap;
+  }
+
+  .view-bookshelf .topbar-left .segmented-control {
+    grid-area: 2 / 1 / 3 / -1;
+    justify-self: start;
+  }
+
+  .view-reader .studio-topbar {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+
+  .view-reader .topbar-right {
+    flex: 1 0 100%;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .studio-topbar .system-pill-text {
+    display: none;
+  }
+
+  .bookshelf-page {
+    padding: 16px 14px 44px;
+  }
+
+  .bookshelf-hero {
+    padding: 16px;
+  }
+
+  .bookshelf-actions {
+    width: 100%;
+  }
+
+  .search-input-wrap {
+    flex: 1;
+    min-width: 140px;
+  }
+
+  .search-input-wrap .bookshelf-search {
+    width: 100% !important;
+    min-width: 0;
+  }
+
+  .studio-body {
+    position: relative;
+    grid-template-columns: 0 minmax(0, 1fr) 0 !important;
+  }
+
+  .studio-body > div:empty {
+    display: none;
+  }
+
+  .canvas-column {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+  }
+
+  .studio-sidebar {
+    position: absolute;
+    inset-block: 0;
+    z-index: 15;
+    max-width: calc(100% - 36px);
+  }
+
+  .left-sidebar {
+    left: 0;
+    width: 248px;
+    box-shadow: 6px 0 0 var(--sk-soft);
+  }
+
+  .right-sidebar {
+    right: 0;
+    width: 328px;
+    box-shadow: -6px 0 0 var(--sk-soft);
+  }
+
+  .canvas-toolbar {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+  }
+
+  .canvas-toolbar > * {
+    flex-shrink: 0;
+  }
+
+  .modal-backdrop {
+    padding: 8px;
+  }
+
+  .online-launch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .online-launch-flags,
+  .import-header,
+  .node-quick-actions {
+    flex-wrap: wrap;
+  }
+}
+
+@media (min-width: 360px) and (max-width: 760px) {
+  .view-reader .studio-topbar {
+    position: relative;
+  }
+
+  .view-reader .system-pill {
+    position: absolute;
+    inset: 12px 14px auto auto;
+  }
+}
+
+/* ==================== Accessibility: Reduced Motion ==================== */
+@media (prefers-reduced-motion: reduce) {
+  .studio-shell *,
+  .studio-shell *::before,
+  .studio-shell *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  canvas.sakuga-fx {
+    display: none !important;
+  }
+
+  .btn.primary:hover:not(:disabled),
+  .btn.primary:active:not(:disabled),
+  .book-card:hover,
+  .book-card:hover .book-cover,
+  .book-card:hover .book-cover img,
+  .seg-btn.active,
+  .seg-btn.active-cyan,
+  .import-tab-btn.active,
+  .tab-btn.active {
+    transform: none !important;
+  }
+}

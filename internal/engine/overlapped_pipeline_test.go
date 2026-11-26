@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -291,6 +295,7 @@ func TestDetectLayoutRestorePageOverlappedMerge(t *testing.T) {
 func TestDetectLayout404FallbackToAnalyze(t *testing.T) {
 	rawPNG := makeEngineTestPNG(80, 80)
 	rawB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	z0B64 := base64.StdEncoding.EncodeToString(makeEngineTestPNG(20, 20))
 	var detectCalls, analyzeCalls, renderCalls atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +319,7 @@ func TestDetectLayout404FallbackToAnalyze(t *testing.T) {
 						BBox:          []int{10, 10, 20, 20},
 						SourceText:    "おい",
 						CharBudgetMax: 10,
+						Patches:       dom.PatchLayers{ROI: []int{10, 10, 20, 20}, CleanZ0PNGB64: z0B64},
 					}},
 					Metrics: dom.PageMetrics{TotalNodes: 1},
 				},
@@ -415,5 +421,813 @@ func TestRenderStripsAndRestoresDebugPatchLayers(t *testing.T) {
 	}
 	if inputDOM.Nodes[0].Patches.SourceObservedInkPNGB64 != "strip-1" {
 		t.Fatal("input PageDOM was mutated by Render")
+	}
+}
+
+func makeColorTestPNG(w, h int, c color.NRGBA) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestRestorePageOmitsImageAndRetriesOn410(t *testing.T) {
+	rawPNG := makeEngineTestPNG(64, 64)
+	wantB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	var seenImg []string
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/restore_page" {
+			http.NotFound(w, r)
+			return
+		}
+		var req RestoreRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		seenImg = append(seenImg, req.ImagePNGB64)
+		if calls.Add(1) == 1 {
+			http.Error(w, `{"detail":"layout token evicted"}`, http.StatusGone)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(AnalyzeResponse{
+			CleanPreviewPNGB64: wantB64,
+			DOM:                dom.PageDOM{SchemaVersion: 1, Width: 64, Height: 64, FormatProfile: "manga_rtl"},
+		})
+	}))
+	defer srv.Close()
+
+	resp, err := NewClient(srv.URL).RestorePage(context.Background(), "tok-evicted", rawPNG, nil, "manga_rtl", nil, false, nil)
+	if err != nil {
+		t.Fatalf("RestorePage retry on 410 failed: %v", err)
+	}
+	if calls.Load() != 2 || len(seenImg) != 2 {
+		t.Fatalf("expected 2 attempts on 410, got %d", calls.Load())
+	}
+	if seenImg[0] != "" {
+		t.Fatalf("expected initial fast-path request to omit ImagePNGB64, got len=%d", len(seenImg[0]))
+	}
+	if seenImg[1] != wantB64 {
+		t.Fatalf("expected retry request to include raw ImagePNGB64")
+	}
+	if resp.CleanPreviewPNGB64 != wantB64 {
+		t.Fatalf("unexpected clean preview response")
+	}
+}
+
+func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
+	rawPNG := makeEngineTestPNG(120, 120)
+	rawB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	contaminatedB64 := base64.StdEncoding.EncodeToString(makeColorTestPNG(20, 20, color.NRGBA{R: 120, G: 0, B: 0, A: 255}))
+	cleanB64 := base64.StdEncoding.EncodeToString(makeColorTestPNG(20, 20, color.NRGBA{R: 250, G: 250, B: 250, A: 255}))
+
+	var restoreReqs []RestoreRequest
+	var renderSeenZ0 string
+	var failExclusion atomic.Bool
+	var renderCalls atomic.Int32
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/check_seam":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
+		case "/v1/detect_layout":
+			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
+				LayoutToken: "tok-decontam",
+				DOM: dom.PageDOM{
+					SchemaVersion: 1,
+					Width:         120,
+					Height:        120,
+					FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{
+						{ID: "node_001", Track: "primary", BBox: []int{10, 10, 40, 40}, RecognitionPending: true, CharBudgetMax: 16},
+						{ID: "node_002", Track: "aside", BBox: []int{42, 12, 24, 24}, RecognitionPending: true, CharBudgetMax: 16},
+					},
+				},
+			})
+		case "/v1/restore_page":
+			var req RestoreRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			restoreReqs = append(restoreReqs, req)
+			mu.Unlock()
+			z0 := contaminatedB64
+			if len(req.ExcludeNodeIDs) == 1 && req.ExcludeNodeIDs[0] == "node_002" {
+				if failExclusion.Load() {
+					http.Error(w, "restoration failed", http.StatusInternalServerError)
+					return
+				}
+				z0 = cleanB64
+			}
+			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
+				CleanPreviewPNGB64: rawB64,
+				DOM: dom.PageDOM{
+					SchemaVersion: 1,
+					Width:         120,
+					Height:        120,
+					FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{
+						{
+							ID:      "node_001",
+							Track:   "primary",
+							BBox:    []int{10, 10, 40, 40},
+							Patches: dom.PatchLayers{ROI: []int{10, 10, 40, 40}, CleanZ0PNGB64: z0},
+						},
+						{
+							ID:      "node_002",
+							Track:   "aside",
+							BBox:    []int{42, 12, 24, 24},
+							Patches: dom.PatchLayers{ROI: []int{42, 12, 24, 24}, CleanZ0PNGB64: contaminatedB64},
+						},
+					},
+				},
+			})
+		case "/v1/render":
+			renderCalls.Add(1)
+			var req RenderRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			renderSeenZ0 = req.DOM.Nodes[0].Patches.CleanZ0PNGB64
+			_ = json.NewEncoder(w).Encode(RenderResponse{DOM: req.DOM, CompositePNGB64: rawB64})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "decontam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.LLMVision = true
+	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, &overlappedBackend{}))
+	_, results, err := orch.TranslatePages(context.Background(), []archive.InputPage{
+		{Filename: "001.png", PNGBytes: rawPNG, Width: 120, Height: 120},
+	}, TranslateBatchOptions{WorkTitle: "Decontam", ChapterTitle: "Ch1"})
+	if err != nil {
+		t.Fatalf("TranslatePages failed: %v", err)
+	}
+	if len(restoreReqs) != 2 {
+		t.Fatalf("expected 2 RestorePage calls (initial + decontaminated), got %d", len(restoreReqs))
+	}
+	if len(restoreReqs[0].ExcludeNodeIDs) != 0 {
+		t.Fatalf("expected initial restore ExcludeNodeIDs empty, got %v", restoreReqs[0].ExcludeNodeIDs)
+	}
+	if !reflect.DeepEqual(restoreReqs[1].ExcludeNodeIDs, []string{"node_002"}) {
+		t.Fatalf("expected second restore ExcludeNodeIDs=[node_002], got %v", restoreReqs[1].ExcludeNodeIDs)
+	}
+	if renderSeenZ0 != cleanB64 {
+		t.Fatalf("expected /v1/render to receive decontaminated clean Z0")
+	}
+	if len(results) != 1 || len(results[0].DOM.Nodes) != 1 {
+		t.Fatalf("unexpected final DOM nodes: %+v", results)
+	}
+	failExclusion.Store(true)
+	_, _, err = orch.TranslatePages(context.Background(), []archive.InputPage{
+		{Filename: "001.png", PNGBytes: rawPNG, Width: 120, Height: 120},
+	}, TranslateBatchOptions{WorkTitle: "Decontam Failure", ChapterTitle: "Ch1"})
+	if err == nil || !strings.Contains(err.Error(), "excluding rejected regions") || renderCalls.Load() != 1 {
+		t.Fatalf("failed re-restoration reached render: calls=%d err=%v", renderCalls.Load(), err)
+	}
+}
+
+func TestMergeTranslatedLayoutRequiresAllTranslatedGeometry(t *testing.T) {
+	translated := dom.PageDOM{Width: 40, Height: 40, Nodes: []dom.TextNode{
+		{ID: "a", BBox: []int{1, 1, 10, 10}, SourceLines: [][]int{{2, 2, 9, 7}}, TargetText: "译文"},
+	}}
+	for name, nodes := range map[string][]dom.TextNode{
+		"missing node": nil,
+		"changed crop": {{ID: "a", BBox: []int{1, 1, 10, 10}, SourceLines: [][]int{{3, 2, 9, 7}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			restored := dom.PageDOM{Width: 40, Height: 40, Nodes: nodes}
+			if err := mergeTranslatedLayout(&restored, translated, "zh-CN"); err == nil {
+				t.Fatal("mismatched restored geometry became a renderable translation")
+			}
+		})
+	}
+}
+
+type feedbackCompressionBackend struct {
+	mu    sync.Mutex
+	calls [][]narrative.NodeTranslationRequest
+}
+
+func (*feedbackCompressionBackend) ReviewCompression(_ context.Context, _ string, candidates []narrative.CompressionCandidate) (map[string]bool, error) {
+	reviewed := make(map[string]bool)
+	for _, c := range candidates {
+		reviewed[c.ID] = true
+	}
+	return reviewed, nil
+}
+
+func (*feedbackCompressionBackend) TranscribeNodes(_ context.Context, _ []narrative.SourceNodeRequest) ([]dom.SourceTranscription, error) {
+	return nil, nil
+}
+
+func (*feedbackCompressionBackend) OrderSourceLines(_ context.Context, r narrative.SourceNodeRequest, lines []string) (narrative.SourceLineOrder, error) {
+	return narrative.SourceLineOrder{ID: r.ID}, nil
+}
+
+func (b *feedbackCompressionBackend) TranslateNodes(
+	_ context.Context,
+	_ string,
+	_ []store.DialogueTurn,
+	_ []store.GlossaryTerm,
+	nodes []narrative.NodeTranslationRequest,
+) ([]narrative.NodeTranslationResult, error) {
+	b.mu.Lock()
+	b.calls = append(b.calls, nodes)
+	callNum := len(b.calls)
+	b.mu.Unlock()
+
+	yes := true
+	out := make([]narrative.NodeTranslationResult, 0, len(nodes))
+	for _, n := range nodes {
+		if callNum >= 2 && n.ID == "n1" {
+			out = append(out, narrative.NodeTranslationResult{
+				ID:             n.ID,
+				IsText:         &yes,
+				SourceText:     n.SourceText,
+				TargetText:     "短译",
+				TargetSegments: []string{"短译"},
+			})
+			continue
+		}
+		if n.ID == "n1" {
+			out = append(out, narrative.NodeTranslationResult{
+				ID:             n.ID,
+				IsText:         &yes,
+				SourceText:     "本当に？",
+				TargetText:     "这是一段超出预算长度很多很多的译文",
+				TargetSegments: []string{"这是一段超出预算长度很多很多的译文"},
+			})
+		} else {
+			out = append(out, narrative.NodeTranslationResult{
+				ID:             n.ID,
+				IsText:         &yes,
+				SourceText:     "はい",
+				TargetText:     "是的",
+				TargetSegments: []string{"是的"},
+			})
+		}
+	}
+	return out, nil
+}
+
+func TestTranslatePagesFeedbackCompressionAndSelectiveRerender(t *testing.T) {
+	t.Run("larger type", func(t *testing.T) { checkCompressionRender(t, 23) })
+	t.Run("same size keeps full draft", func(t *testing.T) { checkCompressionRender(t, 12) })
+}
+
+func checkCompressionRender(t *testing.T, trialSize float64) {
+	t.Helper()
+	rawPNG := makeEngineTestPNG(120, 120)
+	rawB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	z0B64 := base64.StdEncoding.EncodeToString(makeEngineTestPNG(20, 20))
+	var renderReqs []RenderRequest
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/check_seam":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
+		case "/v1/detect_layout":
+			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
+				LayoutToken: "tok-compress",
+				DOM: dom.PageDOM{
+					SchemaVersion: 1,
+					Width:         120,
+					Height:        120,
+					FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{
+						{ID: "n1", Track: "primary", BBox: []int{10, 10, 40, 40}, SourceText: "本当に？", CharBudgetMax: 4, Style: dom.StyleSpec{SourceFontSizePx: 25.0}},
+						{ID: "n2", Track: "primary", BBox: []int{60, 10, 40, 40}, SourceText: "はい", CharBudgetMax: 10, Style: dom.StyleSpec{SourceFontSizePx: 25.0}},
+					},
+				},
+			})
+		case "/v1/restore_page":
+			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
+				CleanPreviewPNGB64: rawB64,
+				DOM: dom.PageDOM{
+					SchemaVersion: 1,
+					Width:         120,
+					Height:        120,
+					FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{
+						{ID: "n1", Track: "primary", BBox: []int{10, 10, 40, 40}, CharBudgetMax: 4, Style: dom.StyleSpec{SourceFontSizePx: 25.0}, Patches: dom.PatchLayers{ROI: []int{10, 10, 40, 40}, CleanZ0PNGB64: z0B64}},
+						{ID: "n2", Track: "primary", BBox: []int{60, 10, 40, 40}, CharBudgetMax: 10, Style: dom.StyleSpec{SourceFontSizePx: 25.0}, Patches: dom.PatchLayers{ROI: []int{60, 10, 40, 40}, CleanZ0PNGB64: z0B64}},
+					},
+				},
+			})
+		case "/v1/render":
+			var req RenderRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			renderReqs = append(renderReqs, req)
+			callNum := len(renderReqs)
+			mu.Unlock()
+			outDOM := req.DOM
+			outDOM.Nodes = append([]dom.TextNode(nil), req.DOM.Nodes...)
+			if callNum == 1 {
+				outDOM.Nodes[0].Layout = dom.TypesetLayout{FontSize: 12.0}
+				outDOM.Nodes[0].Patches.RenderedZ1PNGB64 = "z1-n1-initial"
+				outDOM.Nodes[0].Patches.RenderFingerprint = "fp-n1-initial"
+				outDOM.Nodes[1].Layout = dom.TypesetLayout{FontSize: 24.0}
+				outDOM.Nodes[1].Patches.RenderedZ1PNGB64 = "z1-n2-cached"
+				outDOM.Nodes[1].Patches.RenderFingerprint = "fp-n2-cached"
+			} else {
+				outDOM.Nodes[0].Layout = dom.TypesetLayout{FontSize: trialSize}
+				outDOM.Nodes[0].Patches.RenderedZ1PNGB64 = "z1-n1-compressed"
+				outDOM.Nodes[0].Patches.RenderFingerprint = "fp-n1-compressed"
+			}
+			_ = json.NewEncoder(w).Encode(RenderResponse{DOM: outDOM, CompositePNGB64: rawB64})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "compress.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.LLMVision = false
+	backend := &feedbackCompressionBackend{}
+	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, backend))
+	_, results, err := orch.TranslatePages(context.Background(), []archive.InputPage{
+		{Filename: "001.png", PNGBytes: rawPNG, Width: 120, Height: 120},
+	}, TranslateBatchOptions{WorkTitle: "Compress", ChapterTitle: "Ch1"})
+	if err != nil {
+		t.Fatalf("TranslatePages failed: %v", err)
+	}
+	if len(backend.calls) != 2 {
+		t.Fatalf("expected 2 TranslateNodes calls (initial + shrunk feedback), got %d", len(backend.calls))
+	}
+	if len(backend.calls[1]) != 1 || backend.calls[1][0].ID != "n1" || !backend.calls[1][0].SourceTextLocked || !strings.Contains(backend.calls[1][0].Correction, "LAYOUT-SHRUNK") {
+		t.Fatalf("unexpected feedback compression request: %+v", backend.calls[1])
+	}
+	if len(renderReqs) != 2 {
+		t.Fatalf("expected 2 Render calls, got %d", len(renderReqs))
+	}
+	if renderReqs[1].DOM.Nodes[0].Patches.RenderedZ1PNGB64 != "" || renderReqs[1].DOM.Nodes[0].Patches.RenderFingerprint != "" {
+		t.Fatalf("expected shrunk node n1 render cache cleared before selective rerender")
+	}
+	if renderReqs[1].DOM.Nodes[1].Patches.RenderedZ1PNGB64 != "z1-n2-cached" || renderReqs[1].DOM.Nodes[1].Patches.RenderFingerprint != "fp-n2-cached" {
+		t.Fatalf("expected untouched node n2 render cache preserved, got %+v", renderReqs[1].DOM.Nodes[1].Patches)
+	}
+	if trialSize == 12 {
+		n := results[0].DOM.Nodes[0]
+		if n.TargetText != renderReqs[0].DOM.Nodes[0].TargetText || n.Patches.RenderFingerprint != "fp-n1-initial" {
+			t.Fatalf("shortening without a size gain replaced the original: %+v", n)
+		}
+		return
+	}
+	if results[0].DOM.Nodes[0].TargetText != "短译" || results[0].DOM.Nodes[0].Layout.FontSize != trialSize {
+		t.Fatalf("expected compressed final result on n1, got %+v", results[0].DOM.Nodes[0])
+	}
+	if results[0].DOM.Nodes[0].Uncertainty.NeedsReview {
+		t.Fatalf("expected budget_overflow NeedsReview cleared after successful compression, got %+v", results[0].DOM.Nodes[0].Uncertainty)
+	}
+}
+
+type causalStreamBackend struct {
+	mu           sync.Mutex
+	seenTurnsLen []int
+	seenTurns    [][]store.DialogueTurn
+}
+
+func (*causalStreamBackend) TranscribeNodes(_ context.Context, _ []narrative.SourceNodeRequest) ([]dom.SourceTranscription, error) {
+	return nil, nil
+}
+
+func (*causalStreamBackend) OrderSourceLines(_ context.Context, r narrative.SourceNodeRequest, _ []string) (narrative.SourceLineOrder, error) {
+	return narrative.SourceLineOrder{ID: r.ID}, nil
+}
+
+func (b *causalStreamBackend) TranslateNodes(
+	_ context.Context,
+	_ string,
+	priorTurns []store.DialogueTurn,
+	_ []store.GlossaryTerm,
+	nodes []narrative.NodeTranslationRequest,
+) ([]narrative.NodeTranslationResult, error) {
+	b.mu.Lock()
+	copied := append([]store.DialogueTurn(nil), priorTurns...)
+	b.seenTurnsLen = append(b.seenTurnsLen, len(copied))
+	b.seenTurns = append(b.seenTurns, copied)
+	b.mu.Unlock()
+
+	yes := true
+	out := make([]narrative.NodeTranslationResult, 0, len(nodes))
+	for _, n := range nodes {
+		tgt := "第一段台词"
+		if n.ID == "u1_n1" {
+			tgt = "第二段接续台词"
+		}
+		out = append(out, narrative.NodeTranslationResult{
+			ID:             n.ID,
+			IsText:         &yes,
+			SourceText:     n.SourceText,
+			TargetText:     tgt,
+			TargetSegments: []string{tgt},
+		})
+	}
+	return out, nil
+}
+
+func TestTranslatePageStreamSeamStitchAndCausalOrder(t *testing.T) {
+	slice0 := makeColorTestPNG(60, 80, color.NRGBA{R: 240, G: 240, B: 240, A: 255})
+	slice1 := makeColorTestPNG(60, 80, color.NRGBA{R: 220, G: 220, B: 220, A: 255})
+	page2 := makeColorTestPNG(60, 80, color.NRGBA{R: 200, G: 200, B: 200, A: 255})
+
+	var seamCalls atomic.Int32
+	var detectNames []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/check_seam":
+			n := seamCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": n%2 == 1})
+		case "/v1/detect_layout":
+			var req AnalyzeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			isStitched := len(req.SeamSlices) == 2
+			unitTag := "u1"
+			h := 80
+			nodeID := "u1_n1"
+			if isStitched {
+				unitTag = "u0"
+				h = 160
+				nodeID = "u0_n1"
+				// Delay stitched unit slightly so worker pool would overtake if causal ordering wasn't enforced!
+				time.Sleep(15 * time.Millisecond)
+			}
+			mu.Lock()
+			detectNames = append(detectNames, unitTag)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
+				LayoutToken: "tok-" + unitTag,
+				DOM: dom.PageDOM{
+					SchemaVersion: 1,
+					Width:         60,
+					Height:        h,
+					FormatProfile: "webtoon_ltr",
+					SeamSlices:    req.SeamSlices,
+					Nodes: []dom.TextNode{{
+						ID:            nodeID,
+						Track:         "primary",
+						BBox:          []int{5, 5, 30, 30},
+						SourceText:    "おはようございます",
+						CharBudgetMax: 16,
+					}},
+				},
+			})
+		case "/v1/restore_page":
+			var req RestoreRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			nodeID := "u1_n1"
+			h := 80
+			if req.LayoutToken == "tok-u0" {
+				nodeID = "u0_n1"
+				h = 160
+			}
+			rawB64 := base64.StdEncoding.EncodeToString(page2)
+			z0B64 := base64.StdEncoding.EncodeToString(makeEngineTestPNG(20, 20))
+			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
+				CleanPreviewPNGB64: rawB64,
+				DOM: dom.PageDOM{
+					SchemaVersion: 1,
+					Width:         60,
+					Height:        h,
+					FormatProfile: "webtoon_ltr",
+					SeamSlices:    req.SeamSlices,
+					Nodes: []dom.TextNode{{
+						ID:      nodeID,
+						Track:   "primary",
+						BBox:    []int{5, 5, 30, 30},
+						Patches: dom.PatchLayers{ROI: []int{5, 5, 20, 20}, CleanZ0PNGB64: z0B64},
+					}},
+				},
+			})
+		case "/v1/render":
+			var req RenderRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			var slices []string
+			for range req.DOM.SeamSlices {
+				slices = append(slices, base64.StdEncoding.EncodeToString(slice0))
+			}
+			req.DOM.Metrics.RenderMs = 1
+			_ = json.NewEncoder(w).Encode(RenderResponse{
+				DOM:             req.DOM,
+				CompositePNGB64: req.RawImagePNGB64,
+				SlicePNGsB64:    slices,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "stream_causal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.LLMVision = false
+	cfg.MaxConcurrency = 4
+	backend := &causalStreamBackend{}
+	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, backend))
+
+	newStream := func() chan StreamPageItem {
+		stream := make(chan StreamPageItem, 3)
+		stream <- StreamPageItem{Index: 0, Total: 3, Page: archive.InputPage{Filename: "001.png", PNGBytes: slice0, Width: 60, Height: 80}}
+		stream <- StreamPageItem{Index: 1, Total: 3, Page: archive.InputPage{Filename: "002.png", PNGBytes: slice1, Width: 60, Height: 80}}
+		stream <- StreamPageItem{Index: 2, Total: 3, Page: archive.InputPage{Filename: "003.png", PNGBytes: page2, Width: 60, Height: 80, Blake3Hash: "page2"}}
+		close(stream)
+		return stream
+	}
+
+	_, results, err := orch.TranslatePageStream(context.Background(), 3, newStream(), TranslateBatchOptions{
+		WorkTitle:    "CausalStream",
+		ChapterTitle: "Ch1",
+	})
+	if err != nil {
+		t.Fatalf("TranslatePageStream failed: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 virtual units (stitched 001__002 + 003), got %d", len(results))
+	}
+	if results[0].Filename != "001__002.png" || len(results[0].SliceEntries) != 2 {
+		t.Fatalf("expected first unit stitched with 2 slices, got name=%q slices=%d", results[0].Filename, len(results[0].SliceEntries))
+	}
+	if len(detectNames) != 2 {
+		t.Fatalf("expected 2 DetectLayout calls, got %v", detectNames)
+	}
+	if len(backend.seenTurnsLen) != 2 || backend.seenTurnsLen[0] != 0 || backend.seenTurnsLen[1] != 1 {
+		t.Fatalf("expected causal dialogue turns [0, 1] across units, got %v", backend.seenTurnsLen)
+	}
+	if backend.seenTurns[1][0].TargetText != "第一段台词" {
+		t.Fatalf("expected unit 0 translation in unit 1 priorTurns, got %+v", backend.seenTurns[1])
+	}
+	_, resumed, err := orch.TranslatePageStream(context.Background(), 3, newStream(), TranslateBatchOptions{
+		WorkTitle: "CausalStream", ChapterTitle: "Ch1", Resume: true,
+	})
+	if err != nil || len(resumed) != 2 || len(resumed[0].SliceEntries) != 2 || resumed[0].PageID != results[0].PageID {
+		t.Fatalf("stitched unit was not resumed and sliced: %+v, %v", resumed, err)
+	}
+	if len(detectNames) != 2 || len(backend.seenTurnsLen) != 2 {
+		t.Fatalf("resume repeated detection or model calls: %v, %v", detectNames, backend.seenTurnsLen)
+	}
+}
+
+func makeColoredEngineTestPNG(w, h int, c color.NRGBA) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *testing.T) {
+	p0 := makeColoredEngineTestPNG(60, 80, color.NRGBA{R: 10, G: 20, B: 30, A: 255})
+	p1 := makeColoredEngineTestPNG(60, 80, color.NRGBA{R: 40, G: 50, B: 60, A: 255})
+	p2 := makeColoredEngineTestPNG(60, 80, color.NRGBA{R: 70, G: 80, B: 90, A: 255})
+	p3 := makeColoredEngineTestPNG(60, 80, color.NRGBA{R: 100, G: 110, B: 120, A: 255})
+	b64ByIdx := []string{
+		base64.StdEncoding.EncodeToString(p0),
+		base64.StdEncoding.EncodeToString(p1),
+		base64.StdEncoding.EncodeToString(p2),
+		base64.StdEncoding.EncodeToString(p3),
+	}
+	z0B64 := base64.StdEncoding.EncodeToString(makeColoredEngineTestPNG(20, 20, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
+
+	var mu sync.Mutex
+	var detectOrder []int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/check_seam":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
+		case "/v1/detect_layout":
+			var req AnalyzeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			found := -1
+			for idx, b := range b64ByIdx {
+				if req.ImagePNGB64 == b {
+					found = idx
+					break
+				}
+			}
+			mu.Lock()
+			detectOrder = append(detectOrder, found)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
+				LayoutToken: fmt.Sprintf("tok-%d", found),
+				DOM: dom.PageDOM{
+					SchemaVersion: 1, Width: 60, Height: 80, FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{{
+						ID: "n1", BBox: []int{5, 5, 20, 20}, SourceText: "こんにちは",
+						Patches: dom.PatchLayers{ROI: []int{5, 5, 20, 20}},
+					}},
+				},
+			})
+		case "/v1/restore_page":
+			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
+				CleanPreviewPNGB64: b64ByIdx[0],
+				DOM: dom.PageDOM{
+					SchemaVersion: 1, Width: 60, Height: 80, FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{{
+						ID: "n1", BBox: []int{5, 5, 20, 20}, SourceText: "こんにちは",
+						Patches: dom.PatchLayers{ROI: []int{5, 5, 20, 20}, CleanZ0PNGB64: z0B64},
+					}},
+				},
+			})
+		case "/v1/render":
+			var req RenderRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(RenderResponse{DOM: req.DOM, CompositePNGB64: b64ByIdx[0]})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "order.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.LLMVision = false
+	cfg.MaxConcurrency = 1
+	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, &causalStreamBackend{}))
+
+	_, results, err := orch.TranslatePages(context.Background(), []archive.InputPage{
+		{Filename: "001.png", PNGBytes: p0, Width: 60, Height: 80},
+		{Filename: "002.png", PNGBytes: p1, Width: 60, Height: 80},
+		{Filename: "003.png", PNGBytes: p2, Width: 60, Height: 80},
+		{Filename: "004.png", PNGBytes: p3, Width: 60, Height: 80},
+	}, TranslateBatchOptions{WorkTitle: "Ordered", ChapterTitle: "Ch1"})
+	if err != nil {
+		t.Fatalf("TranslatePages failed: %v", err)
+	}
+	if len(results) != 4 {
+		t.Fatalf("expected 4 results, got %d", len(results))
+	}
+	want := []int{0, 1, 2, 3}
+	if len(detectOrder) != len(want) {
+		t.Fatalf("expected detectOrder=%v, got %v", want, detectOrder)
+	}
+	for i := range want {
+		if detectOrder[i] != want[i] {
+			t.Fatalf("expected strict page order %v, got %v", want, detectOrder)
+		}
+	}
+}
+
+func TestRetranslateAndRerenderRescueUnrestoredLayoutDetectedPage(t *testing.T) {
+	rawPNG := makeColoredEngineTestPNG(80, 100, color.NRGBA{R: 15, G: 15, B: 15, A: 255})
+	rawB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	z0B64 := base64.StdEncoding.EncodeToString(makeColoredEngineTestPNG(24, 24, color.NRGBA{R: 15, G: 15, B: 15, A: 255}))
+
+	var analyzeCalls atomic.Int32
+	var renderSawCleanZ0 atomic.Bool
+	var renderSawWhiteInk atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/analyze":
+			analyzeCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
+				CleanPreviewPNGB64: rawB64,
+				DOM: dom.PageDOM{
+					SchemaVersion: 1, Width: 80, Height: 100, FormatProfile: "manga_rtl",
+					Nodes: []dom.TextNode{{
+						ID: "n1", BBox: []int{10, 10, 24, 24}, SourceText: "違う…",
+						Style:   dom.StyleSpec{Orientation: "vertical", FgColorRGBA: []int{252, 252, 252, 255}},
+						Patches: dom.PatchLayers{ROI: []int{10, 10, 24, 24}, CleanZ0PNGB64: z0B64, StrokeAlphaPNGB64: z0B64},
+					}},
+				},
+			})
+		case "/v1/render":
+			var req RenderRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.DOM.Nodes) == 1 {
+				renderSawCleanZ0.Store(req.DOM.Nodes[0].Patches.CleanZ0PNGB64 != "")
+				fg := req.DOM.Nodes[0].Style.FgColorRGBA
+				renderSawWhiteInk.Store(len(fg) >= 3 && fg[0] > 200)
+			}
+			_ = json.NewEncoder(w).Encode(RenderResponse{DOM: req.DOM, CompositePNGB64: rawB64})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "rescue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	work, err := st.EnsureWork(context.Background(), "RescueWork", "auto", "zh-CN", "manga_rtl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted job page stuck at layout_detected with empty clean_z0 & default black ink
+	unrestoredDOM := dom.PageDOM{
+		SchemaVersion: 1, Width: 80, Height: 100, FormatProfile: "manga_rtl",
+		Nodes: []dom.TextNode{{
+			ID: "n1", BBox: []int{10, 10, 24, 24}, SourceText: "違う…",
+			Style:   dom.StyleSpec{Orientation: "vertical", FgColorRGBA: []int{12, 12, 14, 255}},
+			Patches: dom.PatchLayers{ROI: []int{10, 10, 24, 24}},
+		}},
+	}
+	pageID, err := st.SavePage(context.Background(), work.ID, "Ch1", 0, "019.png", "h19", unrestoredDOM, rawPNG, []byte{}, "layout_detected")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.LLMVision = false
+	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, &causalStreamBackend{}))
+
+	rec, err := orch.RetranslateStoredPage(context.Background(), pageID, "zh-CN")
+	if err != nil {
+		t.Fatalf("RetranslateStoredPage failed: %v", err)
+	}
+	if analyzeCalls.Load() != 1 {
+		t.Fatalf("expected /v1/analyze called once to restore layout_detected page, got %d", analyzeCalls.Load())
+	}
+	if !renderSawCleanZ0.Load() || !renderSawWhiteInk.Load() {
+		t.Fatalf("expected /v1/render to receive restored clean_z0 and white ink style, got cleanZ0=%v whiteInk=%v", renderSawCleanZ0.Load(), renderSawWhiteInk.Load())
+	}
+	if len(rec.CompositePNG) == 0 || rec.DOM.Nodes[0].Patches.CleanZ0PNGB64 == "" {
+		t.Fatalf("expected persisted composite PNG and clean_z0 after rescue")
+	}
+
+	// Second retranslate on the now-restored page must NOT re-run /v1/analyze
+	if _, err := orch.RetranslateStoredPage(context.Background(), pageID, "zh-CN"); err != nil {
+		t.Fatalf("second RetranslateStoredPage failed: %v", err)
+	}
+	if analyzeCalls.Load() != 1 {
+		t.Fatalf("expected cached restored page not to re-run /v1/analyze, got %d calls", analyzeCalls.Load())
+	}
+
+	// Also verify RerenderStoredPage rescues an unrestored layout_detected page
+	pageID2, err := st.SavePage(context.Background(), work.ID, "Ch1", 1, "020.png", "h20", unrestoredDOM, rawPNG, []byte{}, "layout_detected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedDOM := unrestoredDOM
+	editedDOM.Nodes = append([]dom.TextNode(nil), unrestoredDOM.Nodes...)
+	editedDOM.Nodes[0].TargetText = "不对…"
+	rec2, err := orch.RerenderStoredPage(context.Background(), pageID2, editedDOM, "zh-CN", false)
+	if err != nil {
+		t.Fatalf("RerenderStoredPage rescue failed: %v", err)
+	}
+	if analyzeCalls.Load() != 2 {
+		t.Fatalf("expected RerenderStoredPage to trigger /v1/analyze on unrestored page, got %d calls", analyzeCalls.Load())
+	}
+	if rec2.DOM.Nodes[0].TargetText != "不对…" || rec2.DOM.Nodes[0].Patches.CleanZ0PNGB64 == "" {
+		t.Fatalf("expected rescued RerenderStoredPage to preserve patch text and restored clean_z0, got %+v", rec2.DOM.Nodes[0])
 	}
 }

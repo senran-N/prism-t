@@ -12,7 +12,7 @@ function Base({ size = 14, className, children, ...rest }: IconProps) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={2}
+      strokeWidth={2.2}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -20,6 +20,53 @@ function Base({ size = 14, className, children, ...rest }: IconProps) {
       {...rest}
     >
       {children}
+    </svg>
+  );
+}
+
+export function IconBrandMark({ size = 28, className, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 32 32"
+      fill="none"
+      aria-hidden="true"
+      className={className ? `ui-icon ${className}` : "ui-icon"}
+      {...rest}
+    >
+      <rect x="5" y="5" width="24" height="24" rx="7" fill="#B8B3FF" />
+      <rect x="2.5" y="2.5" width="24" height="24" rx="7" fill="#FFFFFF" stroke="#1D1A4A" strokeWidth="2.6" />
+      <path
+        d="M14.5 7.2L16.7 12.3L21.8 14.5L16.7 16.7L14.5 21.8L12.3 16.7L7.2 14.5L12.3 12.3Z"
+        fill="#FF5FA8"
+        stroke="#1D1A4A"
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+      <circle cx="21.2" cy="8.2" r="1.6" fill="#8F8DF7" stroke="#1D1A4A" strokeWidth="1.2" />
+    </svg>
+  );
+}
+
+export function IconMangaSparkle({ size = 16, className, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className ? `ui-icon ${className}` : "ui-icon"}
+      {...rest}
+    >
+      <path
+        d="M12 2.5C12.4 7.8 16.2 11.6 21.5 12C16.2 12.4 12.4 16.2 12 21.5C11.6 16.2 7.8 12.4 2.5 12C7.8 11.6 11.6 7.8 12 2.5Z"
+        fill="#FFFFFF"
+        stroke="#FF5FA8"
+        strokeWidth="2.2"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }
@@ -316,6 +363,41 @@ export function IconFolder(p: IconProps) {
   return (
     <Base {...p}>
       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    </Base>
+  );
+}
+
+export function IconActivity(p: IconProps) {
+  return (
+    <Base {...p}>
+      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+    </Base>
+  );
+}
+
+export function IconMoreHorizontal(p: IconProps) {
+  return (
+    <Base {...p}>
+      <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" />
+      <circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+    </Base>
+  );
+}
+
+export function IconChevronDown(p: IconProps) {
+  return (
+    <Base {...p}>
+      <polyline points="6 9 12 15 18 9" />
+    </Base>
+  );
+}
+
+export function IconCopy(p: IconProps) {
+  return (
+    <Base {...p}>
+      <rect x="9" y="9" width="13" height="13" rx="1" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
     </Base>
   );
 }

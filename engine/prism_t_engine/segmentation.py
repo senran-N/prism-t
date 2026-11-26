@@ -613,8 +613,209 @@ def estimate_source_font_scale(
     return float(np.clip(em_est, 9.0, max(9.0, float(max(h, w)))))
 
 
+def trace_enclosure_frame_rules(gray: np.ndarray, enclosure: np.ndarray) -> np.ndarray:
+    """Find long straight ink that extends beyond an estimated enclosure."""
+    protected = np.zeros_like(enclosure, dtype=bool)
+    if not enclosure.any() or enclosure.all():
+        return protected
+    exterior = gray[~enclosure]
+    cut, separation = otsu_threshold_and_eta(exterior)
+    if separation == 0:
+        return protected
+    dark = (gray <= cut).astype(np.uint8)
+    paper = exterior[exterior > cut]
+    noise = max(estimate_noise_sigma(gray), 1 / np.sqrt(12))
+    edge_cut = max(cut, np.quantile(paper, .25) - noise * np.sqrt(2 * np.log(paper.size)))
+    edge = gray <= edge_cut
+    x, y, width, height = cv2.boundingRect(enclosure.astype(np.uint8))
+    for support, ink, fringe, domain, begin, extent in (
+        (protected, dark, edge, enclosure, y, height),
+        (protected.T, dark.T, edge.T, enclosure.T, x, width),
+    ):
+        length = extent | 1
+        if length >= ink.shape[0]:
+            continue
+        continuous = cv2.morphologyEx(
+            ink, cv2.MORPH_OPEN, np.ones((length, 1), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(continuous)
+        for index in np.unique(labels[domain]):
+            if index == 0:
+                continue
+            left, top, cross, span, _ = stats[index]
+            end = top + span
+            overlap = min(end, begin + extent) - max(top, begin)
+            if overlap <= extent / 2 or span - overlap < cross:
+                continue
+            # The stripe width measures the possible edge roll-off. Keep
+            # adjacent samples only when distinct from nearby paper.
+            halo = (cross + 1) // 2
+            low = max(0, left - halo)
+            high = min(ink.shape[1], left + cross + halo)
+            support[top:end, low:high] |= fringe[top:end, low:high]
+    return protected
+
+
+def recover_frame_adjacent_outline_ink(
+    gray: np.ndarray, probability: np.ndarray, enclosure: np.ndarray, frame: np.ndarray,
+) -> np.ndarray | None:
+    """Recover hollow lettering where the detected enclosure bends around it."""
+    contours, _ = cv2.findContours(enclosure.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    hull = cv2.convexHull(max(contours, key=cv2.contourArea))
+    domain = cv2.fillConvexPoly(np.zeros_like(gray), hull, 1).astype(bool)
+    interior = domain & ~frame
+    level, contrast = otsu_threshold_and_eta(gray[interior])
+    threshold, text_contrast = otsu_threshold_and_eta(probability[interior])
+    if contrast == 0 or text_contrast == 0:
+        return None
+    clearance = distance_transform_edt(domain)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(((gray <= level) & ~frame).astype(np.uint8))
+    inside = np.bincount(labels[domain], minlength=len(stats))
+    votes = np.bincount(labels[domain & (probability > threshold)], minlength=len(stats))
+    strong = np.zeros_like(enclosure, dtype=bool)
+    hollow = []
+    for index in np.flatnonzero((inside[1:] > stats[1:, cv2.CC_STAT_AREA] / 2) & (votes[1:] > 0)) + 1:
+        x, y, w, h, area = stats[index]
+        roi = np.s_[y:y+h, x:x+w]
+        core = labels[roi] == index
+        radius = float(np.quantile(distance_transform_edt(np.pad(core, 1))[1:-1, 1:-1][core], .75))
+        bounded = core & (clearance[roi] >= radius)
+        if votes[index] > area / 2:
+            strong[roi] |= bounded
+        elif inside[index] == area and votes[index] > np.pi * radius ** 2:
+            # A large enclosed counter corroborates a weak double outline.
+            # Requiring a writing track below also rules out isolated rings.
+            holes = binary_fill_holes(core) & ~core
+            if np.count_nonzero(holes) > area:
+                hollow.append((roi, bounded))
+    if not strong.any() or not hollow:
+        return None
+    columns = strong.any(axis=0)
+    ink = strong.copy()
+    for roi, bounded in hollow:
+        if np.mean(columns[roi[1]]) > .5:
+            ink[roi] |= bounded
+    if np.array_equal(ink, strong):
+        return None
+    radius = float(np.quantile(distance_transform_edt(ink)[ink], .75))
+    paper = gray[domain & (gray > level)]
+    sigma = max(estimate_noise_sigma(gray), 1 / np.sqrt(12))
+    cutoff = np.quantile(paper, .25) - sigma * np.sqrt(2 * np.log(paper.size))
+    fringe = (distance_transform_edt(~ink) <= radius) & (clearance >= radius) & ~frame & (gray < cutoff)
+    return ink | fringe
+
+
+def recover_narrow_light_bubble(
+    img_rgb: np.ndarray, line_box: list[int],
+) -> tuple[list[list[float]], tuple[int, int, np.ndarray]] | None:
+    """Find a light enclosed vertical capsule when the detector misses its ink."""
+    x, y, w, h = line_box
+    if w <= 0 or h <= 2 * w:
+        return None
+    height, width = img_rgb.shape[:2]
+    x0, y0 = max(0, x - w), max(0, y - w)
+    x1, y1 = min(width, x + 2 * w), min(height, y + h + w)
+    gray = cv2.cvtColor(img_rgb[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
+    ax, ay = x - x0, y - y0
+    track = gray[ay:ay+h, ax:ax+w]
+    if track.size != w * h:
+        return None
+    base, separation = otsu_threshold_and_eta(track)
+    if separation == 0:
+        return None
+    bright, separation = otsu_threshold_and_eta(track[track > base])
+    if separation == 0:
+        # A two-color interior has already separated clean paper from its ink.
+        bright = base
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((gray > bright).astype(np.uint8), connectivity=4)
+    center_band = np.s_[ay:ay+h, ax+w//3:ax+2*w//3+1]
+    votes = np.bincount(labels[center_band].ravel(), minlength=count)
+    votes[0] = 0
+    ident = int(np.argmax(votes))
+    if votes[ident] == 0:
+        return None
+    bx, by, bw, bh, _ = stats[ident]
+    if not (0 < bx and bx + bw < gray.shape[1] and 0 < by and by + bh < gray.shape[0] and bh > 2 * bw):
+        return None
+    paper = labels == ident
+    interior = binary_fill_holes(paper)
+    if np.mean(interior[center_band]) <= 0.75 or np.count_nonzero(paper) <= np.count_nonzero(interior) / 2:
+        return None
+    rim = (distance_transform_edt(~interior) <= np.sqrt(2)) & ~interior
+    if not rim.any() or np.median(gray[rim]) >= bright:
+        return None
+    ink = interior & (gray <= bright)
+    if not ink.any() or np.quantile(gray[ink], .25) >= base:
+        return None
+    contours, _ = cv2.findContours(interior.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    boundary = max(contours, key=cv2.contourArea)
+    hull = cv2.convexHull(boundary)
+    if cv2.contourArea(boundary) <= .75 * cv2.contourArea(hull):
+        return None
+    # A terminal stroke can touch the rim and open a notch in the connected
+    # paper. Only claim the dark bridge inside the measured convex envelope,
+    # where paper is visible both above and below its column.
+    envelope = np.zeros_like(gray)
+    cv2.fillConvexPoly(envelope, hull, 1)
+    above = np.maximum.accumulate(paper, axis=0)
+    below = np.maximum.accumulate(paper[::-1], axis=0)[::-1]
+    bridge = (distance_transform_edt(envelope > 0) > np.sqrt(2)) & ~interior & above & below & (gray <= bright)
+    if bridge.any():
+        ink |= bridge
+        interior |= bridge
+        contours, _ = cv2.findContours(interior.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        boundary = max(contours, key=cv2.contourArea)
+    contour = cv2.approxPolyDP(boundary, np.sqrt(2) / 2, True).reshape(-1, 2)
+    polygon = (contour + [x0, y0]).astype(float).tolist()
+    return polygon, (x0, y0, ink)
+
+
+def recover_undetected_narrow_bubbles(
+    img_rgb: np.ndarray, probability: np.ndarray, owned: np.ndarray,
+) -> list[tuple[list[list[float]], tuple[int, int, np.ndarray]]]:
+    """Search closed white capsules for glyphs missed by the line detector."""
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    dark_cut, separation = otsu_threshold_and_eta(gray)
+    if separation == 0:
+        return []
+    bright_cut, separation = otsu_threshold_and_eta(gray[gray > dark_cut])
+    if separation == 0:
+        bright_cut = dark_cut
+    text_cut, separation = otsu_threshold_and_eta(probability)
+    if separation == 0:
+        return []
+    text = probability > text_cut
+    _, _, stats, _ = cv2.connectedComponentsWithStats((gray > bright_cut).astype(np.uint8), connectivity=4)
+    height, width = gray.shape
+    recovered = []
+    for x, y, w, h, area in stats[1:]:
+        if h <= 2 * w or area <= w * h / 2 or x == 0 or y == 0 or x+w == width or y+h == height:
+            continue
+        crop = np.s_[y:y+h, x:x+w]
+        if not np.any(text[crop] & ~owned[crop]):
+            continue
+        candidate = recover_narrow_light_bubble(img_rgb, [x, y, w, h])
+        if candidate is None:
+            continue
+        _, (ix, iy, ink) = candidate
+        roi = np.s_[iy:iy+ink.shape[0], ix:ix+ink.shape[1]]
+        claimed = owned[roi]
+        if np.any(ink & claimed) or np.count_nonzero(ink & text[roi]) <= np.count_nonzero(ink) / 2:
+            continue
+        claimed |= ink
+        recovered.append(candidate)
+    return recovered
+
+
 def analyze_bubble_contour_and_tail(
-    img_rgb: np.ndarray, text_bbox: list[int], text_mask: np.ndarray | None = None,
+    img_rgb: np.ndarray,
+    text_bbox: list[int],
+    text_mask: np.ndarray | None = None,
+    sibling_text_boxes: list[list[int]] | None = None,
 ) -> tuple[list[list[float]], BubbleKind, list[float] | None, list[float] | None]:
     """
     Extract enclosing speech bubble interior contour (if any), classify contour geometry via
@@ -642,7 +843,8 @@ def analyze_bubble_contour_and_tail(
         sub_crop = img_rgb[cy0:cy1, cx0:cx1]
         sch, scw = sub_crop.shape[:2]
         s_gray = cv2.cvtColor(sub_crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
-        s_sig = estimate_noise_sigma(s_gray)
+        # Exact uint8 uniform quantization standard deviation (1/sqrt(12)) bounds sensor floor on clean digital art.
+        s_sig = max(estimate_noise_sigma(s_gray), 1.0 / float(np.sqrt(12.0)))
 
         slx0, sly0 = tx - cx0, ty - cy0
         slx1, sly1 = slx0 + tw, sly0 + th
@@ -725,7 +927,37 @@ def analyze_bubble_contour_and_tail(
             if ccov < 0.88:
                 return False, False
 
-            non_txt = (cand_bm > 0) & (~txt_dil)
+            a_txt_eff = a_txt
+            txt_dil_eff = txt_dil
+            if sibling_text_boxes:
+                extra_boxes: list[tuple[int, int, int, int]] = []
+                for sb in sibling_text_boxes:
+                    if len(sb) != 4:
+                        continue
+                    sbx, sby, sbw, sbh = int(sb[0]), int(sb[1]), int(sb[2]), int(sb[3])
+                    if sbw <= 0 or sbh <= 0:
+                        continue
+                    if sbx == tx and sby == ty and sbw == tw and sbh == th:
+                        continue
+                    lx_a, ly_a = max(0, sbx - cx0), max(0, sby - cy0)
+                    lx_b, ly_b = min(scw, sbx + sbw - cx0), min(sch, sby + sbh - cy0)
+                    if lx_b <= lx_a or ly_b <= ly_a:
+                        continue
+                    sb_area = float(sbw * sbh)
+                    in_cnt = float(np.count_nonzero(cand_bm[ly_a:ly_b, lx_a:lx_b] > 0))
+                    if in_cnt >= 0.50 * sb_area:
+                        extra_boxes.append((lx_a, ly_a, lx_b, ly_b))
+                if extra_boxes:
+                    all_txt_mask = txt_box_mask.copy()
+                    for lx_a, ly_a, lx_b, ly_b in extra_boxes:
+                        all_txt_mask[ly_a:ly_b, lx_a:lx_b] = 1
+                    txt_dil_eff = cv2.dilate(all_txt_mask, np.ones((7, 7), np.uint8)) > 0
+                    a_txt_eff = max(a_txt, float(np.count_nonzero(all_txt_mask > 0)))
+
+            # Erode cand_bm by the exact 5x5 GaussianBlur stencil radius (2px) so crisp
+            # drawn bubble outlines never bleed into the interior texture residual test.
+            bm_interior = cv2.erode(cand_bm, np.ones((5, 5), np.uint8)) > 0
+            non_txt = (bm_interior if np.any(bm_interior & (~txt_dil_eff)) else (cand_bm > 0)) & (~txt_dil_eff)
             n_non_txt = int(np.count_nonzero(non_txt))
             hf_p90 = float(np.percentile(hf_res[non_txt], 90)) if n_non_txt >= 16 else 0.0
             # Calibrate the residual in the same filter used for the test.
@@ -751,17 +983,22 @@ def analyze_bubble_contour_and_tail(
             cnt_v = max(cnts_v, key=cv2.contourArea)
             hull_v = cv2.convexHull(cnt_v)
             sol_v = float(cv2.contourArea(cnt_v)) / max(float(cv2.contourArea(hull_v)), 1.0)
-
-            page_touches = (
-                int(cy0 == 0 and bool(np.any(cand_bm[0, :])))
-                + int(cy1 == H and bool(np.any(cand_bm[-1, :])))
-                + int(cx0 == 0 and bool(np.any(cand_bm[:, 0])))
-                + int(cx1 == W and bool(np.any(cand_bm[:, -1])))
-            )
-            if page_touches >= 2:
+            peri_v = float(cv2.arcLength(cnt_v, True))
+            isoperim_v = (peri_v * peri_v) / max(4.0 * np.pi * max(ca, 1.0), 1.0)
+            # Reject comb-shaped speedline/halftone mazes whose perimeter explodes relative to enclosed area.
+            if sol_v < 0.50 or isoperim_v > 15.0:
                 return False, False
-            if page_touches == 1:
-                if not (ca <= 4.5 * a_txt and sol_v >= 0.84 and hf_p90 <= max(8.5, 3.0 * s_sig)):
+
+            t_top = cy0 == 0 and bool(np.any(cand_bm[0, :]))
+            t_bot = cy1 == H and bool(np.any(cand_bm[-1, :]))
+            t_left = cx0 == 0 and bool(np.any(cand_bm[:, 0]))
+            t_right = cx1 == W and bool(np.any(cand_bm[:, -1]))
+            page_touches = int(t_top) + int(t_bot) + int(t_left) + int(t_right)
+            touches_opposite = (t_top and t_bot) or (t_left and t_right)
+            if page_touches >= 3 or touches_opposite:
+                return False, False
+            if page_touches >= 1:
+                if not (ca <= 4.5 * a_txt_eff and sol_v >= 0.84 and hf_p90 <= max(8.5, 3.0 * s_sig)):
                     return False, False
 
             sdf_m = distance_transform_edt(cand_bm > 0)
@@ -769,7 +1006,7 @@ def analyze_bubble_contour_and_tail(
             tc_y = min(sch - 1, max(0, (sly0 + sly1) // 2))
             tc_x = min(scw - 1, max(0, (slx0 + slx1) // 2))
             tc_sdf = float(sdf_m[tc_y, tc_x])
-            if ca > 5.5 * a_txt and (sol_v < 0.76 or tc_sdf < 0.34 * max_rm):
+            if ca > 5.5 * a_txt_eff and (sol_v < 0.76 or tc_sdf < 0.34 * max_rm):
                 return False, False
 
             rim_m = (cv2.dilate(cand_bm, np.ones((7, 7), np.uint8)) > 0) & (cand_bm == 0)

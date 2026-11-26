@@ -5,7 +5,16 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 
 from prism_t_engine.schemas import StyleSpec
-from prism_t_engine.ocr_tps import observed_background_contrast, observed_line_is_vertical, fuse_text_line_geometry, split_disconnected_text_tracks
+from prism_t_engine.ocr_tps import (
+    _detached_source_bands,
+    _recover_detached_ink,
+    _separate_ink_at_slanted_outline,
+    complete_fragmented_vertical_tracks,
+    fuse_text_line_geometry,
+    observed_background_contrast,
+    observed_line_is_vertical,
+    split_disconnected_text_tracks,
+)
 from prism_t_engine.deep_fusion import extract_stroke_style_and_halo, unmix_optical_alpha_layer
 from prism_t_engine.typesetter_sdf import (
     _font_coverage,
@@ -15,6 +24,155 @@ from prism_t_engine.typesetter_sdf import (
     load_font,
     solve_sdf_knuth_plass_layout,
 )
+
+
+def test_vertical_amount_stays_in_one_track_after_ellipsis():
+    target = "费用竟然……3万8千日元——"
+    quads = [[[x, end], [x, 110], [x + w, 110], [x + w, end]] for x, w, end in [(42, 60, 510), (111, 57, 575)]]
+    sdf = np.ones((600, 200), np.float32)
+    layout, alpha = solve_sdf_knuth_plass_layout(
+        target, [], sdf, (100, 300), StyleSpec(orientation="vertical", source_font_size_px=55, outline_width_px=2),
+        enclosed_bubble=False, source_quadrilaterals=quads, target_segments=["费用竟然……", "3万8千日元——"],
+    )
+    assert layout.lines == ["费用竟然︙︙", "3万8千日元︱︱"]
+    assert layout.font_size > 40 and np.any(alpha)
+
+
+def test_narrow_vertical_bubble_uses_clear_width_off_the_distance_peak():
+    polygon = [[30, 10], [40, 18], [46, 33], [43, 58], [41, 94],
+               [34, 104], [23, 102], [16, 91], [16, 55], [12, 40], [19, 18]]
+    sdf, pole = build_interior_sdf((120, 65), (0, 0), polygon)
+    layout, alpha = solve_sdf_knuth_plass_layout(
+        "砰——", [], sdf, pole, StyleSpec(orientation="vertical", source_font_size_px=24),
+    )
+    assert layout.lines == ["砰︱︱"] and layout.font_size >= 17
+    assert np.any(alpha) and not np.any(alpha[sdf <= 0])
+
+
+def test_small_emphasis_fragments_do_not_set_size_of_vertical_caption():
+    from prism_t_engine.pipeline import _estimate_node_font_size
+
+    mask = np.zeros((135, 90), bool)
+    for x in (12, 47):
+        for y in (12, 44, 76, 108):
+            mask[y:y+18, x:x+23] = True
+    mask[25:29, 77:80] = True
+    mask[50:54, 77:80] = True
+    region = {"orientation": "vertical", "source_text": "これは字幕である", "col_scale_px": 10,
+              "column_boxes": [[12, 10, 25, 118], [46, 11, 26, 119], [77, 25, 3, 4], [77, 50, 3, 4]]}
+    estimate = _estimate_node_font_size(region, mask, 0, 0, 90, 135, 0, 0, 90, 135, 12)
+    assert estimate > 20
+
+
+def test_side_punctuation_does_not_shrink_the_only_vertical_caption_column():
+    from prism_t_engine.pipeline import _estimate_node_font_size
+
+    for scale in (1, 2):
+        mask = np.zeros((140 * scale, 75 * scale), bool)
+        for y in (9, 40, 71, 102):
+            mask[y*scale:(y+25)*scale, 36*scale:64*scale] = True
+        for y in (12, 22, 32, 42, 52):
+            mask[y*scale:(y+4)*scale, 17*scale:21*scale] = True
+        boxes = [[32, 7, 36, 123], [17, 12, 4, 4], [17, 22, 4, 4], [15, 29, 8, 28]]
+        region = {
+            "orientation": "vertical", "source_text": "",
+            "col_scale_px": 6 * scale,
+            "column_boxes": [[value * scale for value in box] for box in boxes],
+        }
+        h, w = mask.shape
+        estimate = _estimate_node_font_size(region, mask, 0, 0, w, h, 0, 0, w, h, 9 * scale)
+        assert 27 * scale < estimate < 32 * scale
+
+
+def test_enclosure_frame_rules_follow_continuous_source_ink_at_both_scales():
+    from prism_t_engine.segmentation import trace_enclosure_frame_rules
+
+    for scale in (1, 2):
+        gray = np.full((160 * scale, 145 * scale), 246, np.uint8)
+        enclosure = np.zeros(gray.shape, bool)
+        enclosure[35*scale:105*scale, 37*scale:103*scale] = True
+        gray[14*scale:145*scale, 98*scale:101*scale] = 18
+        gray[14*scale:95*scale, 101*scale:102*scale] = 40
+        gray[38*scale:40*scale, 15*scale:124*scale] = 18
+        gray[54*scale:104*scale, 61*scale:64*scale] = 18
+        frame = trace_enclosure_frame_rules(gray, enclosure)
+        assert np.all(frame[45*scale:140*scale, 98*scale:101*scale])
+        assert np.all(frame[45*scale:90*scale, 101*scale:102*scale])
+        assert np.all(frame[38*scale:40*scale, 20*scale:115*scale])
+        assert not np.any(frame[54*scale:104*scale, 61*scale:64*scale])
+        assert not np.any(frame[gray == 246])
+
+
+def test_frame_adjacent_outline_ownership_recovers_weak_ring_inside_a_writing_track():
+    from prism_t_engine.segmentation import recover_frame_adjacent_outline_ink
+
+    for scale in (1, 2):
+        shape = (155 * scale, 132 * scale)
+        region = np.zeros(shape, np.uint8)
+        region[22*scale:135*scale, 22*scale:108*scale] = 1
+        region[22*scale:60*scale, 69*scale:88*scale] = 0
+        glyphs = np.zeros(shape, np.uint8)
+        cv2.rectangle(glyphs, (62*scale, 67*scale), (88*scale, 116*scale), 1, 2*scale)
+        ring = np.zeros_like(glyphs)
+        cv2.circle(ring, (78*scale, 48*scale), 11*scale, 1, 2*scale)
+        other = np.zeros_like(glyphs)
+        cv2.circle(other, (43*scale, 49*scale), 10*scale, 1, 2*scale)
+        probability = .95 * glyphs.astype(np.float32)
+        probability[48*scale:56*scale] += .65 * (ring | other)[48*scale:56*scale]
+        frame = np.zeros(shape, bool)
+        frame[9*scale:150*scale, 105*scale:108*scale] = True
+        gray = np.full(shape, 249, np.uint8)
+        gray[(glyphs | ring | other) > 0] = 14
+        gray[frame] = 10
+
+        recovered = recover_frame_adjacent_outline_ink(gray, probability, region > 0, frame)
+        assert recovered is not None
+        assert recovered[ring > 0].all() and recovered[glyphs > 0].all()
+        assert not recovered[other > 0].any()
+        assert not recovered[frame].any() and not recovered[gray == 249].any()
+
+
+def test_recover_undetected_narrow_bubble_requires_unowned_text_support():
+    from prism_t_engine.segmentation import recover_undetected_narrow_bubbles
+
+    for scale in (1, 2):
+        rgb = np.full((180 * scale, 210 * scale, 3), 186, np.uint8)
+        probability = np.zeros(rgb.shape[:2], np.float32)
+        owned = np.zeros(rgb.shape[:2], np.uint8)
+        for x in (47, 107, 167):
+            cv2.ellipse(rgb, (x*scale, 90*scale), (16*scale, 48*scale), 0, 0, 360, (19,)*3, -1)
+            cv2.ellipse(rgb, (x*scale, 90*scale), (14*scale, 46*scale), 0, 0, 360, (249,)*3, -1)
+            for y in (76, 103):
+                a, b = ((x-5)*scale, (y-5)*scale), ((x+5)*scale, (y+5)*scale)
+                cv2.rectangle(rgb, a, b, (13,)*3, 2*scale)
+                if x != 167:
+                    cv2.rectangle(probability, a, b, .86, 2*scale)
+                if x == 47:
+                    cv2.rectangle(owned, a, b, 1, 2*scale)
+        results = recover_undetected_narrow_bubbles(rgb, probability, owned.astype(bool))
+        assert len(results) == 1
+        contour, (x0, y0, ink) = results[0]
+        assert np.min(np.asarray(contour)[:, 0]) > 90 * scale
+        yy, xx = np.nonzero(ink)
+        assert np.all(rgb[yy+y0, xx+x0, 0] == 13)
+
+
+def test_outlined_source_bands_separate_a_weak_bridge_and_group_narrow_terminal_ink():
+    from prism_t_engine.pipeline import _outlined_source_bands
+
+    for scale in (1, 2):
+        gray = np.full((130 * scale, 80 * scale), 255, np.uint8)
+        for x, y, w, h in ((9, 12, 56, 33), (20, 50, 43, 33), (35, 94, 14, 6), (36, 104, 13, 6)):
+            gray[y*scale:(y+h)*scale, x*scale:(x+w)*scale] = 15
+            gray[(y+1)*scale:(y+h-1)*scale, (x+1)*scale:(x+w-1)*scale] = 255
+        gray[45*scale:50*scale, 46*scale:47*scale] = 180
+        rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        bands = _outlined_source_bands(rgb, gray < 255, 7, 11)
+        assert bands == [
+            [7+9*scale, 11+12*scale, 56*scale, 33*scale],
+            [7+20*scale, 11+50*scale, 43*scale, 33*scale],
+            [7+35*scale, 11+94*scale, 14*scale, 16*scale],
+        ]
 
 
 def test_terminal_geometry_recovers_weak_curved_ink_at_both_ends_and_orientations():
@@ -90,6 +248,53 @@ def test_endpoint_completion_does_not_reassign_paragraph_membership(monkeypatch)
     result=ocr_tps.detect_and_recognize_page_regions(raw,False,probability,False,polygons,[])
     assert len(result)==2
     assert all(len(r['detector_polygons'])==len(r['line_polygons'])==1 for r in result)
+
+
+def test_sparse_outlined_effect_is_retained_for_visual_verification(monkeypatch):
+    from prism_t_engine import ocr_tps
+
+    monkeypatch.setattr(ocr_tps, '_get_rapidocr', lambda: None)
+    for scale in (1, 2):
+        probability = np.zeros((170 * scale, 240 * scale), dtype=np.float32)
+        track = np.array([[14, 15], [75, 15], [75, 34], [14, 34]], dtype=np.float32) * scale
+        for x in (20, 35, 50):
+            probability[19*scale:30*scale, x*scale:(x+5)*scale] = .96
+        cv2.ellipse(probability, (161*scale, 101*scale), (38*scale, 32*scale),
+                    25, 0, 360, .99, 2*scale)
+        cv2.circle(probability, (61*scale, 112*scale), 3*scale, .99, -1)
+        raw = np.full((*probability.shape, 3), 245, dtype=np.uint8)
+        raw[probability > 0] = 20
+        regions = ocr_tps.detect_and_recognize_page_regions(raw, False, probability, False, [track],
+                                                          [[13*scale, 14*scale, 63*scale, 21*scale]])
+        candidates = [region for region in regions if region['sparse_text_evidence']]
+        assert len(candidates) == 1
+        x, y, w, h = candidates[0]['bbox']
+        assert x < 161*scale < x+w and y < 101*scale < y+h
+        assert not any(r['bbox'][0] < 61*scale < r['bbox'][0] + r['bbox'][2] and
+                       r['bbox'][1] < 112*scale < r['bbox'][1] + r['bbox'][3] for r in regions)
+
+
+def test_paper_caption_and_balloon_in_one_detector_block_split_at_panel_edge(monkeypatch):
+    from prism_t_engine import learned, ocr_tps
+
+    monkeypatch.setattr(ocr_tps, '_get_rapidocr', lambda: None)
+    monkeypatch.setattr(ocr_tps, 'complete_text_track_endpoints', lambda image, tracks, prob: tracks)
+    monkeypatch.setattr(learned, 'missing_text_polygons', lambda *args, **kwargs: [])
+    for scale in (1, 2):
+        raw = np.full((95 * scale, 160 * scale, 3), 239, dtype=np.uint8)
+        probability = np.zeros(raw.shape[:2], dtype=np.float32)
+        tracks = []
+        for x, y, w in [(10, 17, 125), (20, 33, 60), (19, 45, 62)]:
+            tracks.append(np.float32([[x, y], [x + w, y], [x + w, y + 10], [x, y + 10]]) * scale)
+            for start in range(x + 3, x + w - 3, 7):
+                probability[(y+2)*scale:(y+9)*scale, start*scale:(start+2)*scale] = 1
+        raw[probability > 0] = 42
+        block = [[8 * scale, 14 * scale, 130 * scale, 45 * scale]]
+        grouped = ocr_tps.detect_and_recognize_page_regions(raw, False, probability, False, tracks, block, use_paper_lettering=True)
+        assert len(grouped) == 1
+        raw[29*scale:32*scale, 8*scale:138*scale] = 25
+        separated = ocr_tps.detect_and_recognize_page_regions(raw, False, probability, False, tracks, block, use_paper_lettering=True)
+        assert sorted(len(r['line_polygons']) for r in separated) == [1, 2]
 
 
 def test_terminal_curve_survives_a_narrow_connection_to_broad_same_color_artwork():
@@ -194,6 +399,30 @@ def test_shared_rapidocr_preprocessor_does_not_cross_page_boundaries():
     assert results==[image.shape for image in inputs]
 
 
+def test_nested_vertical_fragment_does_not_replace_wide_source_track(monkeypatch):
+    from prism_t_engine import pipeline
+    from prism_t_engine.codec import encode_png_b64
+    from prism_t_engine.schemas import AnalyzeRequest
+
+    raw = np.full((100, 180, 3), 245, dtype=np.uint8)
+    cv2.putText(raw, 'INK', (33, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (20, 20, 20), 4)
+    ink = raw[:, :, 0] < 100
+    regions = []
+    for (x, y, w, h), orientation in [((25, 25, 95, 44), 'horizontal'), ((55, 32, 16, 31), 'vertical')]:
+        corners = [[x, y], [x+w, y], [x+w, y+h], [x, y+h]]
+        regions.append({'bbox': [x, y, w, h], 'orientation': orientation, 'polygon': corners,
+                        'line_polygons': [corners], 'column_boxes': [[x, y, w, h]], 'ruby_pairs': [],
+                        'source_text': '', 'spine_points': [], 'ocr_entropy': 0.,
+                        'ink_mask_roi': ink[y:y+h, x:x+w].astype(np.uint8)})
+    monkeypatch.setattr(pipeline, 'comic_text_evidence', lambda _: (ink.astype(np.float32), [], []))
+    monkeypatch.setattr(pipeline, 'detect_and_recognize_page_regions', lambda *args, **kwargs: regions)
+    monkeypatch.setattr(pipeline, 'analyze_bubble_contour_and_tail', lambda *args, **kwargs: ([], 'floating_sfx', None, None))
+    monkeypatch.setenv('PRISM_T_SKIP_SOURCE_OCR', '1')
+    dom, _ = pipeline._compute_layout_state(AnalyzeRequest(image_png_b64=encode_png_b64(raw),
+                                                           format_profile='manga_rtl', recognize_text=False))
+    assert [n.bbox for n in dom.nodes] == [[25, 25, 95, 44]]
+
+
 def test_small_punctuation_cannot_change_the_measured_row_direction():
     def box(x,y,w,h):return np.array([[x,y],[x+w,y],[x+w,y+h],[x,y+h]],float)
     assert not observed_line_is_vertical([box(0,0,300,18)]+[box(i*10,0,3,8) for i in range(8)],True)
@@ -294,6 +523,35 @@ def test_track_whitespace_split_partitions_geometry_without_losing_any_pixel():
         assert len(split_disconnected_text_tracks([polygon],contiguous))==1
 
 
+def test_fragmented_vertical_track_recovers_a_sequence_with_observed_ink():
+    for scale in (1, 3):
+        probability = np.zeros((144*scale, 100*scale), np.float32)
+        for y in (12, 26, 40, 54, 68, 82, 122):
+            probability[y*scale:(y+9)*scale, 30*scale:48*scale] = 0.95
+        probability[38*scale:80*scale, 58*scale:73*scale] = 0.98
+        center = np.array([[28, 39], [49, 39], [49, 91], [28, 91]], np.float32) * scale
+        fragment = np.array([[32, 12], [46, 12], [46, 35], [32, 35]], np.float32) * scale
+        neighbor = np.array([[57, 35], [74, 35], [74, 83], [57, 83]], np.float32) * scale
+        recovered = complete_fragmented_vertical_tracks([center, fragment, neighbor], probability)
+        assert len(recovered) == 2
+        assert recovered[0][:, 1].min() == 12*scale
+        assert recovered[0][:, 1].max() < 122*scale
+        np.testing.assert_array_equal(recovered[1], neighbor)
+
+        # A row of solid panel ink in the short gap is independent evidence
+        # that the fragment belongs to a different panel.
+        gray = np.where(probability > 0, 64, 255).astype(np.uint8)
+        gray[36*scale:38*scale, :] = 8
+        detached = []
+        separated = complete_fragmented_vertical_tracks(
+            [center, fragment, neighbor], probability, gray=gray, detached_windows=detached,
+        )
+        assert len(separated) == 3
+        np.testing.assert_array_equal(separated[0], center)
+        np.testing.assert_array_equal(separated[1], fragment)
+        assert detached and detached[0][3] <= 36*scale
+
+
 def test_background_contrast_reaches_the_interior_of_a_large_title():
     for scale in (1,2):
         h,w=100*scale,220*scale
@@ -308,6 +566,62 @@ def test_background_contrast_reaches_the_interior_of_a_large_title():
         contrast=observed_background_contrast(raw,known)
         assert np.median(contrast[strokes>0])>np.max(contrast[known])
         assert np.quantile(contrast[strokes>0],.05)>np.quantile(contrast[strokes==0],.95)
+
+
+def test_detached_ink_recovers_a_clipped_connected_tip_and_keeps_the_frame():
+    for scale in (1, 2):
+        gray = np.full((95*scale, 90*scale), 249, np.uint8)
+        probability = np.zeros_like(gray, dtype=np.float32)
+        frame = np.s_[:, 8*scale:10*scale]
+        tip = np.s_[23*scale:28*scale, 10*scale:36*scale]
+        core = np.s_[25*scale:52*scale, 30*scale:36*scale]
+        gray[frame] = gray[tip] = gray[core] = 12
+        probability[core] = .92
+        polygon = np.float32([[24, 20], [43, 20], [43, 53], [24, 53]]) * scale
+        window = tuple(v*scale for v in (23, 14, 64, 75))
+        result = _recover_detached_ink(gray, probability, polygon, window, .7)
+        assert result is not None
+        _, (x, y, ink, outline) = result
+        owned = np.zeros_like(gray, dtype=bool)
+        owned[y:y+ink.shape[0], x:x+ink.shape[1]] = ink
+        assert owned[tip].all() and owned[core].all()
+        assert not np.any(ink & outline)
+        assert not owned[frame].any()
+        assert _recover_detached_ink(np.full_like(gray, 249), probability, polygon, window, .7) is None
+
+
+def test_detached_source_bands_keep_full_height_and_skip_tiny_residual_marks():
+    for scale in (1, 2):
+        glyphs = np.zeros((90*scale, 60*scale), dtype=bool)
+        glyphs[5*scale:35*scale, 6*scale:46*scale] = True
+        glyphs[53*scale:77*scale, 24*scale:54*scale] = True
+        assert _detached_source_bands(glyphs, 20, 40) == [
+            [20+6*scale, 40+5*scale, 40*scale, 30*scale],
+            [20+24*scale, 40+53*scale, 30*scale, 24*scale],
+        ]
+        glyphs[89*scale:90*scale, 59*scale:60*scale] = True
+        assert _detached_source_bands(glyphs, 20, 40) == []
+
+
+def test_slanted_outline_separates_an_attached_stroke_at_multiple_scales():
+    for scale in (1, 2):
+        outline = np.zeros((120*scale, 140*scale), np.uint8)
+        cv2.line(outline, (15*scale, 30*scale), (124*scale, 115*scale), 1, 2*scale)
+        glyph = np.zeros_like(outline)
+        cv2.rectangle(glyph, (47*scale, 50*scale), (83*scale, 56*scale), 1, -1)
+        cv2.rectangle(glyph, (63*scale, 50*scale), (72*scale, 74*scale), 1, -1)
+        assert (outline & glyph).any()
+        observed = np.zeros_like(glyph, dtype=bool)
+        crop = np.s_[49*scale:69*scale, 65*scale:84*scale]
+        observed[crop] = glyph[crop] > 0
+        component = (outline | glyph) > 0
+        gray = np.where(component, 10, 249).astype(np.uint8)
+        owned, protected = _separate_ink_at_slanted_outline(gray, component, observed, 2*scale)
+        assert (owned & ~observed).any() and (protected & (outline > 0)).any()
+        assert not (owned & (outline > 0)).any()
+        assert not (owned & (glyph == 0)).any()
+        plain = np.where(glyph, 10, 249).astype(np.uint8)
+        assert _separate_ink_at_slanted_outline(plain, glyph > 0, observed, 2*scale) is None
 
 
 def test_erasure_collar_is_not_evidence_of_transmitted_light():
@@ -389,6 +703,23 @@ def test_clause_segmentation_cannot_force_tiny_ribbon_type():
     assert "".join(layout.lines)==text
     assert len(layout.lines)>1
     assert np.any(alpha>0)
+
+
+def test_whole_sentence_segment_uses_the_same_measured_rows_as_unsegmented_text():
+    text = "老师，我有件事想问您。"
+    rows = [(70, 30), (125, 32), (138, 30), (129, 29)]
+    quads = [[[10, y], [10 + width, y], [10 + width, y + height], [10, y + height]]
+             for y, (width, height) in zip((10, 48, 86, 124), rows)]
+    style = StyleSpec(orientation="horizontal", source_font_size_px=42)
+    args = dict(enclosed_bubble=False, source_quadrilaterals=quads)
+    layouts = [solve_sdf_knuth_plass_layout(text, [], np.ones((185, 170), np.float32), (85, 92), style,
+                                             target_segments=segments, **args)[0]
+               for segments in ([], [text])]
+    assert layouts[0].lines == layouts[1].lines
+    layout = layouts[1]
+    assert "".join(layout.lines) == text and len(layout.lines) >= 3
+    assert layout.reference_font_size_px == np.median([height for _, height in rows])
+    assert layout.font_size >= 0.72 * layout.reference_font_size_px
 
 
 def test_semantic_boundaries_cannot_split_ruby_or_break_source_tracks():

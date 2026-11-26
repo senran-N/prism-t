@@ -49,8 +49,8 @@ prismtd <command> [flags]
 | `--analyze-only` | `false` | 仅执行去字修复与版面反编译，不调用 LLM |
 | `--psd` | `false` | 输出目录模式下同步为每页生成分层 `.psd` |
 | `--stream` | `false` | 目录流式逐页翻译，恒定内存并逐页立即原子写盘 |
-| `--resume` | `false` | 断点续译（自动启用 `--stream`）：跳过库中已译页，缺失输出文件直接从库回补 |
-| `--continue-on-error` | `false` | 流式模式下单页失败不中断整批，记录失败明细至 `<out>/_failed_pages.jsonl` |
+| `--resume` | `false` | 断点续译（自动启用 `--stream`）：按原图哈希匹配已保存的画布，续跑未完成阶段，并重新导出成品 |
+| `--continue-on-error` | `false` | 流式模式下单页失败不中断整批，`<out>/_failed_pages.jsonl` 记录本次运行的失败明细 |
 | `--preserve-art-text` | `false` | 视觉翻译时保留人物皮肤纹身、服饰印花、半透明印章等装饰性图案文字不擦除不重绘，保护画面美感 |
 | `--device` | `auto` | 计算设备（`auto`、`cpu`、`gpu`、`cuda`、`dml`） |
 | `--db` / `--engine-url` / `--engine-dir` / `--llm-url` / `--llm-model` | 同环境变量 | 覆盖默认路径与后端配置 |
@@ -66,6 +66,8 @@ prismtd <command> [flags]
 | `--psd` | `false` | 同步导出分层 `.psd` |
 | `--retranslate` | `false` | 即使该页已存在完成译文，仍显式重新请求 LLM 翻译 |
 | `--db` | `data/prism_t.db` | SQLite 数据库路径 |
+
+翻译或嵌字中断时，数据库保留已完成的去字底图和已校验译文。再次运行目录任务时，`--resume` 会按原图哈希匹配单页和拼接画布。单页或归档任务可使用 `retry --page-id` 或 `retry --work-id`。导出接口会报告缺少成品的页面，`--analyze-only` 生成的分析底图可以单独导出。
 
 ### `prismtd export` / `glossary` / `stats`
 
@@ -99,7 +101,7 @@ prismtd <command> [flags]
 | `PRISM_T_LLM_VISION_AUDIT` | `false` | 设为 `true` 启用整页第二遍视觉语义复核 |
 | `PRISM_T_LLM_SOURCE_PREPASS` | `false` | 设为 `true` 启用独立的纯源文预转录通道 |
 | `PRISM_T_LLM_TIMEOUT_SECONDS` | `300` | 单次 LLM 流式请求超时时间（秒） |
-| `PRISM_T_LLM_BATCH_SIZE` | `32` | 单次 LLM 请求包含的最大节点数 |
+| `PRISM_T_LLM_BATCH_SIZE` | `32` | 单次翻译请求包含的最大节点数，遇到请求过大、超时或响应截断时自动缩批 |
 | `PRISM_T_SOURCE_LINES_PER_REQUEST` | `24` | 密集节点预转录单批最大行数 |
 | `PRISM_T_SKIP_SOURCE_OCR` | `false` | 视觉模式下设为 `true` 跳过本地逐行 `source_readings` 识别，显著降低 `DetectLayout` 耗时与显存占用 |
 | `PRISM_T_CONCURRENCY` | `1` | 并发处理页数（目录流式翻译推荐 `4`–`8`） |

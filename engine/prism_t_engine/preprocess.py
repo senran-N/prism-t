@@ -187,7 +187,13 @@ def is_color_page(img_rgb: np.ndarray) -> bool:
     radius_squared = (a_chan / sigma_a) ** 2 + (b_chan / sigma_b) ** 2
     family_false_alarm = 1e-4
     critical_squared = -2.0 * np.log(family_false_alarm / radius_squared.size)
-    return bool(np.max(radius_squared) > critical_squared)
+    # Require page-level chromatic support beyond isolated JPEG chroma ringing / tiny emblem specks
+    # and above the CIE76 perceptual Just-Noticeable Difference (Delta E*ab = 2.3).
+    chroma = np.hypot(a_chan, b_chan)
+    return bool(
+        float(np.quantile(radius_squared, 0.995)) > critical_squared
+        and float(np.quantile(chroma, 0.995)) > 2.3
+    )
 
 
 def estimate_paper_tint(img_rgb: np.ndarray) -> list[int]:
@@ -315,25 +321,42 @@ def detect_seam_split_need(top_rgb: np.ndarray, bottom_rgb: np.ndarray) -> bool:
         estimate_noise_sigma(cv2.cvtColor(bot_band.astype(np.uint8), cv2.COLOR_RGB2GRAY)),
     )
 
-    # 1. Is the seam sitting inside a uniform gutter? Compare boundary row spatial std to noise floor.
+    # 1. Is either boundary sitting inside a uniform gutter/margin?
+    # Both edges must carry spatial structure above the sensor noise floor;
+    # otherwise no panel artwork or speech bubble is bisected across the cut.
     seam_top = top_band[-1]
     seam_bot = bot_band[0]
-    spatial_std = 0.5 * (float(np.std(seam_top, axis=0).mean()) + float(np.std(seam_bot, axis=0).mean()))
-    if spatial_std <= 3.0 * sigma_n:
-        # Pure flat gutter (white/black margin) — safe to process independently without stitching
+    std_top = float(np.std(seam_top, axis=0).mean())
+    std_bot = float(np.std(seam_bot, axis=0).mean())
+    if min(std_top, std_bot) <= 3.0 * sigma_n:
         return False
 
-    # 2. Compare cross-seam L1 step against empirical distribution of internal adjacent-row steps
+    # 2. Check cross-seam structural correlation against immediate within-slice row correlations.
+    # Unrelated full-bleed manga pages have near-zero correlation across their page boundaries,
+    # whereas two slices of one continuous Webtoon share aligned columns across the 1px cut.
+    def _row_corr(a: np.ndarray, b: np.ndarray) -> float:
+        ga = a.mean(axis=1)
+        gb = b.mean(axis=1)
+        sa, sb = float(np.std(ga)), float(np.std(gb))
+        if sa <= 1e-3 or sb <= 1e-3:
+            return 0.0
+        return float(np.corrcoef(ga, gb)[0, 1])
+
+    r_cross = _row_corr(seam_top, seam_bot)
+    r_top = _row_corr(top_band[-2], seam_top)
+    r_bot = _row_corr(seam_bot, bot_band[1])
+    if r_cross <= 0.0 or r_cross < 0.5 * max(0.0, min(r_top, r_bot)):
+        return False
+
+    # 3. Compare cross-seam L1 step against robust empirical intra-slice adjacent-row variation.
     intra_top = np.mean(np.abs(np.diff(top_band, axis=0)), axis=(1, 2))
     intra_bot = np.mean(np.abs(np.diff(bot_band, axis=0)), axis=(1, 2))
     intra_steps = np.concatenate([intra_top, intra_bot])
     cross_step = float(np.mean(np.abs(seam_top - seam_bot)))
 
-    q95_intra = float(np.quantile(intra_steps, 0.95))
     med_intra = float(np.median(intra_steps))
     mad_intra = 1.4826 * float(np.median(np.abs(intra_steps - med_intra))) + sigma_n
-    # Continuous panel/bubble across seam if cross_step falls within empirical intra-slice step distribution
-    return bool(cross_step <= max(q95_intra, med_intra + 3.0 * mad_intra))
+    return bool(cross_step <= med_intra + 3.0 * mad_intra)
 
 
 def detect_spread_gutter(img_rgb: np.ndarray) -> tuple[bool, int | None]:

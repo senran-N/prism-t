@@ -1,6 +1,6 @@
 import { useState } from "react";
-import type { PageSummary, TranslationJob, WorkItem } from "../types";
-import { IconArrowLeft, IconCheck, IconClose, IconDownload, IconPlus, IconSparkles } from "./Icons";
+import type { PageSummary, WorkItem } from "../types";
+import { IconArrowLeft, IconCheck, IconClose, IconPlus } from "./Icons";
 
 interface PageFilmstripProps {
   works: WorkItem[];
@@ -13,45 +13,8 @@ interface PageFilmstripProps {
   onDeletePage: (pageId: number) => Promise<void>;
   reviewOnly: boolean;
   onToggleReviewOnly: (val: boolean) => void;
-  cacheBust: number;
-  activeJob: TranslationJob | null;
-  onCancelJob: (jobId: string) => void;
-  onOpenUpload: () => void;
-}
-
-function formatDuration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
-}
-
-function stageLabel(stage: string): string {
-  switch (stage) {
-    case "queued":
-      return "排队中";
-    case "downloading":
-      return "边下边译";
-    case "preparing":
-      return "切分画布";
-    case "analyzing":
-      return "物理去字";
-    case "analyzed":
-      return "底图完成";
-    case "translating":
-      return "视觉翻译";
-    case "rendering":
-      return "SDF 嵌字";
-    case "page_done":
-      return "整页完成";
-    case "done":
-      return "全部完成";
-    case "canceled":
-      return "已中止";
-    case "failed":
-      return "失败";
-    default:
-      return stage || "处理中";
-  }
+  pageVersions: Record<number, number>;
+  onOpenImport: () => void;
 }
 
 export default function PageFilmstrip({
@@ -65,43 +28,28 @@ export default function PageFilmstrip({
   onDeletePage,
   reviewOnly,
   onToggleReviewOnly,
-  cacheBust,
-  activeJob,
-  onCancelJob,
-  onOpenUpload,
+  pageVersions,
+  onOpenImport,
 }: PageFilmstripProps) {
   const [confirmDelPageId, setConfirmDelPageId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
 
+  const work = works.find(item => item.id === selectedWorkId);
+  const totalPages = reviewOnly ? work?.page_count ?? pages.length : pages.length;
   const reviewCount = pages.filter((p) => p.needs_review).length;
-  const isRunning = activeJob?.status === "running";
-  const jobTotal = Math.max(1, activeJob?.total_units || 1);
-  const dlPct = activeJob?.downloaded_units
-    ? Math.min(100, Math.round((activeJob.downloaded_units / jobTotal) * 100))
-    : 0;
-  const jobPct = activeJob
-    ? Math.min(
-        100,
-        Math.round(
-          ((activeJob.status === "completed" ? jobTotal : activeJob.completed_units) / jobTotal) *
-            100
-        )
-      )
-    : 0;
-
-  // Group pages by chapter when multiple chapters exist
   const chapterNames = Array.from(new Set(pages.map((p) => p.chapter_title || "默认章节")));
   const showChapterHeaders = chapterNames.length > 1;
 
   return (
     <aside className="studio-sidebar left-sidebar">
-      <div className="sidebar-section">
+      <div className="sidebar-section-header">
         <div className="sidebar-label-row">
           <button type="button" className="btn btn-sm" onClick={onBackToShelf}>
             <IconArrowLeft size={13} /> 书架
           </button>
-          <span className="mono count-pill">{pages.length} 页</span>
+          <span className="mono count-pill">{totalPages} 页</span>
         </div>
+
         <select
           aria-label="切换漫画作品"
           value={selectedWorkId}
@@ -118,62 +66,21 @@ export default function PageFilmstrip({
           <button
             type="button"
             className={`pill-btn ${!reviewOnly ? "active" : ""}`}
+            aria-pressed={!reviewOnly}
             onClick={() => onToggleReviewOnly(false)}
           >
-            全部 ({pages.length})
+            全部 ({totalPages})
           </button>
           <button
             type="button"
             className={`pill-btn ${reviewOnly ? "active" : ""}`}
+            aria-pressed={reviewOnly}
             onClick={() => onToggleReviewOnly(true)}
           >
             待审{reviewCount > 0 ? ` (${reviewCount})` : ""}
           </button>
         </div>
       </div>
-
-      {activeJob && (isRunning || activeJob.status === "failed") && (
-        <div className="job-card-compact">
-          <div className="job-card-head">
-            <span className="job-card-title">{activeJob.work_title}</span>
-            <span className="mono" style={{ fontSize: 11 }}>
-              {formatDuration(activeJob.elapsed_ms)}
-            </span>
-          </div>
-          <div className="job-card-stage">
-            {stageLabel(activeJob.current_stage)} · {activeJob.message}
-          </div>
-          {typeof activeJob.downloaded_units === "number" && activeJob.downloaded_units > 0 && (
-            <div className="progress-track" title={`已下载 ${activeJob.downloaded_units}/${activeJob.total_units}`}>
-              <div className="progress-fill cyan" style={{ width: `${Math.max(4, dlPct)}%` }} />
-            </div>
-          )}
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${Math.max(4, jobPct)}%` }} />
-          </div>
-          <div className="job-card-foot mono">
-            <span className="inline-icon-text">
-              {typeof activeJob.downloaded_units === "number" && activeJob.downloaded_units > 0 ? (
-                <>
-                  <IconDownload size={11} /> {activeJob.downloaded_units} <IconSparkles size={11} />{" "}
-                  {activeJob.completed_units}/{activeJob.total_units}
-                </>
-              ) : (
-                `${activeJob.completed_units}/${activeJob.total_units} 页`
-              )}
-            </span>
-            {isRunning && (
-              <button
-                type="button"
-                className="link-btn danger"
-                onClick={() => onCancelJob(activeJob.id)}
-              >
-                中止
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       <div className="filmstrip-scroll">
         {pages.length === 0 && (
@@ -182,7 +89,7 @@ export default function PageFilmstrip({
               {reviewOnly ? "当前没有待审页面" : "本书还没有漫画页面"}
             </div>
             {!reviewOnly && (
-              <button type="button" className="btn primary btn-sm" onClick={onOpenUpload}>
+              <button type="button" className="btn primary btn-sm" onClick={onOpenImport}>
                 <IconPlus size={13} /> 导入页面
               </button>
             )}
@@ -194,49 +101,39 @@ export default function PageFilmstrip({
           const prevChap = idx > 0 ? pages[idx - 1].chapter_title : "";
           const showHeader = showChapterHeaders && (idx === 0 || p.chapter_title !== prevChap);
           const isConfirmDel = confirmDelPageId === p.id;
+          const isInFlight = p.status === "layout_detected" || p.status === "analyzing";
+          const imgVer = `${pageVersions[p.id] || 0}_${encodeURIComponent(p.updated_at || "")}`;
+
           return (
             <div key={p.id}>
               {showHeader && (
                 <div className="chapter-divider mono">{p.chapter_title || "默认章节"}</div>
               )}
               <div className={`thumb-card ${active ? "active" : ""}`}>
-                <div
+                <button type="button"
                   className="thumb-img-wrap"
-                  role="button"
-                  tabIndex={0}
+                  aria-label={`打开 ${p.filename}`}
+                  aria-current={active ? "page" : undefined}
                   onClick={() => onSelectPage(p.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelectPage(p.id);
-                    }
-                  }}
                 >
                   <img
-                    src={`/api/v1/pages/${p.id}/composite?t=${cacheBust}`}
+                    src={`/api/v1/pages/${p.id}/composite?v=${imgVer}`}
                     alt={p.filename}
                     loading="lazy"
                   />
-                  <span className="thumb-index mono">#{idx + 1}</span>
-                  <span className={`thumb-status mono ${p.needs_review ? "warn" : "ok"}`}>
-                    {p.status === "reviewed" ? (
-                      <IconCheck size={11} />
-                    ) : p.needs_review ? (
-                      "待审"
-                    ) : (
-                      "已译"
-                    )}
+                  <span className="thumb-page-stamp mono">
+                    {String(p.page_index + 1).padStart(2, "0")}
                   </span>
-                </div>
+                </button>
                 <div className="thumb-meta">
                   <div className="thumb-meta-row">
-                    <div
+                    <button type="button"
                       className="thumb-name"
                       title={p.filename}
                       onClick={() => onSelectPage(p.id)}
                     >
                       {p.filename}
-                    </div>
+                    </button>
                     {isConfirmDel ? (
                       <div className="btn-row" style={{ gap: 3 }}>
                         <button
@@ -282,8 +179,12 @@ export default function PageFilmstrip({
                     )}
                   </div>
                   <div className="thumb-sub mono">
-                    {p.total_nodes} 框 · {p.chapter_title}
+                    #{p.page_index + 1} · {p.total_nodes} 框
+                    {p.chapter_title ? ` · ${p.chapter_title}` : ""}
                   </div>
+                  {isInFlight ? <span className="thumb-status syncing">译制中</span>
+                    : p.status === "reviewed" ? <span className="thumb-status ok"><IconCheck size={11} /> 已审</span>
+                    : p.needs_review ? <span className="thumb-status warn">待审</span> : null}
                 </div>
               </div>
             </div>

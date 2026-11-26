@@ -43,7 +43,7 @@
 | `POST /api/v1/settings/test-llm` | 实时探测当前 LLM 端点连通性与延迟 |
 | `POST /api/v1/translate` | `multipart/form-data` 同步上传单图、多图或 `.cbz`（可选 `ref_files`）执行解构/翻译 |
 | `POST /api/v1/jobs/translate` | `multipart/form-data` 异步提交批量上传或本地目录图片翻译任务，立即返回 `202 Accepted` 与 `job` ID |
-| `POST /api/v1/jobs/source-translate` | 从已注册远程图源启动流式边下载边翻译任务 |
+| `POST /api/v1/jobs/source-translate` | 从远程图源、图片直链、归档或公开 WEBTOON 阅读页启动流式译制 |
 | `POST /api/v1/jobs/{id}/cancel` | 取消运行中的异步翻译任务 |
 | `POST /api/v1/pages/{id}/translate` | 对指定页面重新执行翻译与嵌字 |
 | `POST /api/v1/pages/{id}/translate-box` | 对用户在画布上手动框选的单个区域执行定向识别、去字、翻译与嵌字 |
@@ -56,4 +56,4 @@
 | `POST /api/v1/works/{id}/relations` | 更新角色间双向称谓与语域规则 |
 | `POST /api/v1/sources` | 注册远程漫画图源 |
 | `DELETE /api/v1/sources/{id}` | 删除已注册图源 |
-| `POST /api/v1/sources/probe` | 探测远程图源章节与分页目录 |
+| `POST /api/v1/sources/probe` | 探测远程图源章节与分页目录，按阅读顺序提取公开 WEBTOON 阅读页的原生切片 |

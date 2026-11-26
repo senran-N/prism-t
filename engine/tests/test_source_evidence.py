@@ -67,6 +67,28 @@ def test_vertical_column_is_not_passed_as_sideways_glyphs_to_ctc(monkeypatch):
     assert len(readings) == 1 and readings[0]["text"] == "縦書き"
 
 
+def test_outline_fragment_readings_keep_agreement_and_leave_disagreement_to_vision(monkeypatch):
+    observations = iter([("ピ", False), ("ピ", False), ("タ", False), ("ロ", False)])
+    sizes = []
+
+    class Manga:
+        def recognize(self, crop):
+            sizes.append(crop.shape[:2])
+            assert set(np.unique(crop)) == {25, 255}
+            return next(observations)
+
+    monkeypatch.setattr(source_evidence, "get_source_ocr", lambda: Manga())
+    raw = np.full((80, 60, 3), 25, np.uint8)
+    ink = np.ones((50, 30), bool)
+    bands = [[16, 15, 16, 16], [16, 34, 16, 16]]
+    readings = source_evidence.collect_outline_fragment_readings(raw, ink, (10, 11), bands)
+    assert sizes == [(20, 20), (24, 24), (20, 20), (24, 24)]
+    assert [(reading["line_index"], reading["text"]) for reading in readings] == [(0, "ピ")]
+    node = TextNode(id="outline", source_review_lines=bands, source_review_readings=readings)
+    restored = TextNode.model_validate_json(node.model_dump_json())
+    assert restored.source_review_readings == node.source_review_readings
+
+
 def test_comic_ltr_vertical_fragment_does_not_invoke_manga_ocr(monkeypatch):
     def fail_mocr():
         raise AssertionError("manga_ocr_nar_small must not run on comic_ltr vertical fragments when japanese=False")
@@ -113,3 +135,41 @@ def test_collect_page_source_readings_batches_horizontal_ctc_calls(monkeypatch):
     assert batched[0][1]["text"] == "line_1"
     assert batched[1][0]["line_index"] == 0 and batched[1][0]["text"] == "line_2"
     assert batched[2][0]["line_index"] == 0 and batched[2][0]["text"] == "line_3"
+def test_word_geometry_joins_horizontal_fragments_only():
+    from prism_t_engine.source_evidence import horizontal_word_polygon
+
+    def box(x, y, w, h):
+        return [[x, y], [x+w, y], [x+w, y+h], [x, y+h]]
+
+    body, extension = box(2, 5, 30, 20), box(35, 7, 18, 15)
+    word = horizontal_word_polygon([extension, body])
+    assert word is not None
+    assert min(x for x, _ in word) <= 2
+    assert max(x for x, _ in word) >= 53
+    assert horizontal_word_polygon([body, box(2, 30, 30, 20)]) is None
+    assert horizontal_word_polygon([body, box(100, 5, 18, 15)]) is None
+
+
+def test_screen_letters_are_owned_once_and_dots_remain_unowned():
+    import cv2
+    import numpy as np
+    from prism_t_engine.screen_lettering import recover_screen_lettering
+
+    rgb = np.full((128, 160, 3), 255, np.uint8)
+    for y in range(16, 112, 8):
+        for x in range(16, 144, 8):
+            cv2.circle(rgb, (x, y), 2, (0, 0, 0), -1)
+    # Two large ink components occupy a gap in the lattice.
+    rgb[44:76, 55:98] = 255
+    rgb[52:69, 63:68] = rgb[51:56, 62:77] = rgb[55:62, 82:92] = 0
+
+    def detect(view):
+        contours, _ = cv2.findContours((view == 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        return [cv2.boxPoints(cv2.minAreaRect(np.vstack(contours)))]
+
+    records = recover_screen_lettering(rgb, [], detect)
+    assert len(records) == 1
+    assert records[0]["bbox"] == [62, 51, 30, 18]
+    assert recover_screen_lettering(rgb, records, detect) == []
+    blank = np.full_like(rgb, 255)
+    assert recover_screen_lettering(blank, [], lambda _: 1/0) == []

@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,33 @@ func makeTinyPNG(t *testing.T, r, g, b uint8) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func TestWebtoonGallerySelectsOnlyNativePageImagesInReadingOrder(t *testing.T) {
+	reader, err := url.Parse("https://www.webtoons.com/en/romance/example/episode/viewer?episode_no=2&title_no=7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const document = `<meta content="Episode &amp; title" property="og:title">
+	  <img src="/cover.jpg" class="_thumbnailImages" data-url="/episode-teaser.jpg">
+	  <img alt="a > b" data-url="//webtoon-phinf.pstatic.net/8/scan-z.jpg?type=q90&amp;page=1" src="/placeholder.png" class="page _images">
+	  <img class="_images" data-url='/image/scan-a.jpg' src="/placeholder.png">
+	  <img class="_images" data-url='/image/scan-a.jpg'>
+	  <img class="_images" src="/placeholder.png">
+	  <img src="/avatar.jpg">`
+	result, err := parseHTMLGallery(reader, []byte(document), nil)
+	if err != nil || result.SourceKind != "webtoon" || result.Title != "Episode & title" || len(result.Pages) != 2 {
+		t.Fatalf("unexpected viewer result: %+v, %v", result, err)
+	}
+	if p := result.Pages[0]; p.Filename != "001_scan-z.jpg" || p.URL != "https://webtoon-phinf.pstatic.net/8/scan-z.jpg?type=q90&page=1" || p.Headers["Referer"] != reader.String() {
+		t.Fatalf("unexpected first reader image: %+v", p)
+	}
+	if p := result.Pages[1]; p.Index != 1 || p.Filename != "002_scan-a.jpg" || p.URL != "https://www.webtoons.com/image/scan-a.jpg" {
+		t.Fatalf("unexpected second reader image: %+v", p)
+	}
+	if _, err := parseHTMLGallery(reader, []byte(`<img class="_thumbnailImages" src="/promo.jpg">`), nil); err == nil {
+		t.Fatal("viewer without accessible original pages matched a thumbnail")
+	}
 }
 
 func TestMangaDexSearchChaptersAndPages(t *testing.T) {

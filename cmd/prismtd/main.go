@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -415,96 +416,6 @@ func runTranslateStreamDirectory(
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	work, err := st.EnsureWork(ctx, workTitle, "auto", targetLang, profile)
-	if err != nil {
-		return err
-	}
-
-	type pendingEntry struct {
-		index int
-		path  string
-	}
-	var pending []pendingEntry
-	skipped := 0
-	backfilled := 0
-
-	completedByFilename := make(map[string]store.PageSummary)
-	if resume {
-		existing, lErr := st.ListPages(ctx, work.ID, false)
-		if lErr != nil {
-			return lErr
-		}
-		for _, pg := range existing {
-			if pg.ChapterTitle != chapterTitle {
-				continue
-			}
-			isDone := pg.Status == "translated" || pg.Status == "reviewed" || (analyzeOnly && pg.Status == "analyzed")
-			if isDone {
-				completedByFilename[pg.Filename] = pg
-			}
-		}
-	}
-
-	for idx, p := range paths {
-		base := filepath.Base(p)
-		if pg, ok := completedByFilename[base]; ok {
-			if strings.TrimSpace(outDir) != "" {
-				outPNG := filepath.Join(outDir, archive.EnsurePNGExt(base))
-				needPNG := true
-				if fi, sErr := os.Stat(outPNG); sErr == nil && fi.Size() > 0 {
-					needPNG = false
-				}
-				psdName := strings.TrimSuffix(base, filepath.Ext(base)) + ".psd"
-				outPSD := filepath.Join(outDir, psdName)
-				needPSD := exportPSD
-				if needPSD {
-					if fi, sErr := os.Stat(outPSD); sErr == nil && fi.Size() > 0 {
-						needPSD = false
-					}
-				}
-				if needPNG || needPSD {
-					rec, gErr := st.GetPage(ctx, pg.ID)
-					if gErr != nil {
-						return fmt.Errorf("load completed page %s (id=%d): %w", base, pg.ID, gErr)
-					}
-					if needPNG && len(rec.CompositePNG) > 0 {
-						if wErr := writeFileAtomic(outPNG, rec.CompositePNG); wErr != nil {
-							return wErr
-						}
-						backfilled++
-					} else if needPNG {
-						// Stored page has no composite PNG; reprocess it.
-						pending = append(pending, pendingEntry{index: idx, path: p})
-						continue
-					}
-					if needPSD {
-						doc, bErr := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
-						if bErr != nil {
-							return bErr
-						}
-						psdBytes, eErr := psd.Encode(doc)
-						if eErr != nil {
-							return eErr
-						}
-						if wErr := writeFileAtomic(outPSD, psdBytes); wErr != nil {
-							return wErr
-						}
-					}
-				}
-			}
-			skipped++
-			continue
-		}
-		pending = append(pending, pendingEntry{index: idx, path: p})
-	}
-
-	log.Printf("[prismtd] stream directory %q -> work %q (id=%d): total=%d, skipped=%d (backfilled=%d), pending=%d",
-		inDir, work.Title, work.ID, len(paths), skipped, backfilled, len(pending))
-	if len(pending) == 0 {
-		log.Printf("[prismtd] all %d pages are already completed!", len(paths))
-		return nil
-	}
-
 	engClient := engine.NewClient(cfg.EngineURL)
 	sup, err := engine.EnsureRunning(ctx, cfg, engClient)
 	if err != nil {
@@ -515,19 +426,19 @@ func runTranslateStreamDirectory(
 	stream := make(chan engine.StreamPageItem, 2)
 	go func() {
 		defer close(stream)
-		for _, item := range pending {
+		for index, path := range paths {
 			if ctx.Err() != nil {
 				return
 			}
-			page, rErr := archive.ReadInputPageFile(item.path)
+			page, rErr := archive.ReadInputPageFile(path)
 			out := engine.StreamPageItem{
-				Index: item.index,
+				Index: index,
 				Total: len(paths),
 				Page:  page,
 				Err:   rErr,
 			}
 			if out.Page.Filename == "" {
-				out.Page.Filename = filepath.Base(item.path)
+				out.Page.Filename = filepath.Base(path)
 			}
 			select {
 			case <-ctx.Done():
@@ -538,8 +449,9 @@ func runTranslateStreamDirectory(
 	}()
 
 	var failLogFile *os.File
+	var failLogErr error
 	if continueOnError && strings.TrimSpace(outDir) != "" {
-		f, fErr := os.OpenFile(filepath.Join(outDir, "_failed_pages.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, fErr := os.OpenFile(filepath.Join(outDir, "_failed_pages.jsonl"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 		if fErr != nil {
 			return fmt.Errorf("open failure log: %w", fErr)
 		}
@@ -550,26 +462,36 @@ func runTranslateStreamDirectory(
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
 	startedAll := time.Now()
 	writtenThisRun := 0
-	_, results, runErr := orch.TranslatePageStream(ctx, len(paths), stream, engine.TranslateBatchOptions{
+	work, results, runErr := orch.TranslatePageStream(ctx, len(paths), stream, engine.TranslateBatchOptions{
 		WorkTitle:       workTitle,
 		ChapterTitle:    chapterTitle,
 		FormatProfile:   profile,
 		TargetLang:      targetLang,
 		AnalyzeOnly:     analyzeOnly,
 		ContinueOnError: continueOnError,
+		Resume:          resume,
 		OnProgress: func(ev engine.TranslateProgressEvent) {
 			if ev.Stage == "page_done" {
 				log.Printf("[prismtd] [%d/%d] done page #%d (%s) page_id=%d elapsed=%s",
-					skipped+ev.CompletedUnits, len(paths), ev.UnitIndex+1, ev.Filename, ev.PageID, time.Since(startedAll).Round(time.Second))
+					ev.CompletedUnits, len(paths), ev.UnitIndex+1, ev.Filename, ev.PageID, time.Since(startedAll).Round(time.Second))
 			}
 		},
 		OnPageDone: func(res engine.TranslatedUnitResult) error {
 			if strings.TrimSpace(outDir) == "" {
 				return nil
 			}
-			outPNG := filepath.Join(outDir, archive.EnsurePNGExt(res.Filename))
-			if err := writeFileAtomic(outPNG, res.CompositePNG); err != nil {
-				return fmt.Errorf("write %s: %w", outPNG, err)
+			if len(res.SliceEntries) > 1 {
+				for _, sl := range res.SliceEntries {
+					slPNG := filepath.Join(outDir, archive.EnsurePNGExt(sl.Filename))
+					if err := writeFileAtomic(slPNG, sl.Data); err != nil {
+						return fmt.Errorf("write %s: %w", slPNG, err)
+					}
+				}
+			} else {
+				outPNG := filepath.Join(outDir, archive.EnsurePNGExt(res.Filename))
+				if err := writeFileAtomic(outPNG, res.CompositePNG); err != nil {
+					return fmt.Errorf("write %s: %w", outPNG, err)
+				}
 			}
 			if exportPSD {
 				rec, gErr := st.GetPage(ctx, res.PageID)
@@ -602,14 +524,16 @@ func runTranslateStreamDirectory(
 					"time":     time.Now().UTC().Format(time.RFC3339),
 				}
 				if line, mErr := json.Marshal(rec); mErr == nil {
-					_, _ = failLogFile.Write(append(line, '\n'))
+					if _, wErr := failLogFile.Write(append(line, '\n')); wErr != nil && failLogErr == nil {
+						failLogErr = fmt.Errorf("write failure log: %w", wErr)
+					}
 				}
 			}
 		},
 	})
-	log.Printf("[prismtd] stream finished: work_id=%d newly_completed=%d written=%d skipped=%d total=%d elapsed=%s",
-		work.ID, len(results), writtenThisRun, skipped, len(paths), time.Since(startedAll).Round(time.Second))
-	return runErr
+	log.Printf("[prismtd] stream finished: work_id=%d completed_units=%d written=%d total_pages=%d elapsed=%s",
+		work.ID, len(results), writtenThisRun, len(paths), time.Since(startedAll).Round(time.Second))
+	return errors.Join(runErr, failLogErr)
 }
 
 func runRetry(args []string) error {
@@ -664,27 +588,21 @@ func runRetry(args []string) error {
 		if *workID > 0 {
 			prefix = fmt.Sprintf("%06d_", ordinal+1)
 		}
-		if err := retryStoredPage(ctx, st, comp, orch, id, *targetLang, *outPath, prefix, *retranslate, *exportPSD); err != nil {
+		if err := retryStoredPage(ctx, orch, id, *targetLang, *outPath, prefix, *retranslate, *exportPSD); err != nil {
 			return fmt.Errorf("retry page %d: %w", id, err)
 		}
 	}
 	return nil
 }
 
-func retryStoredPage(ctx context.Context, st *store.Store, comp *narrative.Compiler, orch *engine.Orchestrator, pageID int64, targetLang, outPath, prefix string, retranslate, exportPSD bool) error {
-	rec, err := st.GetPage(ctx, pageID)
-	if err != nil {
-		return err
+func retryStoredPage(ctx context.Context, orch *engine.Orchestrator, pageID int64, targetLang, outPath, prefix string, retranslate, exportPSD bool) error {
+	var rec store.PageRecord
+	var err error
+	if retranslate {
+		rec, err = orch.RetranslateStoredPage(ctx, pageID, targetLang)
+	} else {
+		rec, err = orch.ResumeStoredPage(ctx, pageID, targetLang)
 	}
-	if rec.Summary.Status == "analyzed" || retranslate {
-		if err := comp.CompilePageTranslations(ctx, st, rec.Summary.WorkID, rec.Summary.ChapterTitle, rec.Summary.PageIndex, targetLang, &rec.DOM, rec.RawPNG); err != nil {
-			return err
-		}
-		if _, err := st.SavePage(ctx, rec.Summary.WorkID, rec.Summary.ChapterTitle, rec.Summary.PageIndex, rec.Summary.Filename, rec.Blake3Hash, rec.DOM, rec.RawPNG, rec.CompositePNG, "translated"); err != nil {
-			return err
-		}
-	}
-	rec, err = orch.RerenderStoredPage(ctx, pageID, rec.DOM, targetLang, false)
 	if err != nil {
 		return err
 	}
@@ -696,7 +614,7 @@ func retryStoredPage(ctx context.Context, st *store.Store, comp *narrative.Compi
 		return err
 	}
 	for _, entry := range entries {
-		if err := os.WriteFile(filepath.Join(outPath, prefix+entry.Filename), entry.Data, 0o644); err != nil {
+		if err := writeFileAtomic(filepath.Join(outPath, prefix+entry.Filename), entry.Data); err != nil {
 			return err
 		}
 	}
@@ -710,7 +628,7 @@ func retryStoredPage(ctx context.Context, st *store.Store, comp *narrative.Compi
 			return err
 		}
 		name := prefix + strings.TrimSuffix(rec.Summary.Filename, filepath.Ext(rec.Summary.Filename)) + ".psd"
-		if err := os.WriteFile(filepath.Join(outPath, name), data, 0o644); err != nil {
+		if err := writeFileAtomic(filepath.Join(outPath, name), data); err != nil {
 			return err
 		}
 	}
@@ -743,6 +661,9 @@ func runExport(args []string) error {
 		if err != nil {
 			return err
 		}
+		if !rec.HasExportableComposite() {
+			return fmt.Errorf("page %d has no completed composite", *pageID)
+		}
 		doc, err := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
 		if err != nil {
 			return err
@@ -771,6 +692,9 @@ func runExport(args []string) error {
 			if gErr != nil {
 				return fmt.Errorf("load page %d: %w", sm.ID, gErr)
 			}
+			if !rec.HasExportableComposite() {
+				return fmt.Errorf("page %d (%s) has no completed composite", sm.ID, sm.Filename)
+			}
 			if len(rec.DOM.SeamSlices) > 0 {
 				sliced, sErr := archive.SliceCompositePNG(rec.CompositePNG, rec.DOM.SeamSlices, sm.Filename)
 				if sErr != nil {
@@ -797,6 +721,9 @@ func runExport(args []string) error {
 		rec, gErr := st.GetPage(ctx, sm.ID)
 		if gErr != nil {
 			return fmt.Errorf("load page %d: %w", sm.ID, gErr)
+		}
+		if !rec.HasExportableComposite() {
+			return fmt.Errorf("page %d (%s) has no completed composite", sm.ID, sm.Filename)
 		}
 		doc, bErr := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
 		if bErr != nil {

@@ -13,10 +13,14 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 
 	"prism-t/internal/archive"
 )
@@ -257,10 +261,10 @@ func (c *Client) SearchMangaDex(ctx context.Context, query string, limit int) (B
 		Data []struct {
 			ID         string `json:"id"`
 			Attributes struct {
-				Title                        map[string]string   `json:"title"`
-				Description                  map[string]string   `json:"description"`
-				OriginalLanguage             string              `json:"originalLanguage"`
-				AvailableTranslatedLanguages []string            `json:"availableTranslatedLanguages"`
+				Title                        map[string]string `json:"title"`
+				Description                  map[string]string `json:"description"`
+				OriginalLanguage             string            `json:"originalLanguage"`
+				AvailableTranslatedLanguages []string          `json:"availableTranslatedLanguages"`
 				Tags                         []struct {
 					Attributes struct {
 						Name map[string]string `json:"name"`
@@ -488,8 +492,8 @@ type atomLink struct {
 }
 
 type jsonManifest struct {
-	Name   string `json:"name"`
-	Title  string `json:"title"`
+	Name   string   `json:"name"`
+	Title  string   `json:"title"`
 	Pages  []string `json:"pages"`
 	Comics []struct {
 		ID            string `json:"id"`
@@ -691,8 +695,6 @@ func parseOPDSAtom(baseURL string, body []byte) (BrowseResult, error) {
 
 // ==================== Direct URLs / Remote CBZ / Gallery Webpage ====================
 
-var reImgSrc = regexp.MustCompile(`(?i)<img[^>]+(?:data-src|data-original|src)=["']([^"']+)["']`)
-
 func (c *Client) ResolveDirectInput(ctx context.Context, rawInput string, headers map[string]string) (BrowseResult, error) {
 	lines := strings.Split(strings.TrimSpace(rawInput), "\n")
 	var urls []string
@@ -768,42 +770,7 @@ func (c *Client) ResolveDirectInput(ctx context.Context, rawInput string, header
 		if strings.Contains(lct, "atom+xml") || strings.HasPrefix(string(trimmed), "<?xml") || bytes.Contains(trimmed[:min(len(trimmed), 256)], []byte("<feed")) {
 			return parseOPDSAtom(single, trimmed)
 		}
-		// Standard HTML gallery image extraction
-		matches := reImgSrc.FindAllStringSubmatch(string(body), -1)
-		seen := make(map[string]bool)
-		var pages []PageAsset
-		pageHeaders := copyHeaders(headers)
-		if pageHeaders["Referer"] == "" {
-			pageHeaders["Referer"] = single
-		}
-		for _, m := range matches {
-			if len(m) < 2 {
-				continue
-			}
-			imgURL := resolveRef(single, m[1])
-			u, uErr := ValidateHTTPURL(imgURL)
-			if uErr != nil || seen[imgURL] {
-				continue
-			}
-			low := strings.ToLower(u.Path)
-			if strings.Contains(low, "avatar") || strings.Contains(low, "icon") || strings.Contains(low, "logo") || strings.HasSuffix(low, ".svg") {
-				continue
-			}
-			if !archive.IsSupportedImage(u.Path) && !strings.Contains(low, "image") && !strings.Contains(low, "page") {
-				continue
-			}
-			seen[imgURL] = true
-			pages = append(pages, PageAsset{
-				Index:    len(pages),
-				Filename: filenameFromURL(imgURL, len(pages)),
-				URL:      imgURL,
-				Headers:  pageHeaders,
-			})
-		}
-		if len(pages) == 0 {
-			return BrowseResult{}, fmt.Errorf("网页 %s 中未提取到漫画图片直链（若是加密/动态站点，建议使用 OPDS / JSON 书源或直接粘贴图片列表）", single)
-		}
-		return BrowseResult{Kind: "pages", Title: parsed.Host, SourceKind: "direct_gallery", Pages: pages}, nil
+		return parseHTMLGallery(parsed, body, headers)
 	}
 
 	// Multiple lines: ordered list of direct image URLs
@@ -825,6 +792,74 @@ func (c *Client) ResolveDirectInput(ctx context.Context, rawInput string, header
 		SourceKind: "direct_urls",
 		Pages:      pages,
 	}, nil
+}
+
+func parseHTMLGallery(pageURL *url.URL, body []byte, headers map[string]string) (BrowseResult, error) {
+	webtoon := (pageURL.Hostname() == "www.webtoons.com" || pageURL.Hostname() == "webtoons.com" || pageURL.Hostname() == "m.webtoons.com") &&
+		strings.HasSuffix(pageURL.Path, "/viewer") && pageURL.Query().Has("episode_no")
+	result := BrowseResult{Kind: "pages", Title: pageURL.Host, SourceKind: "direct_gallery"}
+	if webtoon {
+		result.SourceKind = "webtoon"
+	}
+	pageHeaders := copyHeaders(headers)
+	if pageHeaders["Referer"] == "" {
+		pageHeaders["Referer"] = pageURL.String()
+	}
+	seen := make(map[string]bool)
+	parser := html.NewTokenizer(bytes.NewReader(body))
+	for {
+		switch parser.Next() {
+		case html.ErrorToken:
+			if err := parser.Err(); err != io.EOF {
+				return BrowseResult{}, err
+			}
+			if len(result.Pages) == 0 {
+				return BrowseResult{}, fmt.Errorf("网页 %s 没有可直接读取的漫画页", pageURL)
+			}
+			return result, nil
+		case html.StartTagToken, html.SelfClosingTagToken:
+			token := parser.Token()
+			switch token.DataAtom {
+			case atom.Meta:
+				if webtoon && htmlAttr(token, "property") == "og:title" {
+					result.Title = firstNonEmpty(htmlAttr(token, "content"), result.Title)
+				}
+			case atom.Img:
+				lazyURL := htmlAttr(token, "data-url")
+				if webtoon && (!slices.Contains(strings.Fields(htmlAttr(token, "class")), "_images") || lazyURL == "") {
+					continue
+				}
+				ref := firstNonEmpty(lazyURL, htmlAttr(token, "data-src"), htmlAttr(token, "data-original"), htmlAttr(token, "src"))
+				if ref == "" {
+					continue
+				}
+				imgURL := resolveRef(pageURL.String(), ref)
+				u, err := ValidateHTTPURL(imgURL)
+				if err != nil || seen[imgURL] {
+					continue
+				}
+				low := strings.ToLower(u.Path)
+				if !webtoon && (strings.Contains(low, "avatar") || strings.Contains(low, "icon") || strings.Contains(low, "logo") || strings.HasSuffix(low, ".svg")) {
+					continue
+				}
+				if !archive.IsSupportedImage(u.Path) && !strings.Contains(low, "image") && !strings.Contains(low, "page") {
+					continue
+				}
+				seen[imgURL] = true
+				index := len(result.Pages)
+				result.Pages = append(result.Pages, PageAsset{Index: index, Filename: filenameFromURL(imgURL, index), URL: imgURL, Headers: pageHeaders})
+			}
+		}
+	}
+}
+
+func htmlAttr(token html.Token, key string) string {
+	for _, attr := range token.Attr {
+		if attr.Key == key {
+			return strings.TrimSpace(attr.Val)
+		}
+	}
+	return ""
 }
 
 // ==================== Streaming Page & Archive Downloader ====================

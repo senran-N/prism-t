@@ -2,6 +2,7 @@ import { Component, StrictMode } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import "./gallery.css";
 import App from "./App";
 
 class StudioErrorBoundary extends Component<

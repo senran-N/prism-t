@@ -11,11 +11,23 @@ import time
 import uuid
 import cv2
 import numpy as np
+from scipy import sparse
 from scipy.ndimage import distance_transform_edt
+from scipy.sparse.csgraph import dijkstra as csgraph_dijkstra
+from scipy.special import ndtri
 from scipy.stats import chi2
 
 from .codec import decode_image_b64, encode_png_b64
-from .learned import comic_text_evidence, learned_clean_plate_full_context, refine_text_alpha
+from .learned import (
+    comic_text_evidence,
+    learned_clean_plate_full_context,
+    light_ink_on_dark_substrate,
+    light_ink_outline_domain,
+    recover_closed_light_outlines,
+    recover_outlined_exclamations,
+    refine_text_alpha,
+    supplement_textured_light_ink,
+)
 from .deep_fusion import (
     apply_exemplar_stroke_shader,
     composite_node_layers,
@@ -27,8 +39,9 @@ from .deep_fusion import (
     warp_diegetic_layer_perspective_or_spine,
 )
 from .layout_dag import build_narrative_dag_and_ground_speakers
-from .ocr_tps import detect_and_recognize_page_regions, recognize_region_crop
-from .source_evidence import collect_page_source_readings, collect_source_readings
+from .ocr_tps import _detached_source_bands, detect_and_recognize_page_regions, recognize_region_crop
+from .source_evidence import (collect_outline_fragment_readings, collect_page_source_readings, collect_source_readings,
+                              complete_horizontal_word, horizontal_word_polygon, rectify_source_line)
 from .preprocess import (
     detect_format_profile,
     detect_spread_gutter,
@@ -38,7 +51,17 @@ from .preprocess import (
     estimate_paper_tint,
     otsu_threshold_and_eta,
 )
-from .restoration import align_cross_edition_clean_plate, restore_clean_plate_roi, repair_observed_paper_residue, reconstruction_unknown, unmix_stroke_boundary
+from .restoration import (
+    align_cross_edition_clean_plate,
+    reconstruction_unknown,
+    detached_light_paper_samples,
+    recover_flat_substrate_ink,
+    recover_screened_sign,
+    repair_observed_paper_residue,
+    restore_clean_plate_roi,
+    restore_light_lettering_on_gradient,
+    unmix_stroke_boundary,
+)
 from .schemas import (
     AnalyzeRequest,
     AnalyzeResponse,
@@ -57,7 +80,11 @@ from .segmentation import (
     analyze_bubble_contour_and_tail,
     build_stroke_trimap_and_alpha,
     estimate_source_font_scale,
+    recover_frame_adjacent_outline_ink,
+    recover_narrow_light_bubble,
+    recover_undetected_narrow_bubbles,
     separate_kanji_ruby_components,
+    trace_enclosure_frame_rules,
 )
 from .typesetter_sdf import (
     build_interior_sdf,
@@ -71,15 +98,33 @@ from .typesetter_sdf import (
 # changes. Cache data stays in PageDOM; the operator has no business state.
 _RENDER_IMPLEMENTATION = hashlib.sha256(b"".join(
     Path(__file__).with_name(name).read_bytes()
-    for name in ("pipeline.py", "typesetter_sdf.py", "deep_fusion.py", "codec.py", "schemas.py")
+    for name in ("pipeline.py", "typesetter_sdf.py", "paper_lettering.py", "deep_fusion.py", "codec.py", "schemas.py")
 )).digest()
 
 log = logging.getLogger("uvicorn.error")
-_font_metrics_lock = threading.Lock()
 
 _LAYOUT_CACHE_LOCK = threading.Lock()
 _LAYOUT_CACHE: OrderedDict[str, dict] = OrderedDict()
-_LAYOUT_CACHE_MAXSIZE = 8
+_LAYOUT_CACHE_MAXSIZE = 24
+_LAYOUT_CACHE_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _layout_state_bytes(state: dict) -> int:
+    raw = state.get("raw_rgb")
+    tp = state.get("text_probability")
+    so = state.get("stroke_owners")
+    total = 0
+    for arr in (raw, tp, so):
+        if isinstance(arr, np.ndarray):
+            total += int(arr.nbytes)
+    for meta in state.get("stage1_meta", ()):
+        for evidence in (meta.get("_closed_outline"), meta.get("_outlined_exclamations")):
+            if evidence is not None:
+                total += int(evidence[0].nbytes)
+        frame = meta.get("_frame_ink")
+        if frame is not None:
+            total += int(frame.nbytes)
+    return total
 
 
 def _cache_layout_state(token: str, state: dict) -> None:
@@ -87,6 +132,8 @@ def _cache_layout_state(token: str, state: dict) -> None:
         _LAYOUT_CACHE[token] = state
         _LAYOUT_CACHE.move_to_end(token)
         while len(_LAYOUT_CACHE) > _LAYOUT_CACHE_MAXSIZE:
+            _LAYOUT_CACHE.popitem(last=False)
+        while len(_LAYOUT_CACHE) > 2 and sum(_layout_state_bytes(st) for st in _LAYOUT_CACHE.values()) > _LAYOUT_CACHE_MAX_BYTES:
             _LAYOUT_CACHE.popitem(last=False)
 
 
@@ -119,13 +166,31 @@ def _estimate_node_font_size(
     bx_rel1 = min(rw, bx_rel0 + tw)
     by_rel1 = min(rh, by_rel0 + th)
     active_ink = source_ink[by_rel0:by_rel1, bx_rel0:bx_rel1].astype(np.uint8)
+    column_boxes = reg.get("column_boxes") or []
+    col_scale_px = float(reg.get("col_scale_px") or 0.0)
+    vertical = reg["orientation"] == "vertical"
+    source_text = reg["source_text"]
+    if vertical and len(column_boxes) >= 2:
+        # A dot or short mark beside a single main column can form another
+        # projection track. Measure the main column alone when every other
+        # box fits inside one glyph cell of that column.
+        main = max(column_boxes, key=lambda box: box[3])
+        x, y, w, h = main
+        if h > 2 * w and all(max(box[2:]) < w for box in column_boxes if box is not main):
+            main_ink = source_ink[max(0, y-ry0):min(rh, y+h-ry0), max(0, x-rx0):min(rw, x+w-rx0)]
+            if np.count_nonzero(main_ink) >= 6:
+                active_ink = main_ink.astype(np.uint8)
+                col_scale_px = float(w)
+                source_text = ""
+        widths = [w for _, _, w, h in column_boxes if h > 2 * w]
+        # Dot and emphasis fragments should not set the em size of two
+        # independently observed full lettering columns.
+        if 2 <= len(widths) < len(column_boxes) and col_scale_px < min(widths):
+            col_scale_px = float(np.median(widths))
     if np.count_nonzero(active_ink) >= 6:
-        base_m, _ = separate_kanji_ruby_components(active_ink, vertical=(reg["orientation"] == "vertical"))
-        est_fs = estimate_source_font_scale(
-            base_m, vertical=(reg["orientation"] == "vertical"), source_text=reg["source_text"]
-        )
-        col_scale_px = float(reg.get("col_scale_px") or 0.0)
-        if col_scale_px > 6.0 and len(reg.get("column_boxes") or []) >= 1:
+        base_m, _ = separate_kanji_ruby_components(active_ink, vertical=vertical)
+        est_fs = estimate_source_font_scale(base_m, vertical=vertical, source_text=source_text)
+        if col_scale_px > 6.0 and column_boxes:
             col_em = col_scale_px * 0.80
             if est_fs > 1.55 * col_em or est_fs < 0.45 * col_em:
                 est_fs = col_em
@@ -133,7 +198,6 @@ def _estimate_node_font_size(
                 est_fs = 0.65 * est_fs + 0.35 * col_em
         out_fs = float(est_fs)
     else:
-        col_scale_px = float(reg.get("col_scale_px") or 0.0)
         out_fs = float(col_scale_px * 0.80) if col_scale_px > 6.0 else float(src_fs_init)
 
     if reg["orientation"] == "horizontal" and reg.get("line_polygons"):
@@ -147,12 +211,161 @@ def _estimate_node_font_size(
                 line_heights.append(height)
         if line_heights:
             reference = "田" if any("\u3000" <= c <= "\u9fff" for c in reg["source_text"]) else "H"
-            with _font_metrics_lock:
-                metric = load_font(font_category, float(np.median(line_heights)), required_text=reference)
-                cap = metric.getbbox(reference, anchor="ls")
+            metric = load_font(font_category, float(np.median(line_heights)), required_text=reference)
+            cap = metric.getbbox(reference, anchor="ls")
             cap_h = max(1.0, float(cap[3] - cap[1]))
             out_fs = float(np.median(line_heights)) * metric.size / cap_h
     return out_fs
+
+
+def _measured_vertical_column(ix: int, iy: int, ink: np.ndarray) -> dict:
+    bx, by, w, h = cv2.boundingRect(ink.astype(np.uint8))
+    x, y = ix + bx, iy + by
+    box = [x, y, w, h]
+    quad = [[x, y], [x+w, y], [x+w, y+h], [x, y+h]]
+    return {
+        "bbox": box, "polygon": quad, "ink_mask_roi": ink[by:by+h, bx:bx+w],
+        "column_boxes": [box], "line_polygons": [quad], "col_scale_px": float(w),
+        "narrow_bubble_ink": True,
+    }
+
+
+def _outlined_source_bands(rgb: np.ndarray, ink: np.ndarray, x: int, y: int) -> list[list[int]]:
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    cutoff, contrast = otsu_threshold_and_eta(gray[ink])
+    bands = _detached_source_bands(ink & (gray <= cutoff), x, y) if contrast > 0 else []
+    if len(bands) >= 3:
+        left, top, width, height = bands[-2]
+        right, bottom, last_width, last_height = bands[-1]
+        overlap = min(left+width, right+last_width) - max(left, right)
+        gap = bottom - (top + height)
+        previous_width = bands[-3][2]
+        if (2 * max(width, last_width) < previous_width
+                and overlap > min(width, last_width) / 2
+                and gap <= min(height, last_height)):
+            start = min(left, right)
+            bands[-2:] = [[start, top, max(left+width, right+last_width)-start, bottom+last_height-top]]
+    return bands
+
+
+def _expand_outlined_column_geometry(
+    boxes: list[list[int]], ink: np.ndarray, origin: tuple[int, int],
+) -> list[list[int]]:
+    rx, ry = origin
+    widths = [w for _, _, w, h in boxes if h > 2 * w]
+    if not widths:
+        return []
+    main_width = np.median(widths)
+    core_indices = [i for i, (_, _, w, h) in enumerate(boxes) if w >= main_width and h > 2 * w]
+    # A very narrow punctuation-only candidate is useful as an anchor, but
+    # extending it independently can give the same printed marks two owners.
+    out_boxes = [box.copy() for box in boxes]
+    ys, xs = np.nonzero(ink)
+    xs += rx
+    ys += ry
+    for i in core_indices:
+        x, y, w, h = boxes[i]
+        covered = ys[(xs >= x) & (xs < x + w)]
+        if not covered.size:
+            continue
+        rows = np.unique(covered)
+        groups = np.split(rows, np.flatnonzero(np.diff(rows) > np.sqrt(w)) + 1)
+        anchored = [g for g in groups if g[0] < y + h and g[-1] >= y]
+        if anchored:
+            top, bottom = min(y, int(anchored[0][0])), max(y + h, int(anchored[-1][-1]) + 1)
+            if y - top > np.sqrt(2) or bottom - y - h > np.sqrt(2):
+                out_boxes[i] = [x, top, w, bottom - top]
+    return out_boxes if out_boxes != boxes else []
+
+
+def _geodesic_voronoi_owners(
+    union_mask: np.ndarray, peaks: list[tuple[float, float, float]]
+) -> np.ndarray:
+    """Partition a conjoined multi-lobe bubble interior via normalized interior geodesic distance."""
+    uh, uw = union_mask.shape[:2]
+    k_cnt = len(peaks)
+    if k_cnt <= 1:
+        return np.zeros((uh, uw), dtype=np.int32)
+
+    mask_bool = union_mask > 0
+    max_dim = max(uh, uw)
+    if max_dim > 160:
+        scale = 160.0 / float(max_dim)
+        sh = max(8, int(round(uh * scale)))
+        sw = max(8, int(round(uw * scale)))
+        sub_mask = cv2.resize(mask_bool.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA) > 0.05
+    else:
+        scale = 1.0
+        sh, sw = uh, uw
+        sub_mask = mask_bool
+
+    if not np.any(sub_mask):
+        return np.zeros((uh, uw), dtype=np.int32)
+
+    _, nn_sub = distance_transform_edt(~sub_mask, return_indices=True)
+    seed_coords: list[tuple[int, int]] = []
+    for px, py, _ in peaks:
+        sx = int(np.clip(round(px * scale), 0, sw - 1))
+        sy = int(np.clip(round(py * scale), 0, sh - 1))
+        if not sub_mask[sy, sx]:
+            sy, sx = int(nn_sub[0, sy, sx]), int(nn_sub[1, sy, sx])
+        seed_coords.append((sx, sy))
+
+    ys, xs = np.nonzero(sub_mask)
+    n_act = int(ys.size)
+    idx_map = np.full((sh, sw), -1, dtype=np.int32)
+    idx_map[ys, xs] = np.arange(n_act, dtype=np.int32)
+
+    rows_l: list[np.ndarray] = []
+    cols_l: list[np.ndarray] = []
+    vals_l: list[np.ndarray] = []
+    step_inv = 1.0 / max(scale, 1e-6)
+    diag_w = float(np.sqrt(2.0)) * step_inv
+
+    for dy, dx, w_edge in ((0, 1, step_inv), (1, 0, step_inv), (1, 1, diag_w), (1, -1, diag_w)):
+        y_a0, y_a1 = max(0, -dy), sh - max(0, dy)
+        x_a0, x_a1 = max(0, -dx), sw - max(0, dx)
+        if y_a1 <= y_a0 or x_a1 <= x_a0:
+            continue
+        u = idx_map[y_a0:y_a1, x_a0:x_a1]
+        v = idx_map[y_a0 + dy : y_a1 + dy, x_a0 + dx : x_a1 + dx]
+        valid = (u >= 0) & (v >= 0)
+        if np.any(valid):
+            rows_l.append(u[valid])
+            cols_l.append(v[valid])
+            vals_l.append(np.full(int(np.count_nonzero(valid)), w_edge, dtype=np.float64))
+
+    seed_nodes = [int(idx_map[sy, sx]) for sx, sy in seed_coords]
+    if rows_l:
+        graph = sparse.csr_matrix(
+            (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+            shape=(n_act, n_act),
+        )
+        geo_dists = csgraph_dijkstra(graph, directed=False, indices=seed_nodes)
+        if geo_dists.ndim == 1:
+            geo_dists = geo_dists[None, :]
+    else:
+        geo_dists = np.full((k_cnt, n_act), np.inf, dtype=np.float64)
+
+    xs_full = xs.astype(np.float64) * step_inv
+    ys_full = ys.astype(np.float64) * step_inv
+    norm_dists = np.empty((k_cnt, n_act), dtype=np.float64)
+    for k_idx, (px, py, pr) in enumerate(peaks):
+        denom = max(float(pr), 1.0)
+        d_k = geo_dists[k_idx].copy()
+        unreach = ~np.isfinite(d_k)
+        if np.any(unreach):
+            d_k[unreach] = float(uh + uw) * 4.0 + np.hypot(xs_full[unreach] - px, ys_full[unreach] - py)
+        norm_dists[k_idx] = d_k / denom
+
+    sub_owner_flat = np.argmin(norm_dists, axis=0).astype(np.int32)
+    sub_owner = np.zeros((sh, sw), dtype=np.int32)
+    sub_owner[ys, xs] = sub_owner_flat
+    if not np.all(sub_mask):
+        sub_owner = sub_owner[nn_sub[0], nn_sub[1]]
+    if (sh, sw) == (uh, uw):
+        return sub_owner
+    return cv2.resize(sub_owner.astype(np.int32), (uw, uh), interpolation=cv2.INTER_NEAREST)
 
 
 def _tag_low_confidence_candidates(items: list[dict], text_probability: np.ndarray | None) -> None:
@@ -202,6 +415,21 @@ def _tag_low_confidence_candidates(items: list[dict], text_probability: np.ndarr
                 m["uncertainty"].reasons.append("low_confidence_candidate")
 
 
+def _trailing_light_mark_count(polygons: list, mark_groups: list[np.ndarray]) -> int:
+    """Associate a detached group with the later horizontal track of a region."""
+    if len(polygons) < 2 or not mark_groups:
+        return 0
+    quads = [cv2.convexHull(np.asarray(poly, np.float32)) for poly in polygons]
+    for group in mark_groups:
+        if any(
+            all(cv2.pointPolygonTest(quad, tuple(map(float, center)), False) >= 0 for center in group)
+            and any(other[:, 0, 0].max() < group[:, 0].mean() for other in quads if other is not quad)
+            for quad in quads
+        ):
+            return len(group)
+    return 0
+
+
 def _compute_layout_state(
     req: AnalyzeRequest, pre_detected_regions: list[dict] | None = None
 ) -> tuple[PageDOM, dict]:
@@ -220,14 +448,24 @@ def _compute_layout_state(
     default_vertical = profile == "manga_rtl"
     log.info("analyze %dx%d: profile=%s; loading text segmentation", W, H, profile)
     text_probability, detected_lines, detected_blocks = comic_text_evidence(raw_rgb) if pre_detected_regions is None else (None, None, None)
+    light_ink = None
+    light_mark_groups: list[np.ndarray] = []
+    if text_probability is not None and not is_color and not req.recognize_text:
+        text_probability, detected_lines, light_ink = supplement_textured_light_ink(
+            raw_rgb, text_probability, detected_lines, light_mark_groups,
+        )
     log.info("analyze: segmentation ready after %.2fs; recognizing text", time.perf_counter() - t0)
     regions = (
         pre_detected_regions
         if pre_detected_regions is not None
         else detect_and_recognize_page_regions(raw_rgb, default_vertical=default_vertical, text_probability=text_probability, recognize_text=req.recognize_text,
-                                               detected_lines=detected_lines, detected_blocks=detected_blocks)
+                                               detected_lines=detected_lines, detected_blocks=detected_blocks,
+                                               use_paper_lettering=(is_color and not req.recognize_text and profile == "comic_ltr"),
+                                               separate_display_rows=(profile == "webtoon_vertical"))
     )
     log.info("analyze: OCR returned %d regions after %.2fs", len(regions), time.perf_counter() - t0)
+    vert_geom_span = sum(float(r["bbox"][3]) for r in regions if r["orientation"] == "vertical")
+    horiz_geom_span = sum(float(r["bbox"][2]) for r in regions if r["orientation"] != "vertical")
     if req.format_profile == "auto" and regions:
         vertical_chars = sum(len(r["source_text"]) for r in regions if r["orientation"] == "vertical")
         horizontal_chars = sum(len(r["source_text"]) for r in regions if r["orientation"] != "vertical")
@@ -237,9 +475,40 @@ def _compute_layout_state(
             default_vertical = True
 
     # Pre-extract enclosing speech bubble contours and partition conjoined figure-8 multi-lobe bubbles via Voronoi!
+    all_region_bboxes = [r["bbox"] for r in regions]
+    ordinal_groups = Counter(r["caption_group"] for r in regions if r.get("caption_group") and r.get("protected_caption_ordinal"))
+    numbered_caption_page = any(count >= 3 for count in ordinal_groups.values())
     bubble_infos: list[list] = []
-    for reg in regions:
-        b_poly, b_kind, t_tip, t_dir = analyze_bubble_contour_and_tail(raw_rgb, reg["bbox"], reg.get("ink_mask_roi"))
+    for region_index, reg in enumerate(regions):
+        if reg.get("paper_substrate") is not None or reg.get("detached_ink_measured"):
+            bubble_infos.append([[], "floating_sfx", None, None])
+            continue
+        b_poly, b_kind, t_tip, t_dir = analyze_bubble_contour_and_tail(
+            raw_rgb,
+            reg["bbox"],
+            reg.get("ink_mask_roi"),
+            sibling_text_boxes=all_region_bboxes,
+        )
+        lines = reg.get("line_polygons") or []
+        if (
+            not is_color
+            and b_kind in ("speech_oval", "floating_sfx")
+            and reg["orientation"] == "horizontal"
+            and len(lines) == 1
+            and len(lines[0]) == 4
+        ):
+            screened_sign = recover_screened_sign(raw_rgb, lines[0])
+            if screened_sign is not None:
+                sign_poly, (sx, sy, surface, sign_ink) = screened_sign
+                ax, ay, aw, ah = cv2.boundingRect(sign_ink.astype(np.uint8))
+                bx, by = sx + ax, sy + ay
+                region = dict(reg, bbox=[bx, by, aw, ah],
+                              polygon=[[bx, by], [bx+aw, by], [bx+aw, by+ah], [bx, by+ah]],
+                              ink_mask_roi=sign_ink[ay:ay+ah, ax:ax+aw],
+                              screened_sign=(sx, sy, surface))
+                regions[region_index] = region
+                bubble_infos.append([sign_poly, "diegetic_surface", None, None])
+                continue
         if b_poly and reg.get("ink_mask_roi") is not None:
             x, y, w, h = reg["bbox"]
             local_bubble = np.zeros((h, w), np.uint8)
@@ -277,7 +546,101 @@ def _compute_layout_state(
                 deviations = np.sum(((samples[:, 1:] - prediction) / sigma[1:]) ** 2, axis=1)
                 if np.quantile(deviations, 0.75) > chi2.ppf(0.75, 2):
                     b_poly, b_kind, t_tip, t_dir = [], "floating_sfx", None, None
+        boxes = reg.get("column_boxes") or []
+        if b_poly and b_kind == "speech_oval" and not is_color and reg["orientation"] == "vertical":
+            capsule = list(cv2.boundingRect(np.rint(b_poly).astype(np.int32)))
+            recovered = recover_narrow_light_bubble(raw_rgb, capsule)
+            observed = reg.get("ink_mask_roi")
+            if recovered is not None and observed is not None and observed.any():
+                contour, (ix, iy, ink) = recovered
+                tx, ty, tw, th = reg["bbox"]
+                bx, by, bw, bh = cv2.boundingRect(ink.astype(np.uint8))
+                nx, ny = ix + bx, iy + by
+                ax, ay = tx - ix, ty - iy
+                if (0 <= ax and 0 <= ay and ax + tw <= ink.shape[1] and ay + th <= ink.shape[0]
+                        and (ny < ty or ny + bh > ty + th)
+                        and np.count_nonzero(ink[ay:ay+th, ax:ax+tw] & (observed > 0)) > np.count_nonzero(observed) / 2):
+                    # Read the complete owned column when a connected paper
+                    # capsule corroborates the ink beyond its detector tracks.
+                    reg = dict(reg, **_measured_vertical_column(ix, iy, ink))
+                    b_poly = contour
+                    regions[region_index] = reg
+        if not b_poly and not is_color and reg["orientation"] == "vertical" and len(boxes) == 1:
+            recovered = recover_narrow_light_bubble(raw_rgb, boxes[0])
+            if recovered is not None:
+                b_poly, (ix, iy, ink) = recovered
+                tx, ty, tw, th = reg["bbox"]
+                clipped = np.zeros((th, tw), dtype=np.uint8)
+                left, top = max(tx, ix), max(ty, iy)
+                right, bottom = min(tx + tw, ix + ink.shape[1]), min(ty + th, iy + ink.shape[0])
+                if left < right and top < bottom:
+                    clipped[top-ty:bottom-ty, left-tx:right-tx] = ink[top-iy:bottom-iy, left-ix:right-ix]
+                if clipped.any():
+                    reg = dict(reg, ink_mask_roi=clipped, narrow_bubble_ink=True)
+                    regions[region_index] = reg
+                    b_kind = "speech_oval"
+                else:
+                    b_poly = []
+        if not b_poly and is_color and profile == "comic_ltr" and reg["orientation"] == "horizontal":
+            from .paper_lettering import paper_source_rows, recover_scanned_balloon, recover_scanned_caption, scan_detail_scale
+
+            recovered_balloon = recover_scanned_balloon(raw_rgb, reg["bbox"], boxes)
+            if recovered_balloon is not None:
+                b_poly, measured_ink = recovered_balloon
+                regions[region_index] = dict(reg, ink_mask_roi=measured_ink, scanned_balloon=True)
+                b_kind = "speech_oval"
+            else:
+                recovered_caption = recover_scanned_caption(raw_rgb, reg["bbox"], boxes, numbered_page=numbered_caption_page)
+                if recovered_caption is not None:
+                    measured_ink, substrate, protected_ordinal = recovered_caption
+                    reg = dict(
+                        reg, ink_mask_roi=measured_ink, paper_substrate=substrate, scanned_caption=True,
+                        protected_caption_ordinal=protected_ordinal,
+                    )
+                    if protected_ordinal:
+                        x, y, w, h = reg["bbox"]
+                        gray = cv2.cvtColor(raw_rgb[y:y+h, x:x+w], cv2.COLOR_RGB2GRAY)
+                        rows = paper_source_rows(measured_ink, (x, y), scan_detail_scale(gray.astype(np.float32)), h)
+                        if rows:
+                            reg["column_boxes"] = rows
+                            reg["line_polygons"] = [[[a,b], [a+c,b], [a+c,b+d], [a,b+d]] for a,b,c,d in rows]
+                    regions[region_index] = reg
         bubble_infos.append([b_poly, b_kind, t_tip, t_dir])
+
+    if default_vertical and not is_color and pre_detected_regions is None:
+        for i, reg in enumerate(regions):
+            if bubble_infos[i][1] != "floating_sfx" or reg["orientation"] != "horizontal" or reg.get("ruby_pairs"):
+                continue
+            word = horizontal_word_polygon(reg.get("line_polygons") or [])
+            if word is None:
+                continue
+            measured = complete_horizontal_word(raw_rgb, word)
+            if measured is None:
+                continue
+            polygon, box, ink = measured
+            reg = dict(reg, bbox=box, polygon=polygon, column_boxes=[box], line_polygons=[polygon],
+                       ink_mask_roi=ink, detached_ink_measured=True, spine_points=[])
+            if req.recognize_text:
+                from .ocr_tps import recognize_region_crop
+                text, entropy = recognize_region_crop(rectify_source_line(raw_rgb, polygon, False), vertical=False, prefer_japanese=True)
+                if text:
+                    reg.update(source_text=text, ocr_entropy=entropy)
+            regions[i] = reg
+
+    if default_vertical and not is_color and text_probability is not None and not req.recognize_text:
+        owned = np.zeros((H, W), dtype=bool)
+        for region in regions:
+            x, y, w, h = region["bbox"]
+            observed = region.get("ink_mask_roi")
+            if observed is not None and observed.shape == (h, w):
+                owned[y:y+h, x:x+w] |= observed > 0
+        for poly, (ix, iy, ink) in recover_undetected_narrow_bubbles(raw_rgb, text_probability, owned):
+            regions.append(dict(
+                _measured_vertical_column(ix, iy, ink),
+                orientation="vertical", source_text="", ocr_entropy=0.0,
+                sparse_text_evidence=True, spine_points=[], ruby_pairs=[],
+            ))
+            bubble_infos.append([poly, "speech_oval", None, None])
 
     n_reg = len(regions)
     regions = [dict(r) for r in regions]
@@ -472,13 +835,8 @@ def _compute_layout_state(
                         merged_away.add(drop_m)
 
             if len(surviving_members) >= 2:
-                yy_u, xx_u = np.meshgrid(np.arange(uh, dtype=np.float32), np.arange(uw, dtype=np.float32), indexing="ij")
-                dist_stack = np.zeros((len(surviving_members), uh, uw), dtype=np.float32)
-                for k_idx, m in enumerate(surviving_members):
-                    pk_x, pk_y, pk_r = lobe_peaks[m]
-                    dist_stack[k_idx] = np.hypot(xx_u - pk_x, yy_u - pk_y) / max(pk_r, 1.0)
-
-                owner = np.argmin(dist_stack, axis=0)
+                peaks_list = [lobe_peaks[m] for m in surviving_members]
+                owner = _geodesic_voronoi_owners(union_mask, peaks_list)
                 for k_idx, m in enumerate(surviving_members):
                     cell = ((union_mask > 0) & (owner == k_idx)).astype(np.uint8)
                     cnts, _ = cv2.findContours(cell, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -501,26 +859,45 @@ def _compute_layout_state(
                                 regions[m]["ink_mask_roi"] = im_new
 
     # Deduplicate tiny floating micro-fragments wholly enclosed inside an existing larger region
-    # (e.g. a stray sub-character box spawned inside a multi-column vertical dialogue block).
+    # (e.g. a stray sub-character box spawned inside a multi-column vertical dialogue block)
+    # and cross-axis duplicate boxes covering the exact same text block.
     if pre_detected_regions is None and len(regions) >= 2:
         for i_sub in range(len(regions)):
-            if i_sub in merged_away or bubble_infos[i_sub][1] != "floating_sfx":
+            if i_sub in merged_away:
                 continue
             ax, ay, aw, ah = regions[i_sub]["bbox"]
             area_a = float(max(aw * ah, 1))
+            ori_a = regions[i_sub].get("orientation", "vertical")
+            enc_a = bubble_infos[i_sub][1] not in ("floating_sfx", "diegetic_surface")
             for j_sup in range(len(regions)):
                 if j_sup == i_sub or j_sup in merged_away:
                     continue
                 bx, by, bw_j, bh_j = regions[j_sup]["bbox"]
                 area_b = float(max(bw_j * bh_j, 1))
-                if area_a >= 0.25 * area_b:
-                    continue
                 ix0, iy0 = max(ax, bx), max(ay, by)
                 ix1, iy1 = min(ax + aw, bx + bw_j), min(ay + ah, by + bh_j)
                 if ix1 <= ix0 or iy1 <= iy0:
                     continue
                 inter = float((ix1 - ix0) * (iy1 - iy0))
-                if inter / area_a >= 0.90:
+                ori_b = regions[j_sup].get("orientation", "vertical")
+                enc_b = bubble_infos[j_sup][1] not in ("floating_sfx", "diegetic_surface")
+
+                is_micro_sub = (
+                    (not enc_a)
+                    and area_a < 0.25 * area_b
+                    and (inter / area_a) >= 0.90
+                )
+                is_cross_axis_dup = (
+                    ori_a != ori_b
+                    # A nested kana-sized box covers the smaller region only.
+                    # Discard a whole track only when both extents agree.
+                    and (inter / max(area_a, area_b)) >= 0.70
+                    and (
+                        (enc_b and not enc_a)
+                        or (enc_a == enc_b and (ori_b == ("vertical" if (default_vertical or vert_geom_span > horiz_geom_span) else "horizontal")))
+                    )
+                )
+                if is_micro_sub or is_cross_axis_dup:
                     im_a = regions[i_sub].get("ink_mask_roi")
                     im_b = regions[j_sup].get("ink_mask_roi")
                     if im_a is not None and im_b is not None and im_a.shape == (ah, aw) and im_b.shape == (bh_j, bw_j):
@@ -585,6 +962,16 @@ def _compute_layout_state(
         bmask_safe: np.ndarray | None = None
         bmask_sub: np.ndarray | None = None
         bmask_inner: np.ndarray | None = None
+        frame_ink = None
+        measured_outline = False
+        measured_substrate = reg.get("paper_substrate", reg.get("screened_sign"))
+        if measured_substrate is not None:
+            sx, sy, substrate = measured_substrate
+            sh, sw = substrate.shape
+            px0, py0 = max(rx0, sx), max(ry0, sy)
+            px1, py1 = min(rx1, sx+sw), min(ry1, sy+sh)
+            bmask_sub = np.zeros((rh, rw), dtype=np.uint8)
+            bmask_sub[py0-ry0:py1-ry0, px0-rx0:px1-rx0] = substrate[py0-sy:py1-sy, px0-sx:px1-sx]
         if bubble_poly and bubble_kind not in ("floating_sfx", "diegetic_surface"):
             bmask = np.zeros((rh, rw), dtype=np.uint8)
             bpts = np.array([[p[0] - rx0, p[1] - ry0] for p in bubble_poly], dtype=np.int32)
@@ -598,7 +985,11 @@ def _compute_layout_state(
             bmask_safe = cv2.erode(bmask, ell_k)
             if not np.any(bmask_safe):
                 bmask_safe = bmask_sub
-            if np.any(bmask_safe):
+            if not is_color:
+                rules = trace_enclosure_frame_rules(cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY), bmask > 0)
+                if np.any(rules & (coarse_roi > 0)):
+                    frame_ink = rules
+            if np.any(bmask_safe) and not reg.get("scanned_balloon"):
                 other_mask = np.zeros((rh, rw), dtype=np.uint8)
                 for j_idx, j_reg in enumerate(regions):
                     if j_idx == idx or j_idx in merged_away:
@@ -697,10 +1088,66 @@ def _compute_layout_state(
                 elif np.any(coarse_roi & bmask_safe):
                     coarse_roi = orig_ink_roi | (coarse_roi & bmask_safe)
 
+        if frame_ink is not None and text_probability is not None:
+            silhouette = recover_frame_adjacent_outline_ink(
+                cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY),
+                text_probability[ry0:ry1, rx0:rx1], bmask > 0, frame_ink,
+            )
+            if silhouette is not None:
+                coarse_roi = silhouette.astype(np.uint8)
+                orig_ink_roi = coarse_roi.copy()
+                measured_outline = True
+                column = _measured_vertical_column(rx0, ry0, silhouette)
+                _, _, column_w, column_h = column["bbox"]
+                if column_h > 2 * column_w:
+                    is_vert_reg = True
+                    reg = dict(reg, orientation="vertical", column_boxes=column["column_boxes"],
+                               line_polygons=column["line_polygons"], col_scale_px=float(column_w))
+        if frame_ink is not None:
+            orig_ink_roi[frame_ink] = 0
+            coarse_roi[frame_ink] = 0
         text_domain = coarse_roi.copy()
-        for polygon in reg.get("line_polygons") or []:
-            local = np.rint(np.asarray(polygon) - [rx0, ry0]).astype(np.int32)
-            cv2.fillPoly(text_domain, [local], 1)
+        if not measured_outline:
+            for polygon in reg.get("line_polygons") or []:
+                local = np.rint(np.asarray(polygon) - [rx0, ry0]).astype(np.int32)
+                cv2.fillPoly(text_domain, [local], 1)
+        if frame_ink is not None:
+            text_domain[frame_ink] = 0
+
+        outline = None
+        source_review_lines = (
+            _outlined_source_bands(roi_rgb, coarse_roi > 0, rx0, ry0)
+            if measured_outline and is_vert_reg else []
+        )
+        outlined_exclamations = None
+        if is_vert_reg and not is_color and bubble_kind == "floating_sfx" and measured_substrate is None:
+            local_lines = [[x - rx0, y - ry0, w, h] for x, y, w, h in reg.get("column_boxes") or []]
+            outlined_exclamations = recover_outlined_exclamations(roi_rgb, local_lines)
+            if outlined_exclamations is not None:
+                punctuation_ink, expanded_lines = outlined_exclamations
+                coarse_roi |= punctuation_ink
+                orig_ink_roi |= punctuation_ink
+                source_review_lines = [[x + rx0, y + ry0, w, h] for x, y, w, h in expanded_lines]
+        if (outlined_exclamations is None and is_vert_reg and not is_color and bubble_kind == "floating_sfx" and measured_substrate is None
+                and np.count_nonzero(coarse_roi) < np.sqrt(np.count_nonzero(text_domain))):
+            boxes = reg.get("column_boxes") or []
+            widths = [w for _, _, w, h in boxes if h > 2 * w]
+            if widths:
+                reach = int(np.median(widths))
+                track = cv2.dilate(text_domain, np.ones((2 * reach + 1, 1), np.uint8)) > 0
+                main_width = int(np.median([w for w in widths if w >= reach]))
+                extended = cv2.dilate(text_domain, np.ones((6 * main_width + 1, 1), np.uint8)) > 0
+                foreign = stroke_owners[ry0:ry1, rx0:rx1] > orig_ink_roi
+                outline = recover_closed_light_outlines(roi_rgb, track & ~foreign, extended & ~foreign)
+                if outline is not None:
+                    review_ink = outline[0].copy()
+                    for other_idx, other in enumerate(regions):
+                        if other_idx == idx or other_idx in merged_away:
+                            continue
+                        ox, oy, ow, oh = other["bbox"]
+                        if ox < rx1 and oy < ry1 and ox + ow > rx0 and oy + oh > ry0:
+                            review_ink[max(oy-ry0, 0):oy+oh-ry0, max(ox-rx0, 0):ox+ow-rx0] = False
+                    source_review_lines = _expand_outlined_column_geometry(boxes, review_ink, (rx0, ry0))
 
         source_ink = coarse_roi > 0
         init_style = StyleSpec(orientation=reg["orientation"])
@@ -714,10 +1161,9 @@ def _compute_layout_state(
             [float(tx), float(ty + th)],
         ]
         sdf_roi, _ = build_interior_sdf((rh, rw), (rx0, ry0), sdf_poly)
-        with _font_metrics_lock:
-            b_min, b_max = estimate_char_budget_from_sdf(
-                sdf_roi, reg["source_text"], source_font_size_px=init_style.source_font_size_px, style=init_style
-            )
+        b_min, b_max = estimate_char_budget_from_sdf(
+            sdf_roi, reg["source_text"], source_font_size_px=init_style.source_font_size_px, style=init_style
+        )
 
         peak_prob = None
         mean_ink_prob = None
@@ -738,6 +1184,21 @@ def _compute_layout_state(
             reasons.append("high_ocr_entropy")
         if reg.get("ruby_pairs"):
             reasons.append("gikun_ruby_dual_semantics")
+        if measured_outline:
+            reasons.append("measured_hollow_ink")
+        light_ink_roi = None
+        trailing_mark_count = int(reg.get("source_trailing_mark_count", 0))
+        if light_ink is not None:
+            supported = light_ink[ry0:ry1, rx0:rx1] & (text_domain > 0)
+            observed = orig_ink_roi > 0
+            if np.count_nonzero(supported & observed) > np.count_nonzero(observed) / 2:
+                light_ink_roi = supported
+                if not is_vert_reg and bubble_kind == "floating_sfx":
+                    trailing_mark_count = _trailing_light_mark_count(reg.get("line_polygons") or [], light_mark_groups)
+        if reg.get("sparse_text_evidence"):
+            reasons.append("sparse_text_evidence")
+        elif light_ink_roi is not None:
+            reasons.append("sparse_text_evidence")
         unc_score = float(np.clip(0.45 * ocr_ent, 0.0, 1.0))
 
         return {
@@ -749,31 +1210,44 @@ def _compute_layout_state(
             "tail_dir": tail_dir,
             "spine_points": reg["spine_points"],
             "source_lines": reg.get("column_boxes") or [],
+            "source_review_lines": source_review_lines,
             "source_quadrilaterals": reg.get("line_polygons") or [],
             "detector_quadrilaterals": reg.get("detector_polygons") or [],
             "source_readings": reg.get("source_readings", []) if pre_detected_regions is not None else [],
+            "caption_group": reg.get("caption_group", ""),
+            "protected_caption_ordinal": reg.get("protected_caption_ordinal", False),
+            "source_trailing_mark_count": trailing_mark_count,
+            "source_exclamation_count": len(source_review_lines) if outlined_exclamations is not None else 0,
             "bubble_kind": bubble_kind,
-            "source_text": reg["source_text"],
+            "source_text": "!" * len(source_review_lines) if outlined_exclamations is not None else reg["source_text"],
             "recognition_pending": not req.recognize_text,
             "ruby_pairs": reg["ruby_pairs"],
             "char_budget_min": b_min,
             "char_budget_max": b_max,
             "style": init_style,
-            "patches": PatchLayers(roi=[rx0, ry0, rw, rh]),
+            "patches": PatchLayers(
+                roi=[rx0, ry0, rw, rh],
+                source_observed_ink_png_b64=encode_png_b64(coarse_roi * 255) if measured_outline else "",
+            ),
             "uncertainty": UncertaintySpec(
                 score=unc_score,
                 ocr_entropy=ocr_ent,
                 reasons=reasons,
-                needs_review=bool(unc_score >= 0.38),
+                needs_review=bool(unc_score >= 0.38 or "sparse_text_evidence" in reasons),
             ),
             "_idx": idx,
             "_reg": reg,
             "_roi": (rx0, ry0, rw, rh),
             "_coarse_roi": coarse_roi,
             "_orig_ink_roi": orig_ink_roi,
+            "_closed_outline": outline,
+            "_outlined_exclamations": outlined_exclamations,
+            "_light_ink_roi": light_ink_roi,
             "_bmask_safe": bmask_safe,
             "_bmask_sub": bmask_sub,
             "_bmask_inner": bmask_inner,
+            "_frame_ink": frame_ink,
+            "_measured_outline": measured_outline,
             "_text_domain": text_domain,
             "_src_fs_init": src_fs_init,
             "_sdf_roi": sdf_roi,
@@ -800,22 +1274,30 @@ def _compute_layout_state(
                 m for m in stage1_meta
                 if not (
                     m.get("bubble_kind") in ("floating_sfx", "diegetic_surface")
+                    and m["_reg"].get("paper_substrate") is None
+                    and not m["source_exclamation_count"]
                     and (m.get("_peak_prob") or 0.0) <= page_cut
                     and (m.get("_mean_ink_prob") or 0.0) < 0.15 * page_cut
                 )
             ]
-            if len(kept_stage1) != len(stage1_meta) and kept_stage1:
+            if kept_stage1:
                 stage1_meta = kept_stage1
-                stroke_owners = np.zeros((H, W), np.int32)
-                for m in stage1_meta:
-                    rx0_m, ry0_m, rw_m, rh_m = m["_roi"]
-                    stroke_owners[ry0_m : ry0_m + rh_m, rx0_m : rx0_m + rw_m] += m["_orig_ink_roi"] > 0
+
+    stroke_owners = np.zeros((H, W), np.int32)
+    for m in stage1_meta:
+        rx0_m, ry0_m, rw_m, rh_m = m["_roi"]
+        stroke_owners[ry0_m : ry0_m + rh_m, rx0_m : rx0_m + rw_m] += m["_orig_ink_roi"] > 0
 
     skip_source_ocr = (not req.recognize_text) and os.environ.get(
         "PRISM_T_SKIP_SOURCE_OCR", ""
     ).strip().lower() in ("1", "true", "yes", "on")
     if pre_detected_regions is None and stage1_meta and not skip_source_ocr:
-        has_ja_script = default_vertical or any(
+        auto_vertical_manga = (
+            req.format_profile == "auto"
+            and profile != "webtoon_vertical"
+            and vert_geom_span > horiz_geom_span
+        )
+        has_ja_script = default_vertical or auto_vertical_manga or any(
             "\u3040" <= ch <= "\u30ff" for m in stage1_meta for ch in m["source_text"]
         )
         specs = [
@@ -824,7 +1306,31 @@ def _compute_layout_state(
         ]
         all_readings = collect_page_source_readings(raw_rgb, specs, format_profile=profile)
         for m, rds in zip(stage1_meta, all_readings):
+            if m["_measured_outline"] and len(m["source_lines"]) == 1 and m["style"].orientation == "vertical":
+                rx, ry, _, _ = m["_roi"]
+                x, y, w, h = m["source_lines"][0]
+                ink = m["_coarse_roi"][y-ry:y-ry+h, x-rx:x-rx+w] > 0
+                isolated = np.where(ink[:, :, None], raw_rgb[y:y+h, x:x+w], 255).astype(np.uint8)
+                quad = [[0, 0], [w, 0], [w, h], [0, h]]
+                measured_readings = collect_source_readings(isolated, [quad], True, has_ja_script, profile)
+                for reading in measured_readings:
+                    reading["recognizer"] += "_isolated_ink"
+                rds.extend(measured_readings)
+                if len(m["source_review_lines"]) > 1:
+                    m["source_review_readings"] = collect_outline_fragment_readings(
+                        raw_rgb, m["_coarse_roi"], (rx, ry), m["source_review_lines"],
+                    )
             m["source_readings"] = rds
+        if req.format_profile == "auto" and profile != "webtoon_vertical" and profile != "manga_rtl":
+            readings_have_kana = any(
+                "\u3040" <= ch <= "\u30ff"
+                for m in stage1_meta
+                for rd in m.get("source_readings") or []
+                for ch in str(rd.get("text", ""))
+            )
+            if readings_have_kana and vert_geom_span >= horiz_geom_span:
+                profile = "manga_rtl"
+                default_vertical = True
 
     _tag_low_confidence_candidates(stage1_meta, text_probability)
 
@@ -893,12 +1399,19 @@ def _restore_from_state(
     stage1_meta: list[dict] = state["stage1_meta"]
 
     exclude_set = set(exclude_node_ids or [])
+    excluded_ink: np.ndarray | None = None
     if exclude_set:
         kept_meta = [m for m in stage1_meta if m["id"] not in exclude_set]
         stroke_owners = np.zeros((H, W), np.int32)
-        for m in kept_meta:
+        excluded_ink = np.zeros((H, W), dtype=bool)
+        for m in stage1_meta:
             rx0, ry0, rw, rh = m["_roi"]
-            stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] += m["_orig_ink_roi"] > 0
+            ink = m["_orig_ink_roi"] > 0
+            if m["id"] in exclude_set:
+                excluded_ink[ry0 : ry0 + rh, rx0 : rx0 + rw] |= ink
+            else:
+                stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] += ink
+        excluded_ink &= stroke_owners == 0
     else:
         kept_meta = stage1_meta
         stroke_owners = state["stroke_owners"]
@@ -923,6 +1436,7 @@ def _restore_from_state(
         bmask_sub = m["_bmask_sub"]
         text_domain = m["_text_domain"]
         bubble_kind = m["bubble_kind"]
+        light_ink_roi = m.get("_light_ink_roi")
 
         if text_probability is not None:
             stroke_alpha = refine_text_alpha(
@@ -955,17 +1469,102 @@ def _restore_from_state(
             orig_dil = cv2.dilate(coarse_roi, np.ones((5, 5), np.uint8))
             text_guard = (text_guard & bmask_safe) | orig_dil
         stroke_alpha = stroke_alpha * text_guard.astype(np.float32)
+        light_ink_domain = None
+        open_text = bubble_kind in ("floating_sfx", "diegetic_surface")
+        on_paper = reg.get("paper_substrate") is not None
+        on_screened_sign = reg.get("screened_sign") is not None
+        flat_ink = None
+        gradient = None
+        closed_outlines = None
+        outline_style = None
+        if (open_text and not is_color and not on_paper and not on_screened_sign
+                and reg["orientation"] == "vertical"
+                and min(np.count_nonzero(coarse_roi), np.count_nonzero(stroke_alpha)) < np.sqrt(np.count_nonzero(text_domain))):
+            widths = [w for _, _, w, h in col_boxes if h > 2 * w]
+            if widths:
+                reach = int(np.median(widths))
+                track = cv2.dilate(text_domain, np.ones((2 * reach + 1, 1), np.uint8)) > 0
+                main_width = int(np.median([w for w in widths if w >= reach]))
+                continuation = cv2.dilate(text_domain, np.ones((6 * main_width + 1, 1), np.uint8)) > 0
+                foreign = stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi
+                outline = m["_closed_outline"]
+                if outline is None:
+                    outline = recover_closed_light_outlines(roi_rgb, track & ~foreign, continuation & ~foreign)
+                if outline is not None:
+                    closed_outlines, fill, rim, rim_width = outline
+                    closed_outlines = closed_outlines & ~foreign
+                    outline_style = (float(main_width), fill, rim, rim_width)
+                    stroke_alpha[closed_outlines] = 1
+        if profile == "webtoon_vertical" and is_color and open_text and not on_paper:
+            neighbors = np.zeros((rh, rw), dtype=np.uint8)
+            for other in stage1_meta:
+                if other is m:
+                    continue
+                ox, oy, ow, oh = other["bbox"]
+                if ox >= rx0+rw or oy >= ry0+rh or ox+ow <= rx0 or oy+oh <= ry0:
+                    continue
+                for polygon in other["source_quadrilaterals"]:
+                    vertices = np.rint(np.asarray(polygon) - [rx0, ry0]).astype(np.int32)
+                    cv2.fillPoly(neighbors, [vertices], 1)
+            recovered = recover_flat_substrate_ink(roi_rgb, text_domain > 0, coarse_roi > 0, neighbors > 0)
+            if recovered is not None:
+                flat_ink, bmask_sub = recovered
+                stroke_alpha = flat_ink.astype(np.float32)
+            elif bubble_kind == "floating_sfx" and reg["orientation"] == "horizontal" and aligned_ref_full is None:
+                heights = [h for _, _, w, h in col_boxes if w > h]
+                if heights and np.count_nonzero(text_domain.any(axis=1)) > 2 * np.median(heights):
+                    gradient = restore_light_lettering_on_gradient(
+                        roi_rgb, text_domain > 0, coarse_roi > 0, neighbors > 0, float(np.median(heights)),
+                    )
+                    if gradient is not None:
+                        stroke_alpha = gradient[0].astype(np.float32)
+        if on_paper or on_screened_sign:
+            stroke_alpha = coarse_roi.astype(np.float32)
+        elif reg.get("scanned_balloon") or reg.get("detached_ink_measured") or m["_measured_outline"]:
+            stroke_alpha = coarse_roi.astype(np.float32)
+        elif reg.get("narrow_bubble_ink"):
+            stroke_alpha[orig_ink_roi > 0] = 1
+        elif m["_outlined_exclamations"] is not None:
+            stroke_alpha[m["_outlined_exclamations"][0]] = 1
+        elif light_ink_roi is not None and open_text and closed_outlines is None:
+            # Speckled substrate can look like a broad halo. Use the observed
+            # radial pigment band to bound the outline.
+            light_ink_domain, has_outline = light_ink_outline_domain(roi_rgb, light_ink_roi)
+            stroke_alpha[~light_ink_domain] = 0
+            stroke_alpha[light_ink_domain if has_outline else light_ink_roi] = 1
+        elif flat_ink is None and gradient is None and is_color and open_text and text_probability is not None:
+            gray = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY)
+            light_fill = light_ink_on_dark_substrate(gray, coarse_roi > 0)
+            foreign = stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi
+            writable = (stroke_alpha == 0) & (text_guard > 0) & ~foreign
+            if np.any(light_fill & writable):
+                outline_domain, has_outline = light_ink_outline_domain(roi_rgb, light_fill)
+                stroke_alpha[(outline_domain if has_outline else light_fill) & writable] = 1
+        excluded_roi = None if excluded_ink is None else excluded_ink[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        frame_ink = m["_frame_ink"]
+        if frame_ink is not None:
+            excluded_roi = frame_ink if excluded_roi is None else excluded_roi | frame_ink
+        if excluded_roi is not None:
+            stroke_alpha[excluded_roi] = 0
 
-        enclosed = bubble_kind not in ("floating_sfx", "diegetic_surface")
-        z2_mask, occ_amb = extract_z2_foreground_occluders(
-            roi_rgb,
-            stroke_alpha,
-            enclosed_bubble=enclosed,
-            substrate_mask=bmask_sub,
-            text_probability=text_probability[ry0 : ry0 + rh, rx0 : rx0 + rw] if text_probability is not None else None,
-        )
+        enclosed = not open_text or on_paper or on_screened_sign or flat_ink is not None
+        occlusion_evidence = text_probability[ry0 : ry0 + rh, rx0 : rx0 + rw] if text_probability is not None else None
+        if closed_outlines is not None and occlusion_evidence is not None:
+            occlusion_evidence = np.where(closed_outlines, occlusion_evidence.max(), occlusion_evidence)
+        if gradient is not None:
+            z2_mask, occ_amb = gradient[2].astype(np.uint8) * 255, 0.0
+        else:
+            z2_mask, occ_amb = extract_z2_foreground_occluders(
+                roi_rgb,
+                stroke_alpha,
+                enclosed_bubble=enclosed,
+                substrate_mask=bmask_sub,
+                text_probability=occlusion_evidence,
+            )
+        if frame_ink is not None:
+            z2_mask[frame_ink] = 255
 
-        if not enclosed:
+        if not enclosed and closed_outlines is None and gradient is None:
             is_semi, unmixed_B, cont_alpha, unmix_fg, med_alpha = unmix_optical_alpha_layer(
                 roi_rgb, stroke_alpha, observed_ink=coarse_roi,
             )
@@ -980,7 +1579,9 @@ def _restore_from_state(
         inpaint_unknown = None
         needs_lama = False
         active_erasure = (stroke_alpha > 0) & (z2_mask == 0)
-        if not (is_semi and ref_crop is None):
+        if gradient is not None:
+            inpaint_unknown = active_erasure
+        elif not (is_semi and ref_crop is None):
             inpaint_unknown = reconstruction_unknown(
                 active_erasure, coarse_roi,
                 stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi,
@@ -1016,6 +1617,12 @@ def _restore_from_state(
             "ref_crop": ref_crop,
             "inpaint_unknown": inpaint_unknown,
             "needs_lama": needs_lama,
+            "excluded_ink": excluded_roi,
+            "light_ink_domain": light_ink_domain,
+            "flat_ink": flat_ink,
+            "gradient": gradient,
+            "closed_outlines": closed_outlines,
+            "outline_style": outline_style,
         }
 
     if len(kept_meta) <= 1:
@@ -1071,8 +1678,19 @@ def _restore_from_state(
         med_alpha = ctx["med_alpha"]
         ref_crop = ctx["ref_crop"]
         inpaint_unknown = ctx["inpaint_unknown"]
+        on_screened_sign = reg.get("screened_sign") is not None
 
-        if is_semi and ref_crop is None:
+        if ctx["gradient"] is not None:
+            _, gradient_clean, _, rest_res = ctx["gradient"]
+            clean_z0 = roi_rgb.copy()
+            eff_alpha = stroke_alpha
+            gradient_support = eff_alpha > 0
+            clean_z0[gradient_support] = gradient_clean[gradient_support]
+            inpaint_unknown_out = gradient_support
+            inferred_background = clean_z0
+            boundary_opacity = np.zeros(stroke_alpha.shape, np.float32)
+            rest_path = "light_lettering_gradient"
+        elif is_semi and ref_crop is None:
             clean_z0 = unmixed_B
             rest_path = "inverse_alpha_unmix"
             predicted = (1.0 - cont_alpha[:, :, None]) * clean_z0.astype(np.float32) + cont_alpha[:, :, None] * np.asarray(unmix_fg, np.float32)
@@ -1085,32 +1703,51 @@ def _restore_from_state(
         else:
             inpaint_unknown_out = inpaint_unknown
             pre_lama = lama_full[ry0 : ry0 + rh, rx0 : rx0 + rw] if (lama_full is not None and ctx["needs_lama"]) else None
+            restoration_substrate = bmask_sub
+            if not is_color and reg.get("detached_ink_measured"):
+                paper = detached_light_paper_samples(roi_rgb, stroke_alpha > 0, inpaint_unknown_out)
+                if paper is not None:
+                    restoration_substrate = paper
             clean_z0, rest_path, rest_res, inferred_background = restore_clean_plate_roi(
                 roi_rgb,
                 stroke_alpha,
                 z2_occluder_mask=z2_mask,
                 aligned_ref_roi=ref_crop,
-                substrate_mask=bmask_sub,
+                substrate_mask=restoration_substrate,
                 context_exclusion=inpaint_unknown_out,
                 precomputed_lama_roi=pre_lama,
+                screened_surface=on_screened_sign,
             )
             eff_alpha = stroke_alpha
             foreign = stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi
             protected = foreign | (z2_mask > 0)
+            if ctx["light_ink_domain"] is not None:
+                protected |= ~ctx["light_ink_domain"]
+            if ctx["excluded_ink"] is not None:
+                protected |= ctx["excluded_ink"]
             if enclosed and bmask_sub is not None:
                 protected |= bmask_sub == 0
+            if (reg.get("paper_substrate") is not None or reg.get("scanned_balloon") or m["_measured_outline"]
+                    or reg.get("detached_ink_measured") or on_screened_sign):
+                protected |= coarse_roi == 0
             clean_z0, eff_alpha, boundary_opacity = unmix_stroke_boundary(
                 roi_rgb, clean_z0, eff_alpha, inferred_background, coarse_roi,
                 inpaint_unknown_out, protected, rest_res,
             )
 
-        audit_substrate = bmask_sub if enclosed and rest_path != "fft_halftone_lattice" else None
+        assess_paper = enclosed and rest_path != "fft_halftone_lattice" and ctx["flat_ink"] is None and not on_screened_sign
+        audit_substrate = bmask_sub if assess_paper else None
         clean_z0, eff_alpha, uncovered_ink, residual_ink, repaired_pixels = repair_observed_paper_residue(
             roi_rgb, clean_z0, eff_alpha, coarse_roi, audit_substrate, z2_mask, text_domain,
             context_exclusion=inpaint_unknown_out,
+            preserve_ink=ctx["excluded_ink"],
         )
 
         source_ink = coarse_roi > 0
+        if ctx["closed_outlines"] is not None:
+            source_ink |= ctx["closed_outlines"] & (eff_alpha > 0)
+        if ctx["gradient"] is not None:
+            source_ink &= z2_mask == 0
         style_ink = source_ink
         if (not enclosed) and text_probability is not None:
             cand_style_ink = (eff_alpha > 0.1) & (z2_mask == 0)
@@ -1143,6 +1780,16 @@ def _restore_from_state(
             pigment_support=style_ink,
             substrate_support=typography_substrate,
         )
+        if on_screened_sign and source_radii.size:
+            # The source glyph interrupts the screen, so the screen is
+            # substrate pigment and must not modulate the replacement ink.
+            core = source_ink & (distance_transform_edt(source_ink) >= np.quantile(source_radii, 0.75))
+            pigment = np.rint(np.median(roi_rgb[core], axis=0)).astype(int).tolist()
+            style_spec.fg_color_rgba = pigment + [255]
+            style_spec.font_category = "gothic"
+            style_spec.blend_mode = "normal"
+            style_spec.outline_width_px = 0
+            style_spec.outer_outline_width_px = 0
         if is_semi and ref_crop is None:
             fusion_mode = "alpha_blended"
             style_spec.blend_alpha = med_alpha
@@ -1155,22 +1802,31 @@ def _restore_from_state(
             fusion_mode = "speedline_backed"
 
         shading_b64 = ""
-        if fusion_mode == "diegetic_planar":
+        if fusion_mode == "diegetic_planar" and not on_screened_sign:
             _, shading_u8 = decompose_intrinsic_surface_shading(clean_z0)
             shading_b64 = encode_png_b64(shading_u8)
 
-        if style_spec.font_category != "gothic" and reg["orientation"] == "horizontal" and reg.get("line_polygons"):
+        if ctx["outline_style"] is not None:
+            em, fill, rim, rim_width = ctx["outline_style"]
+            font = load_font(style_spec.font_category, em, required_text="田")
+            glyph = font.getbbox("田", anchor="ls")
+            style_spec.source_font_size_px = em * font.size / max(1, glyph[2] - glyph[0])
+            style_spec.fg_color_rgba = fill + [255]
+            style_spec.outline_color_rgba = rim + [255]
+            style_spec.outline_width_px = rim_width
+            style_spec.outer_outline_width_px = 0
+            style_spec.blend_mode = "normal"
+        elif style_spec.font_category != "gothic" and reg["orientation"] == "horizontal" and reg.get("line_polygons"):
             style_spec.source_font_size_px = _estimate_node_font_size(
                 reg, source_ink, tx, ty, tw, th, rx0, ry0, rw, rh, m["_src_fs_init"], style_spec.font_category
             )
         else:
             style_spec.source_font_size_px = float(m["style"].source_font_size_px)
 
-        if style_spec.font_category != "gothic":
-            with _font_metrics_lock:
-                b_min, b_max = estimate_char_budget_from_sdf(
-                    m["_sdf_roi"], reg["source_text"], source_font_size_px=style_spec.source_font_size_px, style=style_spec
-                )
+        if style_spec.font_category != "gothic" or ctx["closed_outlines"] is not None:
+            b_min, b_max = estimate_char_budget_from_sdf(
+                m["_sdf_roi"], reg["source_text"], source_font_size_px=style_spec.source_font_size_px, style=style_spec
+            )
         else:
             b_min, b_max = m["char_budget_min"], m["char_budget_max"]
 
@@ -1182,16 +1838,34 @@ def _restore_from_state(
             reasons.append("complex_background_slit")
         if repaired_pixels and "observed_source_ink_automatically_repaired" not in reasons:
             reasons.append("observed_source_ink_automatically_repaired")
+        screen_fit_failed = on_screened_sign and rest_path not in ("fft_halftone_lattice", "cross_edition_fusion")
+        if screen_fit_failed:
+            reasons.append("screened_sign_reconstruction_unverified")
 
         unc_score = float(np.clip(0.45 * ocr_ent + 0.30 * occ_amb + 0.25 * rest_res, 0.0, 1.0))
-        needs_rev = bool(unc_score >= 0.38 or "z2_foreground_interleaving" in reasons)
+        needs_rev = bool(unc_score >= 0.38 or screen_fit_failed or "z2_foreground_interleaving" in reasons or "sparse_text_evidence" in reasons)
 
+        recorded_alpha = np.clip(np.rint(eff_alpha * 255.0), 0, 255).astype(np.uint8)
+        if ctx["excluded_ink"] is not None:
+            recorded_alpha[ctx["excluded_ink"]] = 0
+        lettering_domain = ""
+        if reg.get("scanned_caption"):
+            lettering_domain = encode_png_b64(bmask_sub * 255)
+        elif reg.get("detached_ink_measured") and orig_ink_roi.any():
+            lx, ly, lw, lh = cv2.boundingRect(orig_ink_roi.astype(np.uint8))
+            measured_domain = np.zeros_like(orig_ink_roi, dtype=np.uint8)
+            measured_domain[ly:ly+lh, lx:lx+lw] = 255
+            outline_protection = reg.get("detached_outline_protection")
+            if outline_protection is not None:
+                measured_domain[ty-ry0:ty-ry0+th, tx-rx0:tx-rx0+tw][outline_protection] = 0
+            lettering_domain = encode_png_b64(measured_domain)
         patches = PatchLayers(
             roi=[rx0, ry0, rw, rh],
             clean_z0_png_b64=encode_png_b64(clean_z0),
-            stroke_alpha_png_b64=encode_png_b64(np.clip(np.rint(eff_alpha * 255.0), 0, 255).astype(np.uint8)),
-            source_observed_ink_png_b64=encode_png_b64((coarse_roi > 0).astype(np.uint8) * 255),
+            stroke_alpha_png_b64=encode_png_b64(recorded_alpha),
+            source_observed_ink_png_b64=encode_png_b64(source_ink.astype(np.uint8) * 255),
             source_domain_png_b64=encode_png_b64(text_domain.astype(np.uint8) * 255),
+            lettering_domain_png_b64=lettering_domain,
             refined_stroke_png_b64=encode_png_b64(np.clip(np.rint(refined_stroke * 255), 0, 255).astype(np.uint8)),
             inpaint_unknown_png_b64=encode_png_b64(inpaint_unknown_out.astype(np.uint8) * 255),
             inferred_background_png_b64=encode_png_b64(inferred_background),
@@ -1205,6 +1879,7 @@ def _restore_from_state(
         node_dict = {
             "id": m["id"],
             "reading_order": m["reading_order"],
+            "panel_index": m.get("panel_index"),
             "track": m["track"],
             "bbox": m["bbox"],
             "polygon": m["polygon"],
@@ -1213,9 +1888,15 @@ def _restore_from_state(
             "tail_dir": m["tail_dir"],
             "spine_points": m["spine_points"],
             "source_lines": m["source_lines"],
+            "source_review_lines": m["source_review_lines"],
+            "source_review_readings": m.get("source_review_readings", []),
             "source_quadrilaterals": m["source_quadrilaterals"],
             "detector_quadrilaterals": m["detector_quadrilaterals"],
             "source_readings": m["source_readings"],
+            "caption_group": m["caption_group"],
+            "protected_caption_ordinal": m["protected_caption_ordinal"],
+            "source_trailing_mark_count": m["source_trailing_mark_count"],
+            "source_exclamation_count": m["source_exclamation_count"],
             "bubble_kind": m["bubble_kind"],
             "fusion_mode": fusion_mode,
             "restoration_path": rest_path,
@@ -1240,7 +1921,7 @@ def _restore_from_state(
                 needs_review=needs_rev,
             ),
         }
-        return node_dict, (clean_z0, eff_alpha, z2_mask)
+        return node_dict, (clean_z0, recorded_alpha, z2_mask)
 
     if len(phase2_contexts) <= 1:
         finished = [_phase2c_finish(ctx) for ctx in phase2_contexts]
@@ -1554,6 +2235,55 @@ def _render_fingerprint(node: TextNode) -> str:
     return hashlib.sha256(_RENDER_IMPLEMENTATION + payload.encode()).hexdigest()
 
 
+def _gradient_lettering_tracks(lines: list[list[int]], ink: np.ndarray, foreground: np.ndarray, pad: int) -> list[list[int]]:
+    _, ink_cols = np.nonzero(ink)
+    if not ink_cols.size or not foreground.any():
+        return []
+    image_h, _ = ink.shape
+    left_edge, right_edge = int(ink_cols.min()) + pad, int(ink_cols.max()) + 1 - pad
+    merged: list[tuple[int, int, int, int]] = []
+    for x, y, w, h in sorted(lines, key=lambda box: box[1]):
+        top, bottom = max(y, 0), min(y + h, image_h)
+        left, right = max(x, left_edge), min(x + w, right_edge)
+        if bottom <= top or right <= left:
+            continue
+        if merged:
+            a, b, c, d = merged[-1]
+            if min(bottom, d) - max(top, b) > min(bottom - top, d - b) / 2:
+                merged[-1] = (min(a, left), min(b, top), max(c, right), max(d, bottom))
+                continue
+        merged.append((left, top, right, bottom))
+
+    clear = distance_transform_edt(~foreground) > pad
+    tracks = []
+    for left, top, right, bottom in merged:
+        pivot = (bottom - top) // 2
+        rows = clear[top:bottom, left:right]
+        best_area, best_track = 0, None
+        # Grow around the measured row center. This keeps a full-width upper
+        # line usable when only its bottom edge touches the foreground outline.
+        changes = np.flatnonzero(np.any(rows[1:] != rows[:-1], axis=1))
+        starts_to_test = np.r_[0, changes[changes < pivot] + 1]
+        ends_to_test = np.r_[changes[changes >= pivot], len(rows) - 1]
+        for first in starts_to_test:
+            shared = rows[first:pivot + 1].all(axis=0)
+            for last in ends_to_test:
+                shared &= rows[last]
+                if not shared.any():
+                    break
+                starts, ends = np.flatnonzero(np.diff(np.r_[False, shared, False])).reshape(-1, 2).T
+                longest = int(np.argmax(ends - starts))
+                width = int(ends[longest] - starts[longest])
+                height = last - first + 1
+                area = width * height
+                if width >= height and area > best_area:
+                    best_area = area
+                    best_track = [left + int(starts[longest]), top + int(first), width, int(height)]
+        if best_track is not None:
+            tracks.append(best_track)
+    return tracks
+
+
 def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndarray) -> np.ndarray:
     if node.patches.rendered_z1_png_b64 and node.patches.render_fingerprint == _render_fingerprint(node):
         return decode_image_b64(node.patches.rendered_z1_png_b64, mode="RGBA")
@@ -1591,25 +2321,110 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
                 float(by - ry0 + 0.5 * bh_n),
             )
 
-    with _font_metrics_lock:
+    lines = [[x - rx0, y - ry0, w, h] for x, y, w, h in node.source_lines] if not enclosed else []
+    quads = [[[x - rx0, y - ry0] for x, y in quad] for quad in node.source_quadrilaterals]
+    if not enclosed and node.style.orientation == "vertical" and node.source_review_lines and len(node.source_review_lines) == len(lines):
+        for i, (x, y, w, h) in enumerate(node.source_review_lines):
+            if node.source_review_lines[i] != node.source_lines[i]:
+                left, top = x - rx0, y - ry0
+                right, bottom = left + w, top + h
+                lines[i] = [left, top, w, h]
+                if i < len(quads):
+                    quads[i] = [[left, bottom], [left, top], [right, top], [right, bottom]]
+    layout_style = node.style
+    has_gradient_tracks = False
+    if node.restoration_path == "light_lettering_gradient" and lines and node.patches.z2_occluder_mask_png_b64:
+        foreground = decode_image_b64(node.patches.z2_occluder_mask_png_b64, mode="L") > 0
+        safe_lines = _gradient_lettering_tracks(lines, stroke_alpha > 0, foreground, int(np.ceil(max(1, node.style.stroke_width_px))))
+        if safe_lines:
+            has_gradient_tracks = True
+            lines, quads = safe_lines, []
+            dark_art = clean_z0[foreground]
+            dark_art = dark_art[dark_art.max(axis=1) <= np.quantile(dark_art.max(axis=1), .25)]
+            rim = np.rint(np.median(dark_art, axis=0)).astype(int).tolist()
+            layout_style = node.style.model_copy(update={
+                "outline_color_rgba": rim + [255],
+                "outline_width_px": max(node.style.outline_width_px, node.style.stroke_width_px / 2),
+                "outer_outline_width_px": 0.0,
+            })
+
+    lettering_domain = None
+    if node.patches.lettering_domain_png_b64:
+        from .paper_lettering import balanced_caption_ribbons, scanned_caption_ribbons
+
+        lettering_domain = decode_image_b64(node.patches.lettering_domain_png_b64, mode="L") > 0
+        if node.style.orientation == "horizontal":
+            lines = scanned_caption_ribbons(stroke_alpha > 0, lettering_domain)
+        else:
+            lines = [list(cv2.boundingRect(lettering_domain.astype(np.uint8)))]
+            # The restored raster includes intact artwork in this rectangle.
+            # Its dark mode is separate from the light lettering surface.
+            known = lettering_domain & (stroke_alpha == 0)
+            lightness = cv2.cvtColor(clean_z0, cv2.COLOR_RGB2GRAY)
+            if known.any():
+                cut, _ = otsu_threshold_and_eta(lightness[known])
+                dark = known & (lightness <= np.ceil(cut))
+                light = known & ~dark
+                if dark.any() and light.any():
+                    separation = np.quantile(lightness[light], .25) - np.quantile(lightness[dark], .75)
+                    noise = max(estimate_noise_sigma(lightness), 1 / np.sqrt(12))
+                    if separation > noise * np.sqrt(2 * np.log(np.count_nonzero(known))):
+                        lettering_domain &= ~dark
+        quads = []
+        sdf_field = cv2.distanceTransform(lettering_domain.astype(np.uint8), cv2.DIST_L2, 5)
+        y, x = np.unravel_index(np.argmax(sdf_field), sdf_field.shape)
+        pole_xy = (float(x), float(y))
+    fit_style = layout_style
+    target_segments = node.target_segments if node.target_text.strip() else []
+    while True:
         layout, glyph_alpha = solve_sdf_knuth_plass_layout(
             target_text=text_to_render,
-            target_segments=node.target_segments if node.target_text.strip() else [],
+            target_segments=target_segments,
             ruby_pairs=rubies_to_render,
             sdf=sdf_field,
             pole_xy=pole_xy,
-            style=node.style,
+            style=fit_style,
             enclosed_bubble=enclosed,
-            source_lines=[[x - rx0, y - ry0, w, h] for x, y, w, h in node.source_lines] if not enclosed else [],
-            source_quadrilaterals=[[[x-rx0, y-ry0] for x, y in quad] for quad in node.source_quadrilaterals] if not enclosed else [],
+            source_lines=lines,
+            source_quadrilaterals=quads,
         )
+        if lettering_domain is None or not np.any((glyph_alpha > 0) & ~lettering_domain):
+            break
+        font_cap = int(np.ceil(layout.font_size)) - 1
+        if font_cap < 1 or (fit_style is not layout_style and font_cap >= fit_style.source_font_size_px):
+            raise ValueError(f"Complete caption {node.id} did not fit on its measured paper")
+        fit_style = layout_style.model_copy(update={"source_font_size_px": float(font_cap)})
+    if lettering_domain is not None and lines and node.style.orientation == "horizontal":
+        # A narrow original row can force a tiny font. Also fit against the
+        # whole paper band and keep the larger layout if all ink fits.
+        candidates = [[]]
+        if len(lines) == 2:
+            balanced = balanced_caption_ribbons(lettering_domain, lines)
+            if balanced:
+                candidates.append(balanced)
+        for tracks in candidates:
+            try:
+                alternate, alternate_ink = solve_sdf_knuth_plass_layout(
+                    target_text=text_to_render, target_segments=target_segments, ruby_pairs=rubies_to_render,
+                    sdf=sdf_field, pole_xy=pole_xy, style=layout_style, enclosed_bubble=False,
+                    source_lines=tracks,
+                )
+            except ValueError:
+                continue
+            if alternate.font_size > layout.font_size and not np.any((alternate_ink > 0) & ~lettering_domain):
+                layout, glyph_alpha = alternate, alternate_ink
 
     z0_gray = cv2.cvtColor(clean_z0, cv2.COLOR_RGB2GRAY).astype(np.float32)
     sig_z0 = estimate_noise_sigma(z0_gray)
-    z0_std = float(np.std(z0_gray))
-    over_artwork = (node.bubble_kind == "floating_sfx") and (z0_std > max(4.5 * sig_z0, 10.0))
+    ink_surface = z0_gray[glyph_alpha > 0.5]
+    over_artwork = False
+    if node.bubble_kind == "floating_sfx" and ink_surface.size:
+        q1, q3 = np.quantile(ink_surface, [0.25, 0.75])
+        # Margins can contain complex art while the glyph itself is on paper.
+        # Compare its substrate IQR to the noise-only prediction interval.
+        over_artwork = q3 - q1 > 2 * ndtri(0.995) * max(sig_z0, 1 / np.sqrt(12))
     comp_alpha, updated_style = conserve_optical_ink_mass(
-        glyph_alpha, node.style, over_artwork=over_artwork
+        glyph_alpha, layout_style, over_artwork=over_artwork
     )
     node.style = updated_style
     layout.ink_density_rendered = float(np.sum(comp_alpha)) / max(float(rh * rw), 1.0)
@@ -1623,15 +2438,21 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
         and np.any(comp_alpha > 0.35)
     ):
         fg_rgb = np.array(render_style.fg_color_rgba[:3], dtype=np.float32)
-        bg_under = clean_z0[comp_alpha > 0.35].astype(np.float32)
+        visible_glyph = comp_alpha > 0.35
+        bg_under = clean_z0[visible_glyph].astype(np.float32)
         dists = np.linalg.norm(bg_under - fg_rgb[None, :], axis=1)
         if dists.size > 0 and float(np.percentile(dists, 15)) < 32.0:
-            sub_px = clean_z0[stroke_alpha > 0.20] if np.any(stroke_alpha > 0.20) else clean_z0.reshape(-1, 3)
-            sub_med = np.median(sub_px.astype(np.float32), axis=0)
-            if float(np.linalg.norm(sub_med - fg_rgb)) >= 45.0:
+            high_contrast = bg_under[dists >= np.quantile(dists, 0.75)]
+            contrasting = np.median(high_contrast, axis=0)
+            if float(np.linalg.norm(contrasting - fg_rgb)) >= 45.0:
+                radii = distance_transform_edt(visible_glyph)[visible_glyph]
+                render_width = float(np.median(radii))
+                source_scale = float(render_style.source_font_size_px)
+                if source_scale > 0 and layout.font_size > 0:
+                    render_width *= source_scale / layout.font_size
                 render_style = render_style.model_copy(deep=True)
-                render_style.outline_width_px = 1.4
-                render_style.outline_color_rgba = [int(np.clip(np.rint(c), 0, 255)) for c in sub_med] + [255]
+                render_style.outline_width_px = render_width
+                render_style.outline_color_rgba = np.rint(contrasting).astype(int).tolist() + [255]
                 node.style = render_style
 
     # Source outline width is a font-space measurement. Scale the actual shader
@@ -1643,14 +2464,19 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
             "outline_width_px": render_style.outline_width_px * fs_ratio,
             "outer_outline_width_px": float(getattr(render_style, "outer_outline_width_px", 0.0) or 0.0) * fs_ratio,
         })
+    if has_gradient_tracks and np.any(comp_alpha > 0.5):
+        core = comp_alpha > 0.5
+        rim_radius = float(np.median(distance_transform_edt(core)[core]))
+        render_style = render_style.model_copy(update={"outline_width_px": max(rim_radius, render_style.outline_width_px)})
     z1_rgba = apply_exemplar_stroke_shader(
         glyph_alpha=comp_alpha,
         exemplar_patch=exemplar if node.fusion_mode == "exemplar_stroke" else None,
         style=render_style,
     )
-
     # Apply 3D planar Homography or curved SFX spine TPS warp when physically grounded in scene
-    if node.fusion_mode == "diegetic_planar" and len(node.bubble_polygon) == 4:
+    if lettering_domain is not None:
+        z1_rgba[~lettering_domain] = 0
+    elif node.fusion_mode == "diegetic_planar" and len(node.bubble_polygon) == 4:
         quad_loc = np.array([[p[0] - rx0, p[1] - ry0] for p in node.bubble_polygon], dtype=np.float32)
         H_mat = compute_diegetic_homography(z1_rgba.shape[:2], quad_loc)
         node.homography_3x3 = [[float(v) for v in row] for row in H_mat.tolist()]
@@ -1660,7 +2486,7 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
     elif (
         node.bubble_kind == "floating_sfx"
         and not node.source_quadrilaterals
-        and len(layout.lines) <= 1
+        and 1 <= len(layout.lines) <= 3
         and len(node.spine_points) >= 4
     ):
         spine_loc = np.array([[p[0] - rx0, p[1] - ry0] for p in node.spine_points], dtype=np.float64)
@@ -1716,22 +2542,27 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
         full_mask = np.zeros((H, W), dtype=bool)
         full_mask[by : by + bh, bx : bx + bw] = True
 
-        clean_full: np.ndarray | None = None
+        clean_roi: np.ndarray | None = None
         try:
-            clean_full, _ = learned_clean_plate_full_context(raw_rgb, full_mask)
+            clean_roi = learned_clean_plate_full_context(raw_rgb, full_mask, roi=(rx0, ry0, rw, rh))
         except Exception:
-            clean_full = None
-        if clean_full is None:
+            clean_roi = None
+        if clean_roi is None or clean_roi.shape[:2] != (rh, rw):
             clean_roi = cv2.inpaint(
                 raw_rgb[ry0 : ry0 + rh, rx0 : rx0 + rw],
                 (full_mask[ry0 : ry0 + rh, rx0 : rx0 + rw].astype(np.uint8) * 255),
                 3,
                 cv2.INPAINT_TELEA,
             )
-        else:
-            clean_roi = clean_full[ry0 : ry0 + rh, rx0 : rx0 + rw].copy()
         alpha_u8 = full_mask[ry0 : ry0 + rh, rx0 : rx0 + rw].astype(np.uint8) * 255
         node.restoration_path = "lama_masked"
+
+        # If a brand-new manual box still carries the default dark ink color on a dark substrate,
+        # invert text polarity so manual labels on black panels remain legible.
+        if node.style.fg_color_rgba[:3] == [12, 12, 14]:
+            box_clean = clean_roi[by - ry0 : by - ry0 + bh, bx - rx0 : bx - rx0 + bw]
+            if box_clean.size > 0 and float(np.median(box_clean)) < 90.0:
+                node.style.fg_color_rgba = [248, 248, 250, 255]
 
         node.patches.roi = [rx0, ry0, rw, rh]
         node.patches.clean_z0_png_b64 = encode_png_b64(clean_roi)
@@ -1771,6 +2602,11 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
             new_z2 = np.zeros((nh, nw), dtype=np.uint8)
             new_z2[oy : oy + rh, ox : ox + rw] = old_z2
             node.patches.z2_occluder_mask_png_b64 = encode_png_b64(new_z2)
+    if node.patches.lettering_domain_png_b64:
+        old_domain = decode_image_b64(node.patches.lettering_domain_png_b64, mode="L")
+        new_domain = np.zeros((nh, nw), dtype=np.uint8)
+        new_domain[oy : oy + rh, ox : ox + rw] = old_domain
+        node.patches.lettering_domain_png_b64 = encode_png_b64(new_domain)
     node.patches.shading_map_png_b64 = ""
     node.patches.roi = [nx0, ny0, nw, nh]
     node.patches.clean_z0_png_b64 = encode_png_b64(new_clean)
@@ -1793,6 +2629,7 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     H, W = raw_rgb.shape[:2]
     dom = req.dom.model_copy(deep=True)
     for node in dom.nodes:
+        node.patches.rendered_z2_extension_png_b64 = ""
         _ensure_node_patches_for_render(raw_rgb, node)
     any_valid_cache = any(
         bool(n.patches.rendered_z1_png_b64) and n.patches.render_fingerprint == _render_fingerprint(n)
@@ -1808,8 +2645,10 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     # text. Interleaving node-local Z0/Z1/Z2 erases previous nodes where ROIs
     # overlap, and makes an occluder depend on the arbitrary node loop order.
     # Decode each node's patch arrays ONCE and reuse across Z0 composition and Z1 rendering.
-    foreground = np.zeros((H, W), dtype=bool)
-    decoded_inputs: list[tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None]] = []
+    foreground_alpha = np.zeros((H, W), dtype=np.float32)
+    decoded_inputs: list[
+        tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None]
+    ] = []
     for node in dom.nodes:
         if _is_unchanged_surface_text(node):
             continue
@@ -1822,10 +2661,14 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
             else np.zeros((rh, rw), dtype=np.uint8)
         )
         erased = alpha_u8 > 0
+        z2: np.ndarray | None = None
         if node.patches.z2_occluder_mask_png_b64:
             z2 = decode_image_b64(node.patches.z2_occluder_mask_png_b64, mode="L")
-            erased &= z2 == 0
-            foreground[ry0 : ry0 + rh, rx0 : rx0 + rw] |= z2 > 127
+            erased &= z2 < 255
+            foreground_alpha[ry0 : ry0 + rh, rx0 : rx0 + rw] = np.maximum(
+                foreground_alpha[ry0 : ry0 + rh, rx0 : rx0 + rw],
+                z2.astype(np.float32) / 255.0,
+            )
         clean_z0 = decode_image_b64(node.patches.clean_z0_png_b64, mode="RGB")
         canvas_roi = composite[ry0 : ry0 + rh, rx0 : rx0 + rw]
         canvas_roi[erased] = clean_z0[erased]
@@ -1837,12 +2680,14 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
             if node.patches.shading_map_png_b64
             else None
         )
-        decoded_inputs.append((node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8))
+        decoded_inputs.append((node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2))
 
-    def _render_item(item: tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None]):
-        node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8 = item
+    def _render_item(
+        item: tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None],
+    ):
+        node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2 = item
         z1_rgba = _render_node_ink(node, clean_z0, stroke_alpha)
-        return (node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, z1_rgba)
+        return (node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, z1_rgba)
 
     if len(decoded_inputs) <= 1:
         prepared = [_render_item(it) for it in decoded_inputs]
@@ -1869,7 +2714,7 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
                 continue
             med_fs = float(round(float(np.median(fs_vals))))
             for i in idxs:
-                n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, _ = prepared[i]
+                n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, _ = prepared[i]
                 if n.layout is None:
                     continue
                 cur_fs = float(n.layout.font_size)
@@ -1879,9 +2724,10 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
                     n.patches.render_fingerprint = ""
                     n.patches.rendered_z1_png_b64 = ""
                     new_z1 = _render_node_ink(n, clean_z0, stroke_alpha)
-                    prepared[i] = (n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, new_z1)
+                    prepared[i] = (n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, new_z1)
 
-    for node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, z1_rgba in prepared:
+    sigma_n_est: float | None = None
+    for node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, z1_rgba in prepared:
         raw_roi = composite[ry0 : ry0 + rh, rx0 : rx0 + rw].copy()
         merged_roi = composite_node_layers(
             raw_roi_rgb=raw_roi,
@@ -1897,8 +2743,42 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
 
         drawn = z1_rgba[:, :, 3] > 0
         modified_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] |= drawn
+        if z2 is not None and np.any(z2 > 127):
+            ext_domain = drawn & (alpha_u8 == 0) & (z2 < 255)
+            if np.any(ext_domain):
+                if sigma_n_est is None:
+                    sigma_n_est = estimate_noise_sigma(cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2GRAY))
+                seed_mask = z2 > 127
+                raw_roi_orig = raw_rgb[ry0 : ry0 + rh, rx0 : rx0 + rw].astype(np.float32)
+                seed_med = np.median(raw_roi_orig[seed_mask], axis=0)
+                color_tol = max(12.0, 3.0 * sigma_n_est)
+                color_ok = np.linalg.norm(raw_roi_orig - seed_med[None, None, :], axis=2) <= color_tol
+                max_ext_r = max(4.0, float(node.style.source_font_size_px or 12.0) * 0.75)
+                dist_from_seed = distance_transform_edt(~seed_mask)
+                walkable = seed_mask | (ext_domain & color_ok & (dist_from_seed <= max_ext_r))
+                _, comp_labels = cv2.connectedComponents(walkable.astype(np.uint8), connectivity=8)
+                seed_labels = np.unique(comp_labels[seed_mask])
+                seed_labels = seed_labels[seed_labels > 0]
+                if seed_labels.size > 0:
+                    extended = np.isin(comp_labels, seed_labels) & ext_domain & color_ok
+                    if np.any(extended):
+                        node.patches.rendered_z2_extension_png_b64 = encode_png_b64(extended.astype(np.uint8) * 255)
+                        foreground_alpha[ry0 : ry0 + rh, rx0 : rx0 + rw] = np.maximum(
+                            foreground_alpha[ry0 : ry0 + rh, rx0 : rx0 + rw],
+                            extended.astype(np.float32),
+                        )
 
-    composite[foreground] = raw_rgb[foreground]
+    active_fg = modified_mask & (foreground_alpha > 0.0)
+    if np.any(active_fg):
+        a_fg = foreground_alpha[active_fg, None]
+        composite[active_fg] = np.clip(
+            np.rint(
+                a_fg * raw_rgb[active_fg].astype(np.float32)
+                + (1.0 - a_fg) * composite[active_fg].astype(np.float32)
+            ),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
     untouched = ~modified_mask
     bit_exact = (
         float(np.mean(np.all(composite[untouched] == raw_rgb[untouched], axis=-1)))

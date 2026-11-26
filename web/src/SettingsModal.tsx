@@ -7,7 +7,7 @@ import type {
   RuntimeSettingsUpdate,
   TestLLMResponse,
 } from "./types";
-import { IconClose, IconFileText, IconSearch, IconSettings, IconZap } from "./components/Icons";
+import { IconClose, IconSettings, IconZap } from "./components/Icons";
 
 interface SettingsModalProps {
   open: boolean;
@@ -33,6 +33,12 @@ const DEFAULT_FORM: RuntimeSettings = {
   llm_vision_audit: false,
   llm_batch_size: 16,
 };
+
+const QUALITY_MODES = [
+  { value: "fast_vision", label: "单轮视觉翻译", description: "根据整页画面直接翻译，关闭深度思考。" },
+  { value: "audit_vision", label: "视觉精校", description: "使用轻量思考，译后结合原图再复核一次。" },
+  { value: "text_only", label: "纯文本 OCR", description: "仅发送识别文本，适用于纯文本模型。" },
+] as const;
 
 const STANDARD_PROVIDERS = [
   { label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4.1-mini", vision: true },
@@ -337,7 +343,7 @@ export default function SettingsModal({
         {warningMsg && <div className="warn-banner">{warningMsg}</div>}
 
         {unauthorized ? (
-          <div className="panel-card" style={{ background: "#FEF3C7", boxShadow: "none" }}>
+          <div className="settings-auth">
             <div style={{ fontWeight: 700, fontSize: 13 }}>
               当前浏览器未完成本地管理授权（可能通过非回环地址或开发端口访问）
             </div>
@@ -366,7 +372,7 @@ export default function SettingsModal({
             <div className="modal-scroll-body">
               {/* Section 1: Clean LLM Endpoint & Standard Providers */}
               <div className="settings-section">
-                <div className="settings-section-title">1. 大模型接入（兼容任意 OpenAI 协议接口）</div>
+                <h3 className="settings-section-title">模型接入 <small>兼容 OpenAI 协议</small></h3>
 
                 <div className="field">
                   <label>常用服务商快捷模板</label>
@@ -375,7 +381,8 @@ export default function SettingsModal({
                       <button
                         key={sp.label}
                         type="button"
-                        className={`btn btn-sm ${form.llm_base_url === sp.base_url ? "primary" : ""}`}
+                        className="provider-choice"
+                        aria-pressed={form.llm_base_url === sp.base_url}
                         onClick={() => {
                           setPresetProvider("");
                           setPresetModel("");
@@ -536,40 +543,19 @@ export default function SettingsModal({
 
               {/* Section 2: Pipeline Strategy */}
               <div className="settings-section">
-                <div className="settings-section-title">2. 翻译质量策略</div>
-                <div className="mode-cards">
-                  <button
-                    type="button"
-                    className={`mode-card ${activeMode === "fast_vision" ? "active" : ""}`}
-                    onClick={() => applyPipelineMode("fast_vision")}
-                  >
-                    <div className="mode-card-title inline-icon-text">
-                      <IconZap size={14} /> 极速单轮视觉 (推荐)
-                    </div>
-                    <div className="mode-card-desc">整页上下文直译 + 关闭冗长思考，速度与准确度最均衡</div>
-                  </button>
-                  <button
-                    type="button"
-                    className={`mode-card ${activeMode === "audit_vision" ? "active" : ""}`}
-                    onClick={() => applyPipelineMode("audit_vision")}
-                  >
-                    <div className="mode-card-title inline-icon-text">
-                      <IconSearch size={14} /> 精校视觉审计
-                    </div>
-                    <div className="mode-card-desc">开启轻量思考与贴字二次复核，适合高复杂度精修</div>
-                  </button>
-                  <button
-                    type="button"
-                    className={`mode-card ${activeMode === "text_only" ? "active" : ""}`}
-                    onClick={() => applyPipelineMode("text_only")}
-                  >
-                    <div className="mode-card-title inline-icon-text">
-                      <IconFileText size={14} /> 纯文本 OCR 兼容
-                    </div>
-                    <div className="mode-card-desc">仅发送识别文本，适用于无视觉能力的纯文本模型</div>
-                  </button>
-                </div>
-
+                <fieldset className="quality-choices">
+                  <legend className="settings-section-title">翻译质量策略</legend>
+                  {QUALITY_MODES.map(mode => (
+                    <label key={mode.value}>
+                      <input type="radio" name="pipeline-mode" value={mode.value}
+                        checked={activeMode === mode.value} onChange={() => applyPipelineMode(mode.value)} />
+                      <span>
+                        <strong>{mode.label}</strong>
+                        <small>{mode.description}</small>
+                      </span>
+                    </label>
+                  ))}
+                </fieldset>
                 <div className="settings-grid-2">
                   <div className="field">
                     <label>默认目标语言</label>
@@ -605,7 +591,7 @@ export default function SettingsModal({
 
               {/* Section 3: Compute Device & Concurrency */}
               <div className="settings-section">
-                <div className="settings-section-title">3. 本地计算后端与并发</div>
+                <h3 className="settings-section-title">计算设备与并发</h3>
                 {hasActiveJob && (
                   <div className="warn-banner" style={{ fontSize: 12 }}>
                     当前有后台任务正在运行，切换计算设备需等待任务完成或中止后生效。

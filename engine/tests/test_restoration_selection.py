@@ -1,8 +1,112 @@
+import cv2
 import numpy as np
 import pytest
 
 from prism_t_engine.preprocess import estimate_substrate_noise
+from prism_t_engine.pipeline import _gradient_lettering_tracks
 from prism_t_engine import restoration, learned
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_detached_paper_reconstruction_uses_flat_paper_beside_ink(scale):
+    gray = np.full((120*scale, 132*scale), 251, np.uint8)
+    outline = np.zeros_like(gray)
+    cv2.line(outline, (30*scale, 25*scale), (40*scale, 95*scale), 1, scale)
+    stroke = np.zeros_like(gray)
+    cv2.rectangle(stroke, (42*scale, 38*scale), (70*scale, 78*scale), 1, -1)
+    gray[(stroke | outline) > 0] = 16
+    rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+    paper = restoration.detached_light_paper_samples(rgb, stroke > 0, stroke > 0)
+    assert paper is not None and not (paper & (outline > 0)).any()
+    result, path, _, _ = restoration.restore_clean_plate_roi(
+        rgb, stroke, substrate_mask=paper, context_exclusion=stroke > 0,
+    )
+    assert path == "solid_fill"
+    assert np.all(result[stroke > 0] == 251)
+    np.testing.assert_array_equal(result[stroke == 0], rgb[stroke == 0])
+    ramp = np.tile(np.linspace(100, 248, gray.shape[1], dtype=np.uint8), (gray.shape[0], 1))
+    textured = cv2.cvtColor(np.minimum(gray, ramp), cv2.COLOR_GRAY2RGB)
+    assert restoration.detached_light_paper_samples(textured, stroke > 0, stroke > 0) is None
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_gradient_lettering_recovers_tracks_on_both_sides_of_foreground(scale):
+    height, width = 180 * scale, 270 * scale
+    yy, xx = np.indices((height, width))
+    base = np.stack((99 + yy * 75 / height, 190 + yy * 38 / height, 250 - yy * 11 / height), axis=-1).astype(np.uint8)
+    letters = np.zeros((height, width), np.uint8)
+    domain = np.zeros((height, width), bool)
+    for y in (42, 82, 122, 161):
+        for x, text in ((30, "LIGHT"), (157, "WATER")):
+            cv2.putText(letters, text, (x * scale, y * scale), cv2.FONT_HERSHEY_SIMPLEX, .75 * scale, 255, 2 * scale, cv2.LINE_AA)
+        domain[(y - 24) * scale : (y + 3) * scale, 150 * scale : 253 * scale] = True
+    portrait = ((xx / scale - 128) / 29) ** 2 + ((yy / scale - 91) / 60) ** 2 < 1
+    letters[portrait] = 0
+    base[portrait] = [24, 39, 146]
+    cv2.circle(base, (128 * scale, 91 * scale), 5 * scale, (255, 255, 255), -1)
+    opacity = letters[:, :, None] / 255
+    raw = np.rint(base * (1 - opacity) + 255 * opacity).astype(np.uint8)
+    letter_cores = letters >= 192
+    neighbors = np.zeros_like(domain)
+    neighbors[12 * scale : 45 * scale, 221 * scale : 254 * scale] = True
+    result = restoration.restore_light_lettering_on_gradient(raw, domain, domain & letter_cores, neighbors, 27 * scale)
+    assert result is not None
+    ink, clean, foreground, _ = result
+    assert np.all(ink[letter_cores & ~neighbors])
+    assert np.any(neighbors & letter_cores)
+    assert not np.any(ink & neighbors)
+    assert np.all(foreground[portrait & ~neighbors])
+    np.testing.assert_array_equal(clean[portrait], raw[portrait])
+    np.testing.assert_array_equal(clean[~ink], raw[~ink])
+    assert np.abs(clean[ink].astype(int) - base[ink]).mean() < 1
+    background_only = base.copy()
+    background_only[portrait] = base[:, :1].repeat(width, axis=1)[portrait]
+    bare_letters = np.rint(background_only * (1 - opacity) + 255 * opacity).astype(np.uint8)
+    assert restoration.restore_light_lettering_on_gradient(bare_letters, domain, domain & letter_cores, neighbors, 27 * scale) is None
+
+
+def test_gradient_lettering_layout_keeps_merged_tracks_clear_of_foreground():
+    artwork = np.zeros((145, 240), bool)
+    artwork[32:, 58:121] = True
+    ink = np.zeros_like(artwork)
+    ink[16:28, 20:211] = True
+    ink[53:65, 130:211] = True
+    tracks = _gradient_lettering_tracks([[118, 14, 107, 23], [16, 13, 108, 23], [106, 48, 120, 25]], ink, artwork, 2)
+    assert len(tracks) == 2
+    left, top, width, height = tracks[0]
+    assert left >= 22 and left + width <= 209
+    assert left < 58 and left + width > 121
+    assert not artwork[top:top+height, left:left+width].any()
+    left, top, width, height = tracks[1]
+    assert left > 121 and left + width <= 209
+    assert not artwork[top:top+height, left:left+width].any()
+
+
+def test_flat_substrate_completion_recovers_outline_without_claiming_detached_art():
+    raw = np.full((170, 290, 3), (248, 250, 252), dtype=np.uint8)
+    domain = np.zeros(raw.shape[:2], dtype=bool)
+    domain[54:114, 26:252] = True
+    glyph = np.zeros_like(domain)
+    glyph[62:104, 42:46] = True
+    glyph[62:104, 92:96] = True
+    glyph[62:66, 42:96] = True
+    glyph[100:104, 42:96] = True
+    raw[glyph] = [18, 80, 165]
+    raw[75:86, 118:128] = [18, 80, 165]
+    raw[80:86, 267:] = [18, 80, 165]
+    observed = glyph.copy()
+    observed[:, 70:] = False
+    neighbors = np.zeros_like(domain)
+    result = restoration.recover_flat_substrate_ink(raw, domain, observed, neighbors)
+    assert result is not None
+    ink, substrate = result
+    np.testing.assert_array_equal(ink, glyph)
+    assert not np.any(ink & substrate)
+
+    neighbors[59:107, 74:101] = True
+    result = restoration.recover_flat_substrate_ink(raw, domain, observed, neighbors)
+    assert result is not None
+    assert not np.any(result[0] & neighbors)
 
 
 def test_noise_calibration_cannot_observe_hidden_pixels():
@@ -13,6 +117,41 @@ def test_noise_calibration_cannot_observe_hidden_pixels():
     changed=raw.copy()
     changed[~known]=rng.integers(0,256,(int((~known).sum()),3),dtype=np.uint8)
     assert np.array_equal(estimate_substrate_noise(raw,known),estimate_substrate_noise(changed,known))
+
+
+@pytest.mark.parametrize("period", [2.3, 5.0])
+def test_screened_sign_recovers_light_ink_inside_frame(period):
+    gray = np.full((230, 420), 245, dtype=np.uint8)
+    yy, xx = np.indices((116, 258))
+    wave = np.cos(2*np.pi*xx/period) + np.cos(2*np.pi*yy/period)
+    gray[55:171, 55:313] = np.where(wave > 0, 160, 205)
+    cv2.rectangle(gray, (53, 53), (315, 173), 26, 2)
+    original_screen = gray.copy()
+    glyph = np.zeros_like(gray)
+    cv2.putText(glyph, "ABCD", (68, 143), cv2.FONT_HERSHEY_SIMPLEX, 2.7, 1, 8)
+    gray[glyph > 0] = 255
+    line = [[62, 66], [304, 66], [304, 161], [62, 161]]
+    result = restoration.recover_screened_sign(cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB), line)
+    assert result is not None
+    _, (x, y, substrate, ink) = result
+    h, w = substrate.shape
+    assert np.all(substrate[ink])
+    assert np.count_nonzero(ink & (glyph[y:y+h, x:x+w] > 0)) >= 0.98 * int(glyph.sum())
+    assert not np.any(ink[:5]) and not np.any(ink[-5:])
+
+    raw = cv2.cvtColor(gray[y:y+h, x:x+w], cv2.COLOR_GRAY2RGB)
+    clean, path, _, _ = restoration.restore_clean_plate_roi(
+        raw, ink.astype(np.float32), substrate_mask=substrate, screened_surface=True
+    )
+    assert path == "fft_halftone_lattice"
+    np.testing.assert_array_equal(clean[~ink], raw[~ink])
+    expected = original_screen[y:y+h, x:x+w].astype(float)[ink]
+    flat_error = np.abs(expected - np.median(expected)).mean()
+    assert np.abs(clean[:, :, 0][ink] - expected).mean() < flat_error
+
+    gray[55:171, 55:313] = 185
+    gray[glyph > 0] = 255
+    assert restoration.recover_screened_sign(cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB), line) is None
 
 
 def test_visible_edge_error_rejects_a_lower_rgb_error_blurry_candidate(monkeypatch):
@@ -198,6 +337,24 @@ def test_paper_residue_audit_ignores_quarantined_pigment_as_substrate():
     assert count == observed.sum()
     np.testing.assert_array_equal(result[observed],np.tile([220,230,240],(observed.sum(),1)))
     np.testing.assert_array_equal(result[alpha==0],raw[alpha==0])
+
+
+def test_paper_residue_repair_does_not_reclaim_rejected_art():
+    color = np.array([245, 240, 235], dtype=np.uint8)
+    raw = np.broadcast_to(color, (32, 48, 3)).copy()
+    glyph = np.zeros(raw.shape[:2], dtype=bool)
+    glyph[10:22, 16:19] = True
+    artwork = np.zeros_like(glyph)
+    artwork[10:22, 19:22] = True
+    raw[glyph | artwork] = 0
+    paper = np.ones_like(glyph, dtype=np.uint8)
+    result, alpha, _, _, _ = restoration.repair_observed_paper_residue(
+        raw, raw, glyph.astype(float), glyph, paper,
+        source_domain=glyph | artwork, preserve_ink=artwork,
+    )
+    assert np.all(result[glyph] == color)
+    assert not np.any(alpha[artwork])
+    np.testing.assert_array_equal(result[artwork], raw[artwork])
 
 
 def test_smooth_shaded_enclosed_bubble_skips_learned_and_falls_back_cleanly(monkeypatch):

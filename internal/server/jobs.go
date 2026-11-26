@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -10,25 +11,49 @@ import (
 	"prism-t/internal/engine"
 )
 
+// JobUnitState captures the live per-page pipeline status inside a translation job.
+type JobUnitState struct {
+	Index     int    `json:"index"`
+	Filename  string `json:"filename"`
+	PageID    int64  `json:"page_id,omitempty"`
+	Stage     string `json:"stage"` // queued | downloading | analyzing | analyzed | translating | rendering | page_done | failed
+	UpdatedAt string `json:"updated_at"`
+	Error     string `json:"error,omitempty"`
+}
+
+// JobLogEntry records a timestamped observability event for a translation job.
+type JobLogEntry struct {
+	At       string `json:"at"`
+	Stage    string `json:"stage"`
+	Filename string `json:"filename,omitempty"`
+	Level    string `json:"level"` // info | ok | warn | err
+	Message  string `json:"message"`
+}
+
 // JobSnapshot describes the live or completed state of an asynchronous translation batch job.
 type JobSnapshot struct {
-	ID              string  `json:"id"`
-	Status          string  `json:"status"`
-	SourceKind      string  `json:"source_kind,omitempty"`
-	WorkTitle       string  `json:"work_title"`
-	ChapterTitle    string  `json:"chapter_title"`
-	WorkID          int64   `json:"work_id,omitempty"`
-	TotalUnits      int     `json:"total_units"`
-	DownloadedUnits int     `json:"downloaded_units,omitempty"`
-	CompletedUnits  int     `json:"completed_units"`
-	CurrentStage    string  `json:"current_stage"`
-	CurrentFile     string  `json:"current_file,omitempty"`
-	Message         string  `json:"message"`
-	PageIDs         []int64 `json:"page_ids,omitempty"`
-	Error           string  `json:"error,omitempty"`
-	StartedAt       string  `json:"started_at"`
-	UpdatedAt       string  `json:"updated_at"`
-	ElapsedMS       int64   `json:"elapsed_ms"`
+	ID              string         `json:"id"`
+	Version         uint64         `json:"version"`
+	Status          string         `json:"status"`
+	SourceKind      string         `json:"source_kind,omitempty"`
+	WorkTitle       string         `json:"work_title"`
+	ChapterTitle    string         `json:"chapter_title"`
+	WorkID          int64          `json:"work_id,omitempty"`
+	TotalUnits      int            `json:"total_units"`
+	DownloadedUnits int            `json:"downloaded_units,omitempty"`
+	CompletedUnits  int            `json:"completed_units"`
+	CurrentStage    string         `json:"current_stage"`
+	CurrentFile     string         `json:"current_file,omitempty"`
+	Message         string         `json:"message"`
+	PageIDs         []int64        `json:"page_ids,omitempty"`
+	Units           []JobUnitState `json:"units,omitempty"`
+	Logs            []JobLogEntry  `json:"logs,omitempty"`
+	AvgPageMS       int64          `json:"avg_page_ms,omitempty"`
+	EtaMS           int64          `json:"eta_ms,omitempty"`
+	Error           string         `json:"error,omitempty"`
+	StartedAt       string         `json:"started_at"`
+	UpdatedAt       string         `json:"updated_at"`
+	ElapsedMS       int64          `json:"elapsed_ms"`
 }
 
 type trackedJob struct {
@@ -38,15 +63,183 @@ type trackedJob struct {
 }
 
 type jobManager struct {
-	mu    sync.Mutex
-	seq   uint64
-	order []string
-	jobs  map[string]*trackedJob
+	mu      sync.Mutex
+	seq     uint64
+	version uint64
+	order   []string
+	jobs    map[string]*trackedJob
+	subs    map[uint64]chan []byte
+	subSeq  uint64
 }
 
 func newJobManager() *jobManager {
 	return &jobManager{
 		jobs: make(map[string]*trackedJob),
+		subs: make(map[uint64]chan []byte),
+	}
+}
+
+func (m *jobManager) Subscribe() (<-chan []byte, func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subSeq++
+	id := m.subSeq
+	ch := make(chan []byte, 16)
+	m.subs[id] = ch
+	if initial := m.marshalJobsPayloadLocked(); len(initial) > 0 {
+		ch <- initial
+	}
+	unsub := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if existing, ok := m.subs[id]; ok {
+			delete(m.subs, id)
+			close(existing)
+		}
+	}
+	return ch, unsub
+}
+
+func (m *jobManager) marshalJobsPayloadLocked() []byte {
+	list := m.listLocked()
+	var active *JobSnapshot
+	for i := range list {
+		if list[i].Status == "running" {
+			cp := list[i]
+			active = &cp
+			break
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"version": m.version,
+		"jobs":    list,
+		"active":  active,
+	})
+	if err != nil {
+		return nil
+	}
+	return payload
+}
+
+func (m *jobManager) broadcastLocked() {
+	if len(m.subs) == 0 {
+		return
+	}
+	payload := m.marshalJobsPayloadLocked()
+	if len(payload) == 0 {
+		return
+	}
+	for _, ch := range m.subs {
+		select {
+		case ch <- payload:
+		default:
+			// Drop oldest unread snapshot so slow clients always observe freshest state
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- payload:
+			default:
+			}
+		}
+	}
+}
+
+func appendJobLog(snap *JobSnapshot, now time.Time, stage, filename, level, msg string) {
+	if msg == "" {
+		return
+	}
+	entry := JobLogEntry{
+		At:       now.Format("15:04:05"),
+		Stage:    stage,
+		Filename: filename,
+		Level:    level,
+		Message:  msg,
+	}
+	if n := len(snap.Logs); n > 0 {
+		last := snap.Logs[n-1]
+		if last.Stage == entry.Stage && last.Filename == entry.Filename && last.Message == entry.Message {
+			return
+		}
+	}
+	snap.Logs = append(snap.Logs, entry)
+	const maxLogs = 80
+	if len(snap.Logs) > maxLogs {
+		snap.Logs = snap.Logs[len(snap.Logs)-maxLogs:]
+	}
+}
+
+func upsertUnitLocked(snap *JobSnapshot, now time.Time, idx int, filename, stage string, pageID int64, unitErr string) {
+	if idx < 0 {
+		return
+	}
+	nowStr := now.Format(time.RFC3339)
+	for i := range snap.Units {
+		if snap.Units[i].Index == idx {
+			if filename != "" {
+				snap.Units[i].Filename = filename
+			}
+			if stage != "" {
+				snap.Units[i].Stage = stage
+			}
+			if pageID > 0 {
+				snap.Units[i].PageID = pageID
+			}
+			if unitErr != "" {
+				snap.Units[i].Error = unitErr
+			}
+			snap.Units[i].UpdatedAt = nowStr
+			return
+		}
+	}
+	if filename == "" {
+		filename = fmt.Sprintf("page_%03d", idx+1)
+	}
+	if stage == "" {
+		stage = "queued"
+	}
+	snap.Units = append(snap.Units, JobUnitState{
+		Index:     idx,
+		Filename:  filename,
+		PageID:    pageID,
+		Stage:     stage,
+		UpdatedAt: nowStr,
+		Error:     unitErr,
+	})
+}
+
+func updateThroughputLocked(tj *trackedJob, now time.Time) {
+	elapsed := now.Sub(tj.started).Milliseconds()
+	tj.snap.ElapsedMS = elapsed
+	if tj.snap.CompletedUnits > 0 && elapsed > 0 {
+		avg := elapsed / int64(tj.snap.CompletedUnits)
+		tj.snap.AvgPageMS = avg
+		rem := tj.snap.TotalUnits - tj.snap.CompletedUnits
+		if rem > 0 {
+			tj.snap.EtaMS = avg * int64(rem)
+		} else {
+			tj.snap.EtaMS = 0
+		}
+	}
+}
+
+func stagePriority(stage string) int {
+	switch stage {
+	case "rendering":
+		return 5
+	case "translating":
+		return 4
+	case "page_done":
+		return 3
+	case "analyzed":
+		return 2
+	case "analyzing":
+		return 2
+	case "downloading", "preparing":
+		return 1
+	default:
+		return 0
 	}
 }
 
@@ -65,10 +258,12 @@ func (m *jobManager) Start(workTitle, chapterTitle string, totalUnits int, cance
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.seq++
+	m.version++
 	now := time.Now()
 	id := fmt.Sprintf("job_%d_%d", now.UnixMilli(), m.seq)
 	snap := JobSnapshot{
 		ID:           id,
+		Version:      m.version,
 		Status:       "running",
 		WorkTitle:    workTitle,
 		ChapterTitle: chapterTitle,
@@ -78,10 +273,43 @@ func (m *jobManager) Start(workTitle, chapterTitle string, totalUnits int, cance
 		StartedAt:    now.Format(time.RFC3339),
 		UpdatedAt:    now.Format(time.RFC3339),
 	}
+	appendJobLog(&snap, now, "queued", "", "info", snap.Message)
 	m.jobs[id] = &trackedJob{snap: snap, started: now, cancel: cancel}
 	m.order = append(m.order, id)
 	m.pruneLocked()
+	m.broadcastLocked()
 	return cloneJobSnapshot(snap)
+}
+
+func (m *jobManager) SeedUnits(id string, filenames []string) {
+	if len(filenames) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tj, ok := m.jobs[id]
+	if !ok {
+		return
+	}
+	now := time.Now()
+	nowStr := now.Format(time.RFC3339)
+	units := make([]JobUnitState, len(filenames))
+	for i, fn := range filenames {
+		units[i] = JobUnitState{
+			Index:     i,
+			Filename:  fn,
+			Stage:     "queued",
+			UpdatedAt: nowStr,
+		}
+	}
+	tj.snap.Units = units
+	if len(filenames) > tj.snap.TotalUnits {
+		tj.snap.TotalUnits = len(filenames)
+	}
+	m.version++
+	tj.snap.Version = m.version
+	tj.snap.UpdatedAt = nowStr
+	m.broadcastLocked()
 }
 
 func (m *jobManager) Update(id string, ev engine.TranslateProgressEvent) {
@@ -104,15 +332,33 @@ func (m *jobManager) Update(id string, ev engine.TranslateProgressEvent) {
 	if ev.CompletedUnits > tj.snap.CompletedUnits {
 		tj.snap.CompletedUnits = ev.CompletedUnits
 	}
+	if ev.Filename != "" || ev.Stage == "page_done" || ev.Stage == "analyzing" || ev.Stage == "analyzed" || ev.Stage == "translating" || ev.Stage == "rendering" {
+		upsertUnitLocked(&tj.snap, now, ev.UnitIndex, ev.Filename, ev.Stage, ev.PageID, "")
+	}
+
+	// Avoid letting a background parallel worker overwrite a higher-priority foreground causal stage
+	// with a misleading older/background status unless no foreground unit is currently active.
+	hasForegroundActive := false
+	for _, u := range tj.snap.Units {
+		if u.Stage == "translating" || u.Stage == "rendering" {
+			hasForegroundActive = true
+			break
+		}
+	}
 	if ev.Stage != "" {
-		tj.snap.CurrentStage = ev.Stage
-	}
-	if ev.Filename != "" {
-		tj.snap.CurrentFile = ev.Filename
-	}
-	if ev.Message != "" {
+		if !hasForegroundActive || stagePriority(ev.Stage) >= stagePriority(tj.snap.CurrentStage) || ev.Stage == "page_done" {
+			tj.snap.CurrentStage = ev.Stage
+			if ev.Filename != "" {
+				tj.snap.CurrentFile = ev.Filename
+			}
+			if ev.Message != "" {
+				tj.snap.Message = ev.Message
+			}
+		}
+	} else if ev.Message != "" {
 		tj.snap.Message = ev.Message
 	}
+
 	if ev.PageID > 0 {
 		seen := false
 		for _, pid := range tj.snap.PageIDs {
@@ -125,8 +371,38 @@ func (m *jobManager) Update(id string, ev engine.TranslateProgressEvent) {
 			tj.snap.PageIDs = append(tj.snap.PageIDs, ev.PageID)
 		}
 	}
+
+	logLevel := "info"
+	if ev.Stage == "page_done" {
+		logLevel = "ok"
+	}
+	appendJobLog(&tj.snap, now, ev.Stage, ev.Filename, logLevel, ev.Message)
+	m.version++
+	tj.snap.Version = m.version
 	tj.snap.UpdatedAt = now.Format(time.RFC3339)
-	tj.snap.ElapsedMS = now.Sub(tj.started).Milliseconds()
+	updateThroughputLocked(tj, now)
+	m.broadcastLocked()
+}
+
+func (m *jobManager) RecordUnitError(id string, index int, filename string, pageErr error) {
+	if pageErr == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tj, ok := m.jobs[id]
+	if !ok {
+		return
+	}
+	now := time.Now()
+	msg := pageErr.Error()
+	upsertUnitLocked(&tj.snap, now, index, filename, "failed", 0, msg)
+	appendJobLog(&tj.snap, now, "failed", filename, "err", fmt.Sprintf("页面失败 (%s): %s", filename, msg))
+	m.version++
+	tj.snap.Version = m.version
+	tj.snap.UpdatedAt = now.Format(time.RFC3339)
+	updateThroughputLocked(tj, now)
+	m.broadcastLocked()
 }
 
 func (m *jobManager) SetSourceKind(id, kind string) {
@@ -134,6 +410,9 @@ func (m *jobManager) SetSourceKind(id, kind string) {
 	defer m.mu.Unlock()
 	if tj, ok := m.jobs[id]; ok {
 		tj.snap.SourceKind = kind
+		m.version++
+		tj.snap.Version = m.version
+		m.broadcastLocked()
 	}
 }
 
@@ -144,6 +423,7 @@ func (m *jobManager) MarkDownloaded(id string, downloaded, total int, filename s
 	if !ok || tj.snap.Status != "running" {
 		return
 	}
+	now := time.Now()
 	if total > tj.snap.TotalUnits {
 		tj.snap.TotalUnits = total
 	}
@@ -153,10 +433,13 @@ func (m *jobManager) MarkDownloaded(id string, downloaded, total int, filename s
 	if tj.snap.CurrentStage == "queued" || tj.snap.CurrentStage == "downloading" {
 		tj.snap.CurrentStage = "downloading"
 		tj.snap.CurrentFile = filename
-		tj.snap.Message = fmt.Sprintf("正在边下载边翻译：已下载 %d/%d，已译完 %d/%d", tj.snap.DownloadedUnits, tj.snap.TotalUnits, tj.snap.CompletedUnits, tj.snap.TotalUnits)
+		tj.snap.Message = fmt.Sprintf("已下载 %d/%d · 已译完 %d/%d", tj.snap.DownloadedUnits, tj.snap.TotalUnits, tj.snap.CompletedUnits, tj.snap.TotalUnits)
 	}
-	tj.snap.UpdatedAt = time.Now().Format(time.RFC3339)
-	tj.snap.ElapsedMS = time.Since(tj.started).Milliseconds()
+	m.version++
+	tj.snap.Version = m.version
+	tj.snap.UpdatedAt = now.Format(time.RFC3339)
+	updateThroughputLocked(tj, now)
+	m.broadcastLocked()
 }
 
 func (m *jobManager) Finish(id string, workID int64, pageIDs []int64, runErr error) {
@@ -180,20 +463,34 @@ func (m *jobManager) Finish(id string, workID int64, pageIDs []int64, runErr err
 		tj.snap.Status = "completed"
 		tj.snap.CurrentStage = "done"
 		tj.snap.Error = ""
+		tj.snap.EtaMS = 0
 		tj.snap.Message = fmt.Sprintf("全部 %d 页处理完成", len(tj.snap.PageIDs))
+		for i := range tj.snap.Units {
+			if tj.snap.Units[i].Stage != "failed" {
+				tj.snap.Units[i].Stage = "page_done"
+			}
+		}
+		appendJobLog(&tj.snap, now, "done", "", "ok", tj.snap.Message)
 	case errors.Is(runErr, context.Canceled):
 		tj.snap.Status = "canceled"
 		tj.snap.CurrentStage = "canceled"
 		tj.snap.Error = runErr.Error()
+		tj.snap.EtaMS = 0
 		tj.snap.Message = "任务已中止"
+		appendJobLog(&tj.snap, now, "canceled", "", "warn", tj.snap.Message)
 	default:
 		tj.snap.Status = "failed"
 		tj.snap.CurrentStage = "failed"
 		tj.snap.Error = runErr.Error()
+		tj.snap.EtaMS = 0
 		tj.snap.Message = runErr.Error()
+		appendJobLog(&tj.snap, now, "failed", tj.snap.CurrentFile, "err", runErr.Error())
 	}
+	m.version++
+	tj.snap.Version = m.version
 	tj.snap.UpdatedAt = now.Format(time.RFC3339)
 	tj.snap.ElapsedMS = now.Sub(tj.started).Milliseconds()
+	m.broadcastLocked()
 }
 
 func (m *jobManager) Cancel(id string) (JobSnapshot, bool) {
@@ -204,9 +501,14 @@ func (m *jobManager) Cancel(id string) (JobSnapshot, bool) {
 		return JobSnapshot{}, false
 	}
 	if tj.snap.Status == "running" && tj.cancel != nil {
+		now := time.Now()
 		tj.snap.Message = "正在中止任务..."
-		tj.snap.UpdatedAt = time.Now().Format(time.RFC3339)
+		tj.snap.UpdatedAt = now.Format(time.RFC3339)
+		appendJobLog(&tj.snap, now, "canceling", "", "warn", "用户请求中止任务")
+		m.version++
+		tj.snap.Version = m.version
 		tj.cancel()
+		m.broadcastLocked()
 	}
 	return cloneJobSnapshot(tj.snap), true
 }
@@ -225,9 +527,7 @@ func (m *jobManager) Get(id string) (JobSnapshot, bool) {
 	return snap, true
 }
 
-func (m *jobManager) List() []JobSnapshot {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *jobManager) listLocked() []JobSnapshot {
 	out := make([]JobSnapshot, 0, min(20, len(m.order)))
 	for i := len(m.order) - 1; i >= 0 && len(out) < 20; i-- {
 		if tj, ok := m.jobs[m.order[i]]; ok {
@@ -239,6 +539,12 @@ func (m *jobManager) List() []JobSnapshot {
 		}
 	}
 	return out
+}
+
+func (m *jobManager) List() []JobSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listLocked()
 }
 
 func (m *jobManager) pruneLocked() {
@@ -257,6 +563,12 @@ func cloneJobSnapshot(in JobSnapshot) JobSnapshot {
 	out := in
 	if in.PageIDs != nil {
 		out.PageIDs = append([]int64(nil), in.PageIDs...)
+	}
+	if in.Units != nil {
+		out.Units = append([]JobUnitState(nil), in.Units...)
+	}
+	if in.Logs != nil {
+		out.Logs = append([]JobLogEntry(nil), in.Logs...)
 	}
 	return out
 }

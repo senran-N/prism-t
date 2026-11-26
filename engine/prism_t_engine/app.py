@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from typing import Literal
 from fastapi import FastAPI, HTTPException
 from . import __version__
 from .models import warmup_models
@@ -15,7 +16,7 @@ from .preprocess import detect_seam_split_need
 from .ocr_tps import get_ocr_runtime_status
 from .codec import decode_image_b64
 from .schemas import (
-    AnalyzeRequest,
+    AnalyzeOperationRequest,
     AnalyzeResponse,
     DetectLayoutResponse,
     RenderRequest,
@@ -31,7 +32,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Prism-T Engine", version=__version__, lifespan=_lifespan)
+app = FastAPI(title="Prism-T Engine", version=__version__, lifespan=_lifespan, openapi_url=None)
 
 
 class SeamCheckRequest(BaseModel):
@@ -51,6 +52,7 @@ def health() -> dict:
     return {
         "status": "ok",
         "version": __version__,
+        "staged_analyze": True,
         "device": ocr_status["requested_device"],
         "hardware": hardware_status(),
         "ocr": ocr_status,
@@ -59,21 +61,19 @@ def health() -> dict:
     }
 
 
-@app.post("/v1/detect_layout", response_model=DetectLayoutResponse)
-def detect_layout_endpoint(req: AnalyzeRequest) -> DetectLayoutResponse:
-    return detect_page_layout(req)
-
-
-@app.post("/v1/restore_page", response_model=AnalyzeResponse)
-def restore_page_endpoint(req: RestoreRequest) -> AnalyzeResponse:
-    try:
-        return restore_page_from_layout(req)
-    except LayoutTokenExpiredError as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
-
-
-@app.post("/v1/analyze", response_model=AnalyzeResponse)
-def analyze_endpoint(req: AnalyzeRequest) -> AnalyzeResponse:
+@app.post("/v1/analyze", response_model=AnalyzeResponse | DetectLayoutResponse)
+def analyze_endpoint(
+    req: AnalyzeOperationRequest, stage: Literal["full", "layout", "restore"] = "full"
+) -> AnalyzeResponse | DetectLayoutResponse:
+    if stage == "restore":
+        try:
+            return restore_page_from_layout(RestoreRequest.model_validate(req.model_dump(exclude_unset=True)))
+        except LayoutTokenExpiredError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+    if not req.image_png_b64:
+        raise HTTPException(status_code=422, detail="image_png_b64 is required")
+    if stage == "layout":
+        return detect_page_layout(req)
     return analyze_and_restore_page(req)
 
 

@@ -34,6 +34,226 @@ def _rapid_recognize(ocr, bgr):
         return ocr(bgr)
 
 
+def _dark_horizontal_separator(
+    gray: np.ndarray, upper: tuple[float, float, float, float], lower: tuple[float, float, float, float],
+) -> bool:
+    if upper[1] > lower[1]:
+        upper, lower = lower, upper
+    x0, x1 = int(np.ceil(max(upper[0], lower[0]))), int(np.floor(min(upper[2], lower[2])))
+    top, bottom = int(np.ceil(upper[3])), int(np.floor(lower[1]))
+    if x1 <= x0 or bottom <= top:
+        return False
+    a = gray[max(0, int(np.ceil(upper[1]))):top, max(0, x0):x1]
+    b = gray[bottom:int(np.floor(lower[3])), max(0, x0):x1]
+    gap = gray[top:bottom, max(0, x0):x1]
+    if not (a.size and b.size and gap.size):
+        return False
+    # Compare an entire dark row through the shared span with actual ink and
+    # scanner noise on both sides. A stray glyph or noisy sample cannot bridge it.
+    side_ink = min(float(np.quantile(a, .25)), float(np.quantile(b, .25)))
+    noise = max(estimate_noise_sigma(a), estimate_noise_sigma(b), 1 / np.sqrt(12))
+    cutoff = side_ink - noise * np.sqrt(2 * np.log(gap.size))
+    return bool(np.min(np.quantile(gap, .75, axis=1)) < cutoff)
+
+
+def _text_polygon_probabilities(probability: np.ndarray, polygon: np.ndarray) -> np.ndarray:
+    height, width = probability.shape
+    vertices = np.rint(polygon).astype(np.int32)
+    x, y, w, h = cv2.boundingRect(vertices)
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(width, x + w), min(height, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return np.empty(0, dtype=probability.dtype)
+    support = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.fillPoly(support, [vertices - np.array([x0, y0], dtype=np.int32)], 1)
+    return probability[y0:y1, x0:x1][support > 0]
+
+
+def _separate_ink_at_slanted_outline(
+    gray: np.ndarray, component: np.ndarray, observed: np.ndarray, radius: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Separate observed ink from a dark outline corroborated beyond the ink."""
+    yy, xx = np.nonzero(component & observed)
+    if len(xx) <= np.pi * radius**2 or min(np.ptp(xx), np.ptp(yy)) <= 2 * radius:
+        return None
+    span = np.ptp(yy)
+    left = max(0, int(xx.min() - span))
+    top = max(0, int(yy.min() - np.ptp(xx)))
+    right = min(gray.shape[1], int(xx.max() + span + 1))
+    bottom = min(gray.shape[0], int(yy.max() + np.ptp(xx) + 1))
+    local = np.s_[top:bottom, left:right]
+    ink = component[local]
+    seed = observed[local] & ink
+    lines, widths, _, _ = cv2.createLineSegmentDetector().detect(gray[local])
+    if lines is None:
+        return None
+    y_grid, x_grid = np.indices(ink.shape)
+    best_run = float(span)
+    best = None
+    for (x, y, u, v), width in zip(lines.reshape(-1, 4), widths.ravel()):
+        dx, dy = u-x, v-y
+        length = np.hypot(dx, dy)
+        if length <= np.ptp(xx)/2 or abs(dy) <= abs(dx)/2 or abs(dx) <= length/np.sqrt(12):
+            continue
+        signed = ((x_grid-x)*dy - (y_grid-y)*dx) / length
+        clearance = max(radius, width/2)
+        side = 1 if np.median(signed[seed]) > 0 else -1
+        if np.mean(side * signed[seed] > clearance) <= .75:
+            continue
+        band = ink & (abs(signed) <= clearance)
+        if np.count_nonzero(band & ~seed) <= np.count_nonzero(band & seed):
+            continue
+        projected = ((x_grid[band]-x)*dx + (y_grid[band]-y)*dy) / length
+        positions = np.unique(np.rint(projected))
+        if not len(positions):
+            continue
+        runs = np.split(positions, np.flatnonzero(np.diff(positions) > clearance)+1)
+        run = max(map(len, runs))
+        if run > best_run:
+            best_run = run
+            best = (side * signed, clearance)
+    if best is None:
+        return None
+    toward_ink, clearance = best
+    # Restrict reassignment to the source group beside the confirmed outline.
+    # The rest of the connected component can belong to the drawing.
+    allowed = (
+        (x_grid+left >= xx.min() - np.ptp(xx)) & (x_grid+left <= xx.max() + radius)
+        & (y_grid+top >= yy.min() - 2 * radius) & (y_grid+top <= yy.max() + radius)
+    )
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (ink & allowed & (toward_ink > clearance)).astype(np.uint8), connectivity=8,
+    )
+    votes = np.bincount(labels[seed], minlength=count)
+    keep = (votes > np.pi * radius**2) & (votes > stats[:, cv2.CC_STAT_AREA]/3)
+    keep[0] = False
+    if not keep.any():
+        return None
+    additions = np.zeros_like(component)
+    protection = np.zeros_like(component)
+    additions[local] = keep[labels]
+    protection[local] = abs(toward_ink) <= clearance
+    return additions, protection
+
+
+def _recover_detached_ink(
+    gray: np.ndarray, probability: np.ndarray, polygon: np.ndarray,
+    window: tuple[int, int, int, int], evidence_floor: float,
+) -> tuple[np.ndarray, tuple[int, int, np.ndarray, np.ndarray]] | None:
+    """Recover a compact writing candidate on the other side of a measured rule."""
+    left, top, right, bottom = window
+    scores = probability[top:bottom, left:right]
+    substrate = gray[top:bottom, left:right]
+    polygon = np.asarray(polygon, np.float32)
+    observed = cv2.fillConvexPoly(
+        np.zeros(scores.shape, np.uint8), np.rint(polygon - [left, top]).astype(np.int32), 1,
+    ).astype(bool)
+    seeds = observed & (scores >= evidence_floor)
+    background = ~observed & (scores < evidence_floor)
+    if not seeds.any() or not background.any():
+        return None
+    intensity = substrate[observed]
+    ink_cut, _ = otsu_threshold_and_eta(intensity)
+    ink = substrate <= np.ceil(ink_cut)
+    sigma = max(estimate_noise_sigma(substrate), 1 / np.sqrt(12))
+    excursion = sigma * np.sqrt(2 * np.log(substrate.size))
+    if np.quantile(substrate[background], .25) - np.quantile(substrate[seeds], .75) <= excursion:
+        return None
+    if np.mean(ink[seeds]) <= .5 or np.mean(ink[background]) >= .5:
+        return None
+    prob_cut, _ = otsu_threshold_and_eta(scores)
+    support = (scores > prob_cut) & ink
+    core = support & seeds
+    if not core.any():
+        return None
+    radius = float(np.quantile(distance_transform_edt(support)[core], .75))
+    rows = np.flatnonzero(support.any(axis=1))
+    # A compact continuation can be less confidently segmented. Admit actual
+    # dark strokes in neighboring rows within the measured stroke-scale gap.
+    segments = np.split(rows, np.flatnonzero(np.diff(rows) > 2 * max(1, radius)) + 1)
+    anchored = [part for part in segments if core[part].any()]
+    first, last = int(anchored[0][0]), int(anchored[-1][-1])
+    _, _, full_width, full_height = cv2.boundingRect(polygon)
+    selected = np.zeros_like(support)
+    for part in segments:
+        gap = max(first-int(part[-1]), int(part[0])-last, 0)
+        if gap <= min(full_width, full_height) and len(part) >= radius:
+            selected[part] = support[part]
+    # Reclaim thick connected pen strokes whose left or right tip was
+    # truncated by segmentation. Long rules crossing the whole candidate
+    # height form a fence and must remain outside the writable connected ink.
+    reach = min(full_width, full_height)
+    x0, x1 = max(0, left-reach), min(gray.shape[1], right+reach)
+    expanded = gray[top:bottom, x0:x1]
+    dark = expanded <= np.ceil(ink_cut)
+    observed_ink = np.zeros_like(dark)
+    observed_ink[:, left-x0:right-x0] = selected
+    if not observed_ink.any():
+        return None
+    runs = np.flatnonzero(observed_ink.any(axis=1))
+    height = int(np.ptp(runs)) + 1
+    vertically_continuous = cv2.morphologyEx(
+        dark.astype(np.uint8), cv2.MORPH_OPEN, np.ones((height, 1), np.uint8),
+    ) > 0
+    fence = vertically_continuous.any(axis=0)
+    x_positions = np.flatnonzero(observed_ink.any(axis=0))
+    left_fence = np.flatnonzero(fence[:x_positions[0]])
+    right_fence = np.flatnonzero(fence[x_positions[-1]+1:])
+    if len(left_fence):
+        dark[:, :int(left_fence[-1])+1] = False
+    if len(right_fence):
+        dark[:, x_positions[-1]+1+int(right_fence[0]):] = False
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    votes = np.bincount(labels[observed_ink], minlength=count)
+    accepted = votes > stats[:, cv2.CC_STAT_AREA] / 2
+    accepted[0] = False
+    expanded_ink = observed_ink | accepted[labels]
+    outline = np.zeros_like(dark)
+    for index in np.flatnonzero((votes > np.pi * radius**2) & ~accepted):
+        if index == 0:
+            continue
+        separated = _separate_ink_at_slanted_outline(expanded, labels == index, observed_ink, radius)
+        if separated is not None:
+            owned, protected = separated
+            expanded_ink |= owned
+            outline |= protected
+    expanded_ink &= ~outline
+    # Include antialiasing contiguous with the measured dark ink while
+    # leaving flat paper and unclaimed structures out of the mask.
+    paper_level = np.quantile(substrate[background], .75)
+    fringe = (distance_transform_edt(~expanded_ink) <= max(1, radius / 2))
+    fringe &= (expanded > ink_cut) & (expanded < paper_level - excursion)
+    expanded_ink |= fringe & ~outline
+    if len(left_fence):
+        expanded_ink[:, :int(left_fence[-1])+1] = False
+    if len(right_fence):
+        expanded_ink[:, x_positions[-1]+1+int(right_fence[0]):] = False
+    ys, xs = np.nonzero(expanded_ink)
+    if not len(xs) or np.ptp(xs) == 0 or np.ptp(ys) == 0:
+        return None
+    hull = cv2.convexHull(np.column_stack((xs+x0, ys+top)).astype(np.float32))[:, 0, :]
+    return hull, (x0, top, expanded_ink, outline)
+
+
+def _detached_source_bands(ink: np.ndarray, x: int, y: int) -> list[list[int]]:
+    """Expose independently bounded runs within one vertical sound effect."""
+    rows = np.flatnonzero(ink.any(axis=1))
+    if len(rows) < 2:
+        return []
+    radius = float(np.quantile(distance_transform_edt(ink > 0)[ink > 0], .75))
+    breaks = np.flatnonzero(np.diff(rows) - 1 >= radius)
+    if not len(breaks):
+        return []
+    boxes = []
+    for band in np.split(rows, breaks+1):
+        yy, xx = np.nonzero(ink[band])
+        if len(xx) <= np.pi * radius**2 or len(band) <= 2 * radius:
+            return []
+        left, top = int(xx.min()), int(band[yy].min())
+        boxes.append([x+left, y+top, int(np.ptp(xx))+1, int(np.ptp(band[yy]))+1])
+    return boxes
+
+
 def fuse_text_line_geometry(primary: list[np.ndarray], independent: list[np.ndarray],
                             probability: np.ndarray | None = None) -> list[np.ndarray]:
     """Refine merged paragraphs reciprocally before joining matched extents.
@@ -79,10 +299,41 @@ def fuse_text_line_geometry(primary: list[np.ndarray], independent: list[np.ndar
             tracks.append(((lo+hi)/2,(hi-lo)/2))
         return any(abs(a-b)>max(ra,rb) for i,(a,ra) in enumerate(tracks) for b,rb in tracks[i+1:])
 
+    def cuts_perpendicular_tracks(q, others):
+        """Reject a cross-cutting box whose long axis slices perpendicularly across >=2 distinct tracks."""
+        corners_q = cv2.boxPoints(cv2.minAreaRect(q))
+        edges_q = np.roll(corners_q, -1, axis=0) - corners_q
+        lens_q = np.linalg.norm(edges_q, axis=1)
+        max_q, min_q = float(np.max(lens_q)), float(np.min(lens_q))
+        if max_q < 1.35 * max(min_q, 1.0):
+            return False
+        axis_q = edges_q[int(np.argmax(lens_q))] / max(max_q, 1e-6)
+        area_q = max(float(cv2.contourArea(q)), 1.0)
+        perp_hits = 0
+        perp_overlap = 0.0
+        for p in others:
+            corners_p = cv2.boxPoints(cv2.minAreaRect(p))
+            edges_p = np.roll(corners_p, -1, axis=0) - corners_p
+            lens_p = np.linalg.norm(edges_p, axis=1)
+            max_p, min_p = float(np.max(lens_p)), float(np.min(lens_p))
+            if max_p < 1.35 * max(min_p, 1.0):
+                continue
+            axis_p = edges_p[int(np.argmax(lens_p))] / max(max_p, 1e-6)
+            if abs(float(axis_q @ axis_p)) > 0.35:
+                continue
+            ov, _ = cv2.intersectConvexConvex(q, p)
+            if ov > 0.0:
+                perp_hits += 1
+                perp_overlap += float(ov)
+        return perp_hits >= 2 and (perp_overlap / area_q) >= 0.30
+
     primary_hits=match(primary,independent)
     independent_hits=match(independent,primary)
     fine_primary=[p for p,hits in zip(primary,primary_hits) if not merges_tracks(p,independent,hits)]
-    fine_independent=[q for q,hits in zip(independent,independent_hits) if not merges_tracks(q,primary,hits)]
+    fine_independent=[
+        q for q,hits in zip(independent,independent_hits)
+        if not merges_tracks(q,primary,hits) and not cuts_perpendicular_tracks(q,fine_primary)
+    ]
     matches = match(fine_primary,fine_independent)
     fused = []
     for j,q in enumerate(fine_independent):
@@ -169,6 +420,146 @@ def split_disconnected_text_tracks(polygons: list[np.ndarray], probability: np.n
             result.append(np.array([origin+along*start,origin+along*end,
                 origin+along*end+cross*(right-left),origin+along*start+cross*(right-left)],np.float32))
     return result
+
+
+def complete_fragmented_vertical_tracks(
+    polygons: list[np.ndarray], probability: np.ndarray,
+    detector_anchors: dict[int, np.ndarray] | None = None,
+    *, gray: np.ndarray | None = None,
+    detached_windows: list[tuple[int, int, int, int]] | None = None,
+) -> list[np.ndarray]:
+    """Recover continuations that have glyph evidence but no detector line box."""
+    cut, _ = otsu_threshold_and_eta(probability)
+    support = probability > cut
+    page_h, page_w = support.shape
+    rectangles = [cv2.boundingRect(np.rint(polygon).astype(np.int32)) for polygon in polygons]
+    long_widths = [w for _, _, w, h in rectangles if h > 2 * w and w > 1]
+    if not long_widths:
+        return polygons
+    typical_width = float(np.median(long_widths))
+    candidates = []
+    for index, (x, y, w, h) in enumerate(rectangles):
+        polygon = polygons[index]
+        polygon = np.asarray(polygon, dtype=np.float32)
+        if h <= 2 * w or w <= typical_width / 2:
+            continue
+        left, right = max(x, 0), min(x + w, page_w)
+        top, bottom = max(y, 0), min(y + h, page_h)
+        if left >= right or top >= bottom:
+            continue
+        # Use only upright tracks. An AABB would claim the art along a
+        # diagonal line's sides once it is extended beyond the detector.
+        if cv2.contourArea(polygon) < w * h / 2:
+            continue
+        ink_rows = support[:, left:right].sum(axis=1)
+        anchored = ink_rows[top:bottom]
+        visible = anchored[anchored > 0]
+        if not visible.size:
+            continue
+        row_cut, _ = otsu_threshold_and_eta(ink_rows)
+        floor = max(1.0, min(row_cut, float(np.quantile(visible, 0.25))))
+        transitions = np.diff(np.r_[False, ink_rows >= floor, False].astype(np.int8))
+        starts = np.flatnonzero(transitions == 1)
+        ends = np.flatnonzero(transitions == -1)
+        inside_gaps = starts[1:] - ends[:-1]
+        inside_gaps = inside_gaps[(ends[:-1] >= top) & (starts[1:] <= bottom)]
+        if inside_gaps.size > 1:
+            q1, q3 = np.quantile(inside_gaps, [0.25, 0.75])
+            max_gap = max(w, q3 + 1.5 * (q3 - q1))
+        else:
+            max_gap = w
+        breaks = starts[1:] - ends[:-1] > max_gap
+        rule_gaps = []
+        if gray is not None:
+            before = np.flatnonzero(breaks & (starts[1:] <= top))
+            after = np.flatnonzero(breaks & (ends[:-1] >= bottom))
+            first = int(before[-1]) + 1 if len(before) else 0
+            last = int(after[0]) if len(after) else len(breaks)
+            # Calibrate contrast from the connected sequence on each side.
+            # A single partly black glyph is an unstable reference for a rule.
+            for idx in range(first, last):
+                gap_top, gap_bottom = ends[idx], starts[idx+1]
+                if breaks[idx] or (gap_top >= top and gap_bottom <= bottom):
+                    continue
+                upper = (left, starts[first], right, gap_top)
+                lower = (left, gap_bottom, right, ends[last])
+                breaks[idx] = _dark_horizontal_separator(gray, upper, lower)
+                if breaks[idx]:
+                    rule_gaps.append(idx)
+        if detached_windows is not None:
+            bounds = np.flatnonzero(breaks)
+            for idx in rule_gaps:
+                i = int(np.searchsorted(bounds, idx))
+                prev = int(bounds[i-1])+1 if i else 0
+                nxt = int(bounds[i+1]) if i+1 < len(bounds) else len(ends)-1
+                a, b = starts[prev], ends[idx]
+                c, d = starts[idx+1], ends[nxt]
+                if b > top and a < bottom <= c:
+                    detached_windows.append((max(0, left-w), int(c), min(page_w, right+w), min(page_h, int(d)+w)))
+                elif b <= top < d and c < bottom:
+                    detached_windows.append((max(0, left-w), max(0, int(a)-w), min(page_w, right+w), int(b)))
+        segments = zip(starts[np.r_[True, breaks]], ends[np.r_[breaks, True]])
+        for start, end in segments:
+            shared = min(end, bottom) - max(start, top)
+            if shared <= 0:
+                continue
+            start, end = min(start, top), max(end, bottom)
+            if end - start - (bottom - top) <= w:
+                continue
+            recovered = np.array([[left, start], [right - 1, start],
+                                  [right - 1, end - 1], [left, end - 1]], dtype=np.float32)
+            candidates.append((end - start, index, recovered))
+
+    replacements = {}
+    absorbed = set()
+    for _, index, box in sorted(candidates, key=lambda candidate: (-candidate[0], -cv2.contourArea(candidate[2]))):
+        if index in absorbed or index in replacements:
+            continue
+        # Fully covered detector fragments belong to the completed track.
+        # A neighbor crossing the track retains its own ownership.
+        superseded = []
+        observed_extents = [box]
+        blocked = False
+        for other_index, other in enumerate(polygons):
+            if other_index == index or other_index in absorbed:
+                continue
+            other = replacements.get(other_index, other)
+            other = np.asarray(other, dtype=np.float32)
+            area = cv2.contourArea(other)
+            if area == 0.0:
+                continue
+            overlap, _ = cv2.intersectConvexConvex(box, other)
+            if overlap <= area / 2:
+                continue
+            if other_index in replacements:
+                blocked = True
+                break
+            x, y, w, h = rectangles[other_index]
+            x0, x1, y0, y1 = max(0, x), min(page_w, x+w), max(0, y), min(page_h, y+h)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            footprint = cv2.fillPoly(np.zeros((y1-y0, x1-x0), np.uint8),
+                                    [np.rint(other-[x0, y0]).astype(np.int32)], 1) > 0
+            footprint &= support[y0:y1, x0:x1]
+            yy, xx = np.nonzero(footprint)
+            if not yy.size:
+                continue
+            inside = ((xx+x0 >= box[0, 0]) & (xx+x0 <= box[1, 0])
+                      & (yy+y0 >= box[0, 1]) & (yy+y0 <= box[2, 1]))
+            centered = box[0, 0] <= np.median(xx+x0) <= box[1, 0]
+            if (centered and np.mean(inside) >= 0.90) or overlap >= area - cv2.arcLength(other, True):
+                superseded.append(other_index)
+                observed_extents.append(np.column_stack((xx+x0, yy+y0)))
+        if not blocked:
+            pixels = np.vstack(observed_extents)
+            left, top = pixels.min(axis=0)
+            right, bottom = pixels.max(axis=0)
+            completed = np.array([[left, top], [right, top], [right, bottom], [left, bottom]], np.float32)
+            replacements[index] = completed
+            if detector_anchors is not None:
+                detector_anchors[id(completed)] = polygons[index]
+            absorbed.update(superseded)
+    return [replacements.get(i, p) for i, p in enumerate(polygons) if i not in absorbed]
 
 
 def observed_line_is_vertical(polygons: list[np.ndarray], default_vertical: bool) -> bool:
@@ -293,13 +684,18 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
             measured &= ink
             anchor = measured & source & interior
             anchor_distance = distance_transform_edt(~anchor) if anchor.any() else None
-            count, components = cv2.connectedComponents(ink.astype(np.uint8), connectivity=8)
+            count, components, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
             for component in range(1,count):
-                hit = components==component
-                if not np.any(hit & ((t<lo)|(t>hi))):
+                x, y, w, h, _ = stats[component]
+                # Keep a background sample where one exists so a local EDT
+                # measures the same edge distance as the full track canvas.
+                area = np.s_[max(0,y-1):y+h+1, max(0,x-1):x+w+1]
+                hit = components[area] == component
+                component_t = t[area][hit]
+                if component_t.min() >= lo and component_t.max() <= hi:
                     continue
-                component_t, component_c = t[hit], c[hit]
-                crosses_end = np.any(hit & measured & interior)
+                component_c = c[area][hit]
+                crosses_end = np.any(hit & measured[area] & interior[area])
                 # A clipped bracket can be wholly detached from the last dot
                 # or letter. Require the whole component beyond one endpoint,
                 # within a measured radius of that plane and one observed
@@ -307,12 +703,12 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
                 # A boundary-touching
                 # artwork corner does not satisfy this detached-mark contract.
                 detached_end = (anchor_distance is not None and
-                    not np.any(hit & wide_parent) and
+                    not np.any(hit & wide_parent[area]) and
                     ((component_t.max()<lo+along_pixel and lo-component_t.max()<=upper_radius)
                      or (component_t.min()>hi-along_pixel and component_t.min()-hi<=upper_radius))
                     and component_c.min()>=left-cross_pixel
                     and component_c.max()<=right+cross_pixel
-                    and np.min(anchor_distance[hit])<=em)
+                    and np.min(anchor_distance[area][hit])<=em)
                 if not crosses_end and not detached_end:
                     continue
                 # Reject broad artwork and structures continuing beyond the
@@ -321,7 +717,7 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
                     or component_c.min()<=left-em/2+cross_pixel or component_c.max()>=right+em/2-cross_pixel
                     or np.quantile(distance_transform_edt(hit)[hit],.75)>upper_radius):
                     continue
-                extensions.append(xy[hit])
+                extensions.append(xy[area][hit])
         if extensions:
             points = np.vstack([np.asarray(track)]+extensions)
             # Preserve the original axes and cross extent; adding an endpoint
@@ -345,7 +741,7 @@ def observed_background_contrast(rgb: np.ndarray, known: np.ndarray) -> np.ndarr
     background = solve_laplace_dirichlet_fast(rgb,~known)
     sigma = estimate_substrate_noise(rgb,known)
     return np.sqrt(substrate_squared_distance(rgb,background,sigma))
-from .models import create_ort_session, inference_threads, resolve_ort_providers
+from .models import create_ort_session, inference_threads, resolve_ort_providers, run_ort_on_pinned_thread
 
 _ocr_diagnostics: dict[str, object] = {
     "rapidocr_loaded": False,
@@ -385,7 +781,7 @@ def get_ocr_runtime_status() -> dict[str, object]:
 
 
 def _get_rapidocr():
-    providers = tuple(resolve_ort_providers())
+    providers = ("CPUExecutionProvider",)
     cached = _ocr_instances.get(providers)
     if cached is not None:
         return cached if cached is not False else None
@@ -393,10 +789,14 @@ def _get_rapidocr():
         cached = _ocr_instances.get(providers)
         if cached is not None:
             return cached if cached is not False else None
-        _ocr_diagnostics["providers"] = list(providers)
+        _ocr_diagnostics["providers"] = list(resolve_ort_providers())
         try:
             from rapidocr_onnxruntime import RapidOCR
 
+            # Keep RapidOCR strictly on CPU with det_limit_type="max" so narrow vertical
+            # speech-line crops are never upscaled 20x+ into multi-hundred-MB conv tensors,
+            # and so RapidOCR never competes with PyTorch LaMa / ComicTextDetector / MangaOCR
+            # for limited GPU VRAM.
             ocr = RapidOCR(
                 det_use_cuda=False,
                 cls_use_cuda=False,
@@ -404,18 +804,11 @@ def _get_rapidocr():
                 det_use_dml=False,
                 cls_use_dml=False,
                 rec_use_dml=False,
+                det_limit_type="max",
+                det_limit_side_len=960,
                 intra_op_num_threads=inference_threads(),
                 inter_op_num_threads=1,
             )
-            if providers != ("CPUExecutionProvider",):
-                for wrapper in (
-                    getattr(getattr(ocr, "text_det", None), "infer", None),
-                    getattr(getattr(ocr, "text_rec", None), "session", None),
-                ):
-                    sess = getattr(wrapper, "session", None)
-                    model_file = getattr(sess, "_model_path", None) if sess is not None else None
-                    if model_file:
-                        wrapper.session = create_ort_session(model_file, providers)
             _ocr_instances[providers] = ocr
             _ocr_diagnostics["rapidocr_loaded"] = True
             _ocr_diagnostics["rapidocr_error"] = None
@@ -435,12 +828,41 @@ class _MangaOcrONNX:
     """
 
     def __init__(self, model_dir: Path, providers: tuple[str, ...] | list[str] | None = None) -> None:
-        self.vocab = (model_dir / "vocab.txt").read_text(encoding="utf-8").splitlines()
+        self.model_dir = Path(model_dir)
+        self.vocab = (self.model_dir / "vocab.txt").read_text(encoding="utf-8").splitlines()
         resolved = list(providers) if providers is not None else resolve_ort_providers()
         self.providers = resolved
-        self.enc = create_ort_session(model_dir / "encoder_model.onnx", resolved)
-        self.dec = create_ort_session(model_dir / "decoder_model.onnx", resolved)
+        self.enc = create_ort_session(self.model_dir / "encoder_model.onnx", resolved)
+        self.dec = create_ort_session(self.model_dir / "decoder_model.onnx", resolved)
         self._lock = threading.Lock()
+
+    def _run_enc_dec(self, pv: np.ndarray) -> tuple[list[int], list[float]]:
+        ids = [2]  # [CLS]
+        probs: list[float] = []
+        hidden = run_ort_on_pinned_thread(lambda: self.enc.run(None, {"pixel_values": pv}))[0]
+        for _ in range(96):
+            cur_ids = np.array([ids], dtype=np.int64)
+            logits = run_ort_on_pinned_thread(
+                lambda: self.dec.run(
+                    None,
+                    {
+                        "input_ids": cur_ids,
+                        "encoder_hidden_states": hidden,
+                    },
+                )
+            )[0][0, -1]
+            shifted = logits - float(np.max(logits))
+            exps = np.exp(shifted)
+            nid = int(np.argmax(logits))
+            p = float(exps[nid] / np.sum(exps))
+            if nid == 3:  # [SEP]
+                break
+            ids.append(nid)
+            probs.append(p)
+            # Prevent degenerate token loops on non-text background noise
+            if len(ids) >= 8 and len(set(ids[-6:])) == 1:
+                break
+        return ids, probs
 
     def recognize(self, rgb_crop: np.ndarray) -> tuple[str, float, float]:
         """Returns (text, mean_token_prob, mean_shannon_entropy)."""
@@ -450,29 +872,23 @@ class _MangaOcrONNX:
         arr = (np.asarray(pil, dtype=np.float32) / 255.0 - 0.5) / 0.5
         pv = np.transpose(arr, (2, 0, 1))[None, ...]
 
-        ids = [2]  # [CLS]
-        probs: list[float] = []
         with self._lock:
-            hidden = self.enc.run(None, {"pixel_values": pv})[0]
-            for _ in range(96):
-                logits = self.dec.run(
-                    None,
-                    {
-                        "input_ids": np.array([ids], dtype=np.int64),
-                        "encoder_hidden_states": hidden,
-                    },
-                )[0][0, -1]
-                shifted = logits - float(np.max(logits))
-                exps = np.exp(shifted)
-                nid = int(np.argmax(logits))
-                p = float(exps[nid] / np.sum(exps))
-                if nid == 3:  # [SEP]
-                    break
-                ids.append(nid)
-                probs.append(p)
-                # Prevent degenerate token loops on non-text background noise
-                if len(ids) >= 8 and len(set(ids[-6:])) == 1:
-                    break
+            try:
+                ids, probs = self._run_enc_dec(pv)
+            except Exception:
+                if self.providers == ["CPUExecutionProvider"]:
+                    raise
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                self.providers = ["CPUExecutionProvider"]
+                self.enc = create_ort_session(self.model_dir / "encoder_model.onnx", self.providers)
+                self.dec = create_ort_session(self.model_dir / "decoder_model.onnx", self.providers)
+                ids, probs = self._run_enc_dec(pv)
 
         if not probs:
             return "", 0.0, 1.0
@@ -748,11 +1164,20 @@ def _order_text_boxes_1d(
             x0, y0, x1, y1, _, _ = it
             cx = 0.5 * (x0 + x1)
             iw = max(1.0, x1 - x0)
+            ih = max(1.0, y1 - y0)
             placed = False
             for col in cols:
                 c_w = max(1.0, col["x1"] - col["x0"])
                 ov = min(col["x1"], x1) - max(col["x0"], x0)
                 if ov >= 0.38 * min(c_w, iw) and abs(cx - col["cx"]) <= 0.55 * max(c_w, iw):
+                    # Side-by-side parallel vertical columns overlap heavily in Y,
+                    # whereas sequential top/bottom fragments of the same column do not.
+                    y_conflict = any(
+                        (min(m[3], y1) - max(m[1], y0)) > 0.35 * min(max(1.0, m[3] - m[1]), ih)
+                        for m in col["items"]
+                    )
+                    if y_conflict:
+                        continue
                     col["items"].append(it)
                     col["cx"] = float(np.mean([0.5 * (m[0] + m[2]) for m in col["items"]]))
                     col["x0"] = float(np.mean([m[0] for m in col["items"]]))
@@ -775,12 +1200,19 @@ def _order_text_boxes_1d(
     for it in cleaned:
         x0, y0, x1, y1, _, _ = it
         cy = 0.5 * (y0 + y1)
+        iw = max(1.0, x1 - x0)
         ih = max(1.0, y1 - y0)
         placed = False
         for row in rows:
             r_h = max(1.0, row["y1"] - row["y0"])
             ov = min(row["y1"], y1) - max(row["y0"], y0)
             if ov >= 0.38 * min(r_h, ih) and abs(cy - row["cy"]) <= 0.55 * max(r_h, ih):
+                x_conflict = any(
+                    (min(m[2], x1) - max(m[0], x0)) > 0.35 * min(max(1.0, m[2] - m[0]), iw)
+                    for m in row["items"]
+                )
+                if x_conflict:
+                    continue
                 row["items"].append(it)
                 row["cy"] = float(np.mean([0.5 * (m[1] + m[3]) for m in row["items"]]))
                 row["y0"] = float(np.mean([m[1] for m in row["items"]]))
@@ -993,6 +1425,8 @@ def recognize_region_crop(
 def detect_and_recognize_page_regions(
     img_rgb: np.ndarray, default_vertical: bool, text_probability: np.ndarray | None = None, recognize_text: bool = True,
     detected_lines: list[np.ndarray] | None = None, detected_blocks: list[list[float]] | None = None,
+    use_paper_lettering: bool = False,
+    separate_display_rows: bool = False,
 ) -> list[dict]:
     """
     Detect text regions on a comic/manga/webtoon page, merge intra-bubble lines into cohesive dialogue blocks,
@@ -1006,6 +1440,13 @@ def detect_and_recognize_page_regions(
 
     raw_boxes: list[tuple[np.ndarray, str, float]] = []
     suppressed_lines: list[np.ndarray] = []
+    sparse_candidates: set[int] = set()
+    paper_lettering = []
+    native_for_paper: list[np.ndarray] = []
+    detector_anchors: dict[int, np.ndarray] = {}
+    detached_windows: list[tuple[int, int, int, int]] = []
+    recovered_detached: list[np.ndarray] = []
+    detached_ink: dict[int, tuple[int, int, np.ndarray, np.ndarray]] = {}
 
     if detected_lines is not None:
         if text_probability is not None:
@@ -1013,9 +1454,40 @@ def detect_and_recognize_page_regions(
         if ocr is not None:
             independent,_ = _rapid_detect(ocr,cv2.cvtColor(img_rgb,cv2.COLOR_RGB2BGR))
             independent=list(independent) if independent is not None else []
+            if use_paper_lettering:
+                from .paper_lettering import recover_paper_lettering
+                native_for_paper = independent
+
+                def detect_enhanced(gray: np.ndarray) -> list[np.ndarray]:
+                    polygons, _ = _rapid_detect(ocr, cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+                    return list(polygons) if polygons is not None else []
+
+                paper_lettering = recover_paper_lettering(img_rgb, independent, detect_enhanced)
+            if text_probability is not None and detected_lines and independent:
+                page_cut_ind, _ = otsu_threshold_and_eta(text_probability)
+                if page_cut_ind > 0.0:
+                    supported_ind = []
+                    for p in independent:
+                        px, py, pw, ph = cv2.boundingRect(np.rint(np.asarray(p, np.float32)).astype(np.int32))
+                        mx0, my0 = max(0, px), max(0, py)
+                        mx1, my1 = min(W, px + pw), min(H, py + ph)
+                        if mx1 <= mx0 or my1 <= my0:
+                            continue
+                        pm = np.zeros((my1 - my0, mx1 - mx0), dtype=np.uint8)
+                        cv2.fillPoly(pm, [np.rint(np.asarray(p, np.float32) - np.array([[mx0, my0]], dtype=np.float32)).astype(np.int32)], 1)
+                        pv = text_probability[my0:my1, mx0:mx1][pm > 0]
+                        if pv.size > 0 and float(np.max(pv)) >= page_cut_ind:
+                            supported_ind.append(p)
+                    independent = supported_ind
             if text_probability is not None:
                 independent=split_disconnected_text_tracks(independent,text_probability)
             detected_lines = fuse_text_line_geometry(detected_lines,independent,text_probability)
+        if default_vertical and text_probability is not None:
+            gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+            detected_lines = complete_fragmented_vertical_tracks(
+                detected_lines, text_probability, detector_anchors, gray=gray,
+                detached_windows=detached_windows if not recognize_text else None,
+            )
         if (not recognize_text) and text_probability is not None and len(detected_lines) > 1:
             page_cut_det, _ = otsu_threshold_and_eta(text_probability)
             min_page_dim = float(min(H, W))
@@ -1144,13 +1616,27 @@ def detect_and_recognize_page_regions(
         from .learned import missing_text_polygons
         known_polys = [b[0] for b in raw_boxes]
         accounted = known_polys + suppressed_lines
-        missing = []
+        missing: list[tuple[np.ndarray, bool]] = []
         page_cut, _ = otsu_threshold_and_eta(text_probability)
         known_lines = np.zeros((H,W),np.uint8)
         for poly in known_polys:
             cv2.fillPoly(known_lines,[np.rint(poly).astype(np.int32)],1)
         known_ink = text_probability[(known_lines > 0) & (text_probability > page_cut)]
         evidence_floor = float(np.quantile(known_ink,.25)) if known_ink.size else None
+        known_ink_q50 = float(np.quantile(known_ink, 0.50)) if known_ink.size else None
+        strong_ink_level = float(np.quantile(known_ink, 0.75)) if known_ink.size else None
+        strong_ink_counts = [
+            np.count_nonzero(_text_polygon_probabilities(text_probability, p) >= strong_ink_level)
+            for p in known_polys
+        ] if strong_ink_level is not None and strong_ink_level > page_cut else []
+        positive_counts = [count for count in strong_ink_counts if count > 0]
+        typical_strong_support = float(np.median(positive_counts)) if positive_counts else None
+        known_scales = []
+        for kp in known_polys:
+            _, _, kw, kh = cv2.boundingRect(np.rint(kp).astype(np.int32))
+            if min(kw, kh) > 0:
+                known_scales.append(float(min(kw, kh)))
+        known_scale_med = float(np.median(known_scales)) if known_scales else 0.0
         if detected_blocks:
             outside = text_probability.copy()
             for bx, by, bw, bh in detected_blocks:
@@ -1160,11 +1646,12 @@ def detect_and_recognize_page_regions(
                     continue
                 offset = np.array([x0, y0], np.float32)
                 for p in missing_text_polygons(text_probability[y0:y1, x0:x1], [p-offset for p in accounted], threshold=page_cut, join_components=False, evidence_floor=evidence_floor):
-                    missing.append(p+offset)
+                    missing.append((p+offset, True))
                 outside[y0:y1, x0:x1] = 0
-            missing.extend(missing_text_polygons(outside, accounted+missing, threshold=page_cut, join_components=False, evidence_floor=evidence_floor))
+            for p in missing_text_polygons(outside, accounted+[m[0] for m in missing], threshold=page_cut, join_components=False, evidence_floor=evidence_floor):
+                missing.append((p, False))
         else:
-            missing = missing_text_polygons(text_probability, accounted,threshold=page_cut,evidence_floor=evidence_floor)
+            missing = [(p, False) for p in missing_text_polygons(text_probability, accounted,threshold=page_cut,evidence_floor=evidence_floor)]
         gray_lsd = cv2.cvtColor(img_rgb,cv2.COLOR_RGB2GRAY)
         line_segments, line_widths, _, _ = cv2.createLineSegmentDetector().detect(gray_lsd)
         if line_segments is not None and len(line_segments) > 0:
@@ -1181,7 +1668,10 @@ def detect_and_recognize_page_regions(
             lsd_max_y = np.maximum(lsd_start[:, 1], lsd_end[:, 1]) + lsd_thr
         else:
             lsd_segs = None
-        for polygon in missing:
+        for polygon, in_block in missing:
+            if any(cv2.intersectConvexConvex(polygon, previous)[0] > cv2.contourArea(polygon)/2
+                   for previous in recovered_detached):
+                continue
             # A segmentation fragment on a panel edge is not a new letter.
             # Test the actual neural ink against measured line ribbons whose
             # endpoints extend beyond this candidate's entire diagonal.
@@ -1211,21 +1701,57 @@ def detect_and_recognize_page_regions(
                         if np.count_nonzero(on_frame) > on_frame.size / 2:
                             continue
             if not recognize_text:
-                if text_probability is not None and raw_boxes:
-                    px, py, pw, ph = cv2.boundingRect(polygon)
-                    mx0, my0 = max(0, px), max(0, py)
-                    mx1, my1 = min(W, px + pw), min(H, py + ph)
-                    if mx1 <= mx0 or my1 <= my0:
+                if raw_boxes:
+                    _, _, pw, ph = cv2.boundingRect(polygon)
+                    p_vals = _text_polygon_probabilities(text_probability, polygon)
+                    if p_vals.size < 16:
                         continue
-                    pm = np.zeros((my1 - my0, mx1 - mx0), dtype=np.uint8)
-                    cv2.fillPoly(pm, [np.rint(polygon - np.array([[mx0, my0]], dtype=np.float32)).astype(np.int32)], 1)
-                    p_vals = text_probability[my0:my1, mx0:mx1][pm > 0]
-                    if (
-                        p_vals.size < 16
-                        or float(np.quantile(p_vals, 0.90)) < max(0.60, page_cut)
-                        or float(np.mean(p_vals > page_cut)) < 0.16
-                    ):
-                        continue
+                    p90 = float(np.quantile(p_vals, 0.90))
+                    pmean = float(np.mean(p_vals))
+                    pfrac = float(np.mean(p_vals > page_cut))
+                    if in_block:
+                        if p90 < max(0.60, page_cut) or pfrac < 0.16:
+                            continue
+                    else:
+                        # Unconfirmed outside-block segmentation blobs (rejected by block, line, and DBNet)
+                        # must match the page's own confirmed text-ink median confidence and scale so
+                        # eyes/faces/crowds never masquerade as text while genuine bold SFX still pass.
+                        p90_floor = max(
+                            0.60,
+                            page_cut,
+                            known_ink_q50 if known_ink_q50 is not None else (evidence_floor if evidence_floor is not None else 0.0),
+                        )
+                        mean_floor = max(1.20 * page_cut, 0.55) if known_ink_q50 is not None else (0.85 * page_cut)
+                        scale_floor = 0.65 * known_scale_med if known_scale_med > 0.0 else 0.0
+                        if (
+                            p90 < p90_floor
+                            or pmean < mean_floor
+                            or pfrac < 0.45
+                            or (scale_floor > 0.0 and float(min(pw, ph)) < scale_floor)
+                        ):
+                            # Hollow and outlined effects can have a large blank
+                            # interior. Count strong ink against observed text
+                            # tracks and send sparsely filled candidates to vision.
+                            if (typical_strong_support is None
+                                    or np.count_nonzero(p_vals >= strong_ink_level) < typical_strong_support):
+                                x, y, pw, ph = cv2.boundingRect(polygon)
+                                center = (x+pw/2, y+ph/2)
+                                windows = [
+                                    win for win in detached_windows
+                                    if win[0] <= center[0] < win[2] and win[1] <= center[1] < win[3]
+                                ]
+                                recovered = None
+                                if windows and evidence_floor is not None and known_scale_med <= min(pw, ph):
+                                    window = min(windows, key=lambda win: (win[2]-win[0])*(win[3]-win[1]))
+                                    recovered = _recover_detached_ink(gray_lsd, text_probability, polygon, window, evidence_floor)
+                                if recovered is None:
+                                    continue
+                                extended_polygon, ink = recovered
+                                detector_anchors[id(extended_polygon)] = polygon
+                                recovered_detached.append(extended_polygon)
+                                detached_ink[id(extended_polygon)] = ink
+                                polygon = extended_polygon
+                            sparse_candidates.add(id(polygon))
                 raw_boxes.append((polygon, "", 0.0))
                 continue
             x, y, w, h = cv2.boundingRect(polygon)
@@ -1238,9 +1764,13 @@ def detect_and_recognize_page_regions(
     # zero sampled area and cannot define a crop or a two-dimensional text track.
     raw_boxes = [item for item in raw_boxes if cv2.contourArea(np.rint(item[0]).astype(np.int32)) > 0]
     if not raw_boxes:
-        return []
+        return paper_lettering
 
-    native_polygons = [item[0].copy() for item in raw_boxes]
+    native_polygons = [detector_anchors.get(id(polygon), polygon).copy() for polygon, _, _ in raw_boxes]
+    sparse_members = {i for i, (polygon, _, _) in enumerate(raw_boxes) if id(polygon) in sparse_candidates}
+    detached_ids = {id(polygon) for polygon in recovered_detached}
+    detached_members = {i for i, (polygon, _, _) in enumerate(raw_boxes) if id(polygon) in detached_ids}
+    detached_support = {i: detached_ink[id(raw_boxes[i][0])] for i in detached_members}
 
     n = len(raw_boxes)
     rects = []
@@ -1295,6 +1825,10 @@ def detect_and_recognize_page_regions(
         ax0, ay0, ax1, ay1 = rects[i]
         aw, ah = ax1 - ax0, ay1 - ay0
         for j in range(i + 1, n):
+            # These candidates already include their supported continuation.
+            # Nearby ordinary columns must keep their own source readings.
+            if (i in detached_members) != (j in detached_members):
+                continue
             if block_owners[i] is not None and block_owners[j] is not None and block_owners[i] != block_owners[j]:
                 continue
             bx0, by0, bx1, by1 = rects[j]
@@ -1307,6 +1841,10 @@ def detect_and_recognize_page_regions(
             gap_y = max(0.0, max(ay0, by0) - min(ay1, by1))
             overlap_y = max(0.0, min(ay1, by1) - max(ay0, by0)) / max(1.0, min(ah, bh))
             overlap_x = max(0.0, min(ax1, bx1) - max(ax0, bx0)) / max(1.0, min(aw, bw))
+            # A substantially smaller stacked caption uses its own font scale,
+            # even when the detector puts it in the same block as display type.
+            if separate_display_rows and aw > ah and bw > bh and overlap_y == 0 and s_hi > 1.8 * s_lo:
+                continue
 
             # Use the smaller line scale to prevent an oversized false/square box from
             # reaching across wide empty gaps to swallow real text columns, while still
@@ -1367,6 +1905,8 @@ def detect_and_recognize_page_regions(
             if intervened:
                 continue
 
+            if use_paper_lettering and aw > ah and bw > bh and close_rows and gap_y > 0 and _dark_horizontal_separator(gray_full, rects[i], rects[j]):
+                continue
             if block_owners[i] is not None and block_owners[i] == block_owners[j]:
                 parent[find(j)] = find(i)
                 continue
@@ -1420,7 +1960,7 @@ def detect_and_recognize_page_regions(
     # Terminal evidence repairs a line's crop, not its paragraph identity.
     # Decide grouping from the detected tracks before extending their ends.
     if text_probability is not None:
-        completed = complete_text_track_endpoints(img_rgb, native_polygons, text_probability)
+        completed = complete_text_track_endpoints(img_rgb, [box[0] for box in raw_boxes], text_probability)
         raw_boxes = [(polygon,text,score) for polygon,(_,text,score) in zip(completed,raw_boxes)]
         rects = [(float(poly[:,0].min()),float(poly[:,1].min()),
                   float(poly[:,0].max()),float(poly[:,1].max())) for poly in completed]
@@ -1585,6 +2125,18 @@ def detect_and_recognize_page_regions(
                     gated = np.isin(lbl_g, hit_ids)
                 if np.any(gated):
                     observed_strokes = gated.astype(np.uint8)
+        measured_ink = False
+        outline_protection = None
+        if all(k in detached_support for k in member_indices):
+            measured_ink = True
+            observed_strokes.fill(0)
+            outline_protection = np.zeros_like(observed_strokes, dtype=bool)
+            for k in member_indices:
+                sx, sy, ink, outline = detached_support[k]
+                ix0, iy0 = max(x0, sx), max(y0, sy)
+                ix1, iy1 = min(x1, sx+ink.shape[1]), min(y1, sy+ink.shape[0])
+                observed_strokes[iy0-y0:iy1-y0, ix0-x0:ix1-x0] |= ink[iy0-sy:iy1-sy, ix0-sx:ix1-sx]
+                outline_protection[iy0-y0:iy1-y0, ix0-x0:ix1-x0] |= outline[iy0-sy:iy1-sy, ix0-sx:ix1-sx]
         ink_bin = observed_strokes.copy()
 
         base_mask, ruby_mask = separate_kanji_ruby_components(ink_bin, vertical=is_vert)
@@ -1800,6 +2352,14 @@ def detect_and_recognize_page_regions(
             ]
             for idx_s, _ in ord_cols_meta
         ]
+        line_polygons = [raw_boxes[int(k)][0].astype(float).tolist() for k, _ in ord_cols_meta]
+        if is_vert and measured_ink and len(member_indices) == 1:
+            bands = _detached_source_bands(observed_strokes, x0, y0)
+            if bands:
+                col_boxes_ordered = bands
+                line_polygons = [
+                    [[x, y], [x+w, y], [x+w, y+h], [x, y+h]] for x, y, w, h in bands
+                ]
 
         hull = cv2.convexHull(all_pts.astype(np.float32))
         poly_list = [[float(p[0][0]), float(p[0][1])] for p in hull]
@@ -1812,13 +2372,58 @@ def detect_and_recognize_page_regions(
                 "ruby_pairs": ruby_pairs,
                 "spine_points": spine_global,
                 "ocr_entropy": ocr_entropy,
+                "sparse_text_evidence": not sparse_members.isdisjoint(member_indices),
+                "detached_ink_measured": measured_ink,
+                "detached_outline_protection": outline_protection,
                 # Independent observations flow to the sole final alpha pass.
                 "ink_mask_roi": observed_strokes,
                 "detector_polygons": [native_polygons[int(k)].astype(float).tolist() for k, _ in ord_cols_meta],
                 "column_boxes": col_boxes_ordered,
-                "line_polygons": [raw_boxes[int(k)][0].astype(float).tolist() for k, _ in ord_cols_meta],
+                "line_polygons": line_polygons,
                 "col_scale_px": float(med_s),
             }
         )
 
+    for recovered in paper_lettering:
+        contour = np.asarray(recovered["polygon"], dtype=np.float32)
+        # A poorly segmented segment can occupy only a few percent of the new
+        # line. Measure overlap against that segment, including isolated words.
+        def covered(old: dict) -> bool:
+            if old["orientation"] != "horizontal":
+                return False
+            owned = total = 0.0
+            for polygon in old["line_polygons"]:
+                native = cv2.convexHull(np.asarray(polygon, dtype=np.float32))
+                overlap, _ = cv2.intersectConvexConvex(contour, native)
+                owned += overlap
+                total += cv2.contourArea(native)
+            return owned > total / 2
+
+        records = [old for old in records if not covered(old)]
+        records.append(recovered)
+    if native_for_paper:
+        from .paper_lettering import recover_colour_lettering, recover_numbered_footer, split_scanned_caption_panels
+
+        records = recover_numbered_footer(img_rgb, records)
+        records = [part for region in records for part in split_scanned_caption_panels(img_rgb, region)]
+        recover_colour_lettering(img_rgb, records, native_for_paper)
+    if default_vertical and detected_lines is not None and ocr is not None:
+        from .screen_lettering import recover_screen_lettering
+
+        def detect_screen_word(view):
+            scale = max(1., ocr.text_det.limit_side_len / max(view.shape))
+            scaled = cv2.resize(view, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            polygons, _ = _rapid_detect(ocr, cv2.cvtColor(scaled, cv2.COLOR_GRAY2BGR))
+            if polygons is None or len(polygons) == 0:
+                return ()
+            return np.asarray(polygons) / [scaled.shape[1]/view.shape[1], scaled.shape[0]/view.shape[0]]
+
+        for region in recover_screen_lettering(img_rgb, records, detect_screen_word):
+            if recognize_text:
+                x, y, w, h = region["bbox"]
+                measured = np.where(region["ink_mask_roi"][:, :, None] > 0, img_rgb[y:y+h, x:x+w], 255)
+                region["source_text"], region["ocr_entropy"] = recognize_region_crop(
+                    measured, vertical=region["orientation"] == "vertical", prefer_japanese=True,
+                )
+            records.append(region)
     return records

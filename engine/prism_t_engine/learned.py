@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from functools import lru_cache
 import threading
-from scipy.ndimage import distance_transform_edt, maximum, maximum_filter
+from scipy.ndimage import binary_fill_holes, distance_transform_edt, maximum, maximum_filter
 from scipy.stats import chi2, fisher_exact
 
 from .models import create_ort_session, lama_model, model_path, resolve_ort_providers, run_ort_on_pinned_thread
@@ -265,6 +265,347 @@ def comic_text_evidence(rgb: np.ndarray) -> tuple[np.ndarray, list[np.ndarray], 
 
 def comic_text_probability(rgb: np.ndarray) -> np.ndarray:
     return comic_text_evidence(rgb)[0]
+
+
+def dark_texture_radius(gray: np.ndarray, dark_cut: float) -> int:
+    """Measure the negative correlation lobe of mixed Haar differences in dark areas."""
+    pixels = gray.astype(np.float32)
+    dark = cv2.blur(pixels, (2, 2), anchor=(0, 0))[:-1, :-1] <= dark_cut
+    residual = np.diff(np.diff(pixels, axis=0), axis=1)
+    if not np.any(dark):
+        return 0
+    residual -= np.median(residual[dark])
+    radii = []
+    for value, domain in ((residual, dark), (residual.T, dark.T)):
+        # Beyond sqrt(N) there is no independent lag at the scale of the sample.
+        limit = min(value.shape[0], int(np.sqrt(np.count_nonzero(domain))))
+        for lag in range(1, limit):
+            shared = domain[:-lag] & domain[lag:]
+            a, b = value[:-lag][shared], value[lag:][shared]
+            # Require a significant negative covariance. The standardized
+            # normal bound is a gate on the measured texture, not a radius.
+            products = a.astype(np.float64) * b
+            if products.size == 0 or -float(products.mean()) * np.sqrt(products.size) <= 3 * float(products.std()):
+                radii.append(lag - 1)
+                break
+    return min(radii) if len(radii) == 2 else 0
+
+
+def light_ink_on_dark_substrate(filtered: np.ndarray, evidence: np.ndarray) -> np.ndarray:
+    """Finish only connected light components supported by the detector and their substrate."""
+    cut, _ = otsu_threshold_and_eta(filtered)
+    bright = filtered > cut
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(bright.astype(np.uint8))
+    overlap = np.bincount(labels.ravel(), weights=evidence.ravel(), minlength=count)
+    candidates = np.flatnonzero(overlap > stats[:, cv2.CC_STAT_AREA] / 2)
+    accepted = np.zeros(count, dtype=bool)
+    height, width = filtered.shape
+    for ident in candidates[candidates > 0]:
+        x, y, w, h, area = stats[ident]
+        radius = int(np.ceil(np.sqrt(area / np.pi)))
+        region = np.s_[max(0, y-radius):min(height, y+h+radius), max(0, x-radius):min(width, x+w+radius)]
+        component = labels[region] == ident
+        surround = distance_transform_edt(~component) <= radius
+        surround &= ~evidence[region] & ~component
+        if np.count_nonzero(surround) < area:
+            continue
+        pixels = filtered[region]
+        accepted[ident] = np.quantile(pixels[surround], 0.75) + 1 < np.quantile(pixels[component], 0.25)
+    return accepted[labels]
+
+
+def light_ink_outline_domain(rgb: np.ndarray, ink: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Include a dark stroke outline when its radial distribution separates from the texture."""
+    if not ink.any():
+        return ink.copy(), False
+    distance = distance_transform_edt(~ink)
+    edge = distance <= np.sqrt(2.0)  # One adjacent raster sample in either direction.
+    width = int(np.quantile(distance_transform_edt(ink)[ink], 0.75))
+    if width < 2:
+        return edge, False
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    exterior = gray[(distance > width) & (distance <= 2 * width)]
+    if not exterior.size:
+        return edge, False
+    reference = np.quantile(exterior, [0.5, 0.75])
+    outline = False
+    for step in range(2, width + 1):
+        band = gray[(distance > step - 1) & (distance <= step)]
+        if not band.size or np.any(np.quantile(band, [0.5, 0.75]) + 1 >= reference):
+            break
+        edge = distance <= step
+        outline = True
+    return edge, outline
+
+
+def complete_light_ink_marks(
+    filtered: np.ndarray, recovered: np.ndarray, lines: list[np.ndarray],
+    mark_groups: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Complete a short, regularly spaced row of light marks from observed pigment."""
+    if not lines:
+        return recovered, lines
+    cutoff, _ = otsu_threshold_and_eta(filtered)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(
+        (filtered > cutoff).astype(np.uint8), connectivity=8,
+    )
+    height, width = filtered.shape
+    areas = stats[:, cv2.CC_STAT_AREA]
+    owners = np.bincount(labels[recovered], minlength=count)
+    claimed = owners > 0
+    components = np.arange(count) > 0
+    spans = np.max(stats[:, 2:4], axis=1)
+    completed = recovered.copy()
+    output_lines = list(lines)
+    for i, polygon in enumerate(lines):
+        vertices = np.rint(polygon).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(vertices)
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(width, x+w), min(height, y+h)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        crop = np.s_[y0:y1, x0:x1]
+        line = cv2.fillPoly(np.zeros((y1-y0, x1-x0), np.uint8),
+                            [vertices - [x0, y0]], 1) > 0
+        overlap = np.bincount(labels[crop][line & recovered[crop]], minlength=count)
+        central = np.flatnonzero((overlap > 0) & (owners > areas / 2) & components)
+        anchors = [label for label in central
+                   if cv2.pointPolygonTest(vertices, tuple(map(float, centers[label])), True) >= -np.sqrt(0.5)]
+        if len(anchors) != 2:
+            continue
+        first, last = anchors
+        delta = centers[last] - centers[first]
+        pitch = np.linalg.norm(delta)
+        if pitch == 0:
+            continue
+        axis = delta / pitch
+        normal = np.array([-axis[1], axis[0]])
+        # The measured spacing must separate the two marks and point along
+        # their detector track rather than from one stacked glyph to another.
+        mark_radius = float(np.sqrt(np.max(areas[anchors]) / np.pi))
+        if (pitch <= 2 * mark_radius or np.ptp(polygon @ axis) <= np.ptp(polygon @ normal)
+                or np.any(spans[anchors] >= pitch)):
+            continue
+        pigments = [np.quantile(filtered[labels == label], [0.25, 0.75]) for label in anchors]
+        low, high = min(p[0] for p in pigments), max(p[1] for p in pigments)
+        hits = []
+        for terminal, step in ((first, -delta), (last, delta)):
+            prediction = centers[terminal] + step
+            distance = np.linalg.norm(centers - prediction, axis=1)
+            candidates = np.flatnonzero(
+                (distance <= np.sqrt(areas[terminal] / np.pi))
+                & (areas >= min(areas[anchors]) / 2)
+                & (areas <= max(areas[anchors]))
+                & (spans < pitch) & ~claimed & components
+            )
+            matched = []
+            for candidate in candidates:
+                sx, sy, sw, sh, area = stats[candidate]
+                radius = int(np.ceil(np.sqrt(area / np.pi)))
+                sub = np.s_[max(0, sy-radius):min(height, sy+sh+radius),
+                            max(0, sx-radius):min(width, sx+sw+radius)]
+                mark = labels[sub] == candidate
+                collar = (distance_transform_edt(~mark) <= radius) & ~mark & ~recovered[sub]
+                if collar.sum() < area:
+                    continue
+                q1, q3 = np.quantile(filtered[sub][mark], [0.25, 0.75])
+                if q3 >= low and q1 <= high and np.quantile(filtered[sub][collar], 0.75) + 1 < q1:
+                    matched.append(candidate)
+            if len(matched) == 1:
+                hits.extend(matched)
+        if hits:
+            claimed[hits] = True
+            if mark_groups is not None:
+                mark_groups.append(centers[[*anchors, *hits]])
+            marks = np.isin(labels, hits)
+            completed |= marks
+            yy, xx = np.nonzero(marks)
+            points = np.vstack((polygon, np.column_stack((xx, yy)))).astype(np.float32)
+            output_lines[i] = cv2.boxPoints(cv2.minAreaRect(points))
+    return completed, output_lines
+
+
+def recover_closed_light_outlines(
+    rgb: np.ndarray, domain: np.ndarray, continuation: np.ndarray | None = None,
+) -> tuple[np.ndarray, list[int], list[int], float] | None:
+    """Find repeated bright shells enclosing dark ink in a textured text track."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    values = gray[domain]
+    if not values.size:
+        return None
+    base_cut, _ = otsu_threshold_and_eta(values)
+    correlation_radius = dark_texture_radius(gray, base_cut)
+    if correlation_radius == 0:
+        return None
+    filtered = cv2.GaussianBlur(gray, (0, 0), correlation_radius / np.sqrt(8))
+    upper = filtered[domain]
+    # Separate the substrate, dark core, and bright rim. Require the closed
+    # contour to survive a further threshold on the rim population.
+    for _ in range(3):
+        cut, separation = otsu_threshold_and_eta(upper)
+        if separation == 0:
+            return None
+        upper = upper[upper > cut]
+    upper_cut, upper_separation = otsu_threshold_and_eta(upper)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * correlation_radius + 1,) * 2)
+
+    def enclosed_support(threshold: float) -> tuple[np.ndarray, int]:
+        bright = (filtered > threshold).astype(np.uint8)
+        closed = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, kernel)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+        ownership = np.bincount(labels[domain], minlength=count)
+        support = np.zeros_like(domain)
+        shells = 0
+        for label in np.flatnonzero(ownership[1:] > stats[1:, cv2.CC_STAT_AREA] / 2) + 1:
+            x, y, w, h, area = stats[label]
+            region = np.s_[y:y+h, x:x+w]
+            shell = labels[region] == label
+            enclosed = binary_fill_holes(shell)
+            center = enclosed & ~shell
+            rim = shell & (bright[region] > 0)
+            if center.sum() <= np.sqrt(area) or not rim.any():
+                continue
+            if np.quantile(filtered[region][center], 0.75) >= np.quantile(filtered[region][rim], 0.25):
+                continue
+            support[region] |= enclosed & domain[region]
+            shells += 1
+        return support, shells
+
+    support, shells = enclosed_support(cut)
+    if shells <= 1:
+        return None
+    if upper_separation > 0:
+        core, core_shells = enclosed_support(upper_cut)
+        if core_shells <= 1:
+            return None
+        support &= cv2.dilate(core.astype(np.uint8), kernel) > 0
+    rim = support & (filtered > cut)
+    if not rim.any():
+        return None
+    dark = support & (filtered <= np.quantile(filtered[support], 0.25))
+    fill_color = np.rint(np.median(rgb[dark], axis=0)).astype(int).tolist()
+    rim_color = np.rint(np.median(rgb[rim], axis=0)).astype(int).tolist()
+    rim_width = 2 * float(np.median(distance_transform_edt(rim)[rim]))
+    # The smoothed contour can lie inside the original antialiased rim.
+    expanded = cv2.dilate(support.astype(np.uint8), kernel) > 0
+    expanded &= domain
+    # A white rim can merge into a bright patch of the artwork. The dark stroke
+    # remains distinct when its immediate exterior is dominated by the same rim.
+    reach = correlation_radius + int(np.ceil(rim_width))
+    search = domain if continuation is None else continuation
+    bright = filtered > cut
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((filtered < base_cut).astype(np.uint8))
+    ownership = np.bincount(labels[search], minlength=len(stats))
+    recovered = np.zeros_like(domain)
+    for label in np.flatnonzero(ownership[1:] > stats[1:, cv2.CC_STAT_AREA] / 2) + 1:
+        x, y, w, h, area = stats[label]
+        if area < np.pi * correlation_radius ** 2:
+            continue
+        region = np.s_[max(0, y-reach):y+h+reach, max(0, x-reach):x+w+reach]
+        stroke = labels[region] == label
+        distance = distance_transform_edt(~stroke)
+        ring = (distance > 0) & (distance <= reach)
+        rim_samples = bright[region] & ring
+        if not rim_samples.any() or rim_samples.sum() < ring.sum() / 4:
+            continue
+        if np.quantile(distance_transform_edt(~rim_samples)[stroke], .75) > reach:
+            continue
+        recovered[region] |= (distance <= reach) & search[region]
+    return expanded | recovered, fill_color, rim_color, rim_width
+
+
+def recover_outlined_exclamations(
+    rgb: np.ndarray, boxes: list[list[int]],
+) -> tuple[np.ndarray, list[list[int]]] | None:
+    """Recognize parallel outlined vertical stems paired with detached dots."""
+    if len(boxes) < 2 or any(h <= 2 * w or w <= 0 for _, _, w, h in boxes):
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    height, width = gray.shape
+    y0, y1 = min(y for _, y, _, _ in boxes), max(y + h for _, y, _, h in boxes)
+    if min(y + h for _, y, _, h in boxes) <= max(y for _, y, _, _ in boxes):
+        return None
+    x0, x1 = min(x for x, _, _, _ in boxes), max(x + w for x, _, w, _ in boxes)
+    cut, _ = otsu_threshold_and_eta(gray[max(0, y0):min(height, y1), max(0, x0):min(width, x1)])
+    _, labels, stats, centers = cv2.connectedComponentsWithStats((gray < cut).astype(np.uint8))
+    support = np.zeros_like(gray, bool)
+    lines = []
+    claimed: set[int] = set()
+    for x, y, w, h in boxes:
+        owner = labels[max(0, y):min(height, y+h), max(0, x):min(width, x+w)]
+        counts = np.bincount(owner.ravel(), minlength=len(stats))
+        counts[0] = 0
+        stem = int(np.argmax(counts))
+        _, sy, sw, sh, area = stats[stem]
+        if stem == 0 or stem in claimed or counts[stem] <= area / 2 or sh <= 2 * sw:
+            return None
+        end = sy + sh
+        dot = np.flatnonzero(
+            (stats[:, cv2.CC_STAT_TOP] >= end)
+            & (stats[:, cv2.CC_STAT_TOP] <= end + sw)
+            & (np.abs(centers[:, 0] - centers[stem, 0]) <= sw / 2)
+            & (np.min(stats[:, cv2.CC_STAT_WIDTH:cv2.CC_STAT_HEIGHT + 1], axis=1) >= sw / 2)
+            & (np.max(stats[:, cv2.CC_STAT_WIDTH:cv2.CC_STAT_HEIGHT + 1], axis=1) <= sw)
+        )
+        if dot.size != 1 or int(dot[0]) in claimed:
+            return None
+        ident = int(dot[0])
+        r = int(np.ceil(sw / 2))
+        bx0 = max(0, min(stats[stem, cv2.CC_STAT_LEFT], stats[ident, cv2.CC_STAT_LEFT]) - r)
+        bx1 = min(width, max(stats[stem, cv2.CC_STAT_LEFT] + sw, stats[ident, cv2.CC_STAT_LEFT] + stats[ident, cv2.CC_STAT_WIDTH]) + r)
+        by0 = max(0, sy - r)
+        by1 = min(height, stats[ident, cv2.CC_STAT_TOP] + stats[ident, cv2.CC_STAT_HEIGHT] + r)
+        region = np.s_[by0:by1, bx0:bx1]
+        ink = (labels[region] == stem) | (labels[region] == ident)
+        collar = (distance_transform_edt(~ink) <= r) & ~ink
+        if not collar.any() or np.quantile(gray[region][collar], .25) <= np.quantile(gray[region][ink], .75):
+            return None
+        support[region] |= ink | collar
+        claimed.update((stem, ident))
+        left, top = min(x, bx0), min(y, by0)
+        lines.append([int(left), int(top), int(max(x + w, bx1) - left), int(max(y + h, by1) - top)])
+    return support, lines
+
+
+def supplement_textured_light_ink(
+    rgb: np.ndarray, probability: np.ndarray, lines: list[np.ndarray],
+    mark_groups: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, list[np.ndarray], np.ndarray | None]:
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    cut, _ = otsu_threshold_and_eta(gray)
+    radius = dark_texture_radius(gray, cut)
+    if radius == 0:
+        return probability, lines, None
+    filtered = cv2.medianBlur(gray, 2 * radius + 1)
+    inverted, reverse_lines, _ = comic_text_evidence(cv2.cvtColor(255 - filtered, cv2.COLOR_GRAY2RGB))
+    reverse_cut, _ = otsu_threshold_and_eta(inverted)
+    support = inverted > reverse_cut
+    recovered = light_ink_on_dark_substrate(filtered, support)
+    native_cut, _ = otsu_threshold_and_eta(probability)
+    if not np.any(recovered & (probability <= native_cut)):
+        return probability, lines, None
+
+    retained_lines = []
+    height, width = gray.shape
+    for polygon in reverse_lines:
+        vertices = np.rint(polygon).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(vertices)
+        x0, y0, x1, y1 = max(0, x), max(0, y), min(width, x + w), min(height, y + h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        region = np.s_[y0:y1, x0:x1]
+        shape = np.zeros((y1-y0, x1-x0), dtype=np.uint8)
+        cv2.fillPoly(shape, [vertices - np.array([x0, y0], dtype=np.int32)], 1)
+        anchor = (shape > 0) & support[region]
+        if np.any(anchor) and np.count_nonzero(anchor & recovered[region]) > anchor.sum() / 2:
+            retained_lines.append(polygon)
+
+    recovered, retained_lines = complete_light_ink_marks(filtered, recovered, retained_lines, mark_groups)
+    # Render and OCR still receive the original RGB. The filtered image only
+    # proposes source evidence. Recovered components have a corroborated fill.
+    merged = probability.copy()
+    merged[recovered] = np.maximum(merged[recovered], np.maximum(inverted[recovered], np.nextafter(np.float32(max(native_cut, reverse_cut)), np.float32(1))))
+    return merged, lines + retained_lines, recovered
 
 
 def text_line_polygons(ink_probability, line_probability, learned_threshold):

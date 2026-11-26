@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -494,5 +495,100 @@ func TestAsyncJobTranslateDownloadAndRetranslate(t *testing.T) {
 	}
 	if analyzeCalls.Load() != 1 || renderCalls.Load() != 2 {
 		t.Fatalf("expected analyze=1 and render=2 after retranslate, got analyze=%d render=%d", analyzeCalls.Load(), renderCalls.Load())
+	}
+}
+
+func TestEventsSSEAndCompositeRawFallback(t *testing.T) {
+	cfg := config.Default()
+	cfg.DBPath = filepath.Join(t.TempDir(), "sse_test.db")
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	samplePNG := makeSmallPNG(32, 32)
+	w, err := st.EnsureWork(context.Background(), "InFlightWork", "ja", "zh-CN", "manga_rtl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageID, err := st.SavePage(context.Background(), w.ID, "Ch1", 0, "001.png", "hash1", dom.PageDOM{
+		SchemaVersion: 1, Width: 32, Height: 32, FormatProfile: "manga_rtl",
+	}, samplePNG, []byte{}, "layout_detected")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	engClient := engine.NewClient("http://127.0.0.1:1")
+	comp := narrative.NewCompilerWithBackend(cfg, testTranslationBackend{})
+	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
+	srv := New(cfg, st, engClient, orch, comp, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. In-flight page with empty CompositePNG must serve RawPNG fallback instead of 0-byte broken PNG
+	compResp, err := http.Get(ts.URL + "/api/v1/pages/" + "1" + "/composite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compBytes, _ := io.ReadAll(compResp.Body)
+	compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK || !bytes.Equal(compBytes, samplePNG) || compResp.Header.Get("X-Prism-Image-State") != "raw-fallback" {
+		t.Fatalf("expected raw-fallback PNG for page %d, got status=%d len=%d hdr=%q", pageID, compResp.StatusCode, len(compBytes), compResp.Header.Get("X-Prism-Image-State"))
+	}
+
+	// 2. SSE /api/v1/events must push initial snapshot and live per-unit updates immediately
+	sseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if !strings.HasPrefix(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", sseResp.Header.Get("Content-Type"))
+	}
+
+	reader := bufio.NewReader(sseResp.Body)
+	readEventData := func() string {
+		for {
+			line, rErr := reader.ReadString('\n')
+			if rErr != nil {
+				t.Fatalf("read SSE: %v", rErr)
+			}
+			if strings.HasPrefix(line, "data: ") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			}
+		}
+	}
+
+	// Initial empty snapshot arrives immediately
+	firstData := readEventData()
+	if !strings.Contains(firstData, `"jobs":[]`) {
+		t.Fatalf("unexpected initial SSE payload: %s", firstData)
+	}
+
+	// Trigger live job start + unit seed + progress update
+	snap := srv.jobs.Start("SSE Test", "Ch1", 2, nil)
+	srv.jobs.SeedUnits(snap.ID, []string{"001.jpg", "002.jpg"})
+	srv.jobs.Update(snap.ID, engine.TranslateProgressEvent{
+		Stage:          "translating",
+		WorkID:         w.ID,
+		UnitIndex:      0,
+		Filename:       "001.jpg",
+		CompletedUnits: 0,
+		Message:        "正在翻译 001.jpg",
+	})
+
+	var latestPayload string
+	for i := 0; i < 6; i++ {
+		latestPayload = readEventData()
+		if strings.Contains(latestPayload, `"stage":"translating"`) && strings.Contains(latestPayload, `"002.jpg"`) {
+			break
+		}
+	}
+	if !strings.Contains(latestPayload, `"stage":"translating"`) || !strings.Contains(latestPayload, `"002.jpg"`) {
+		t.Fatalf("SSE stream did not push per-unit progress update, last=%s", latestPayload)
 	}
 }

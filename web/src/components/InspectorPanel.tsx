@@ -15,6 +15,8 @@ import {
   IconTrash,
 } from "./Icons";
 
+import StudioTabs from "./StudioTabs";
+
 export type InspectorTab = "node" | "script" | "lore";
 
 interface InspectorPanelProps {
@@ -103,32 +105,15 @@ export default function InspectorPanel({
 
   return (
     <aside className="studio-sidebar right-sidebar">
-      <div className="inspector-tabs">
-        <button
-          type="button"
-          className={`tab-btn ${tab === "node" ? "active" : ""}`}
-          onClick={() => setTab("node")}
-        >
-          节点精修
-          {isDirty && <span className="dirty-dot" title="有未渲染改动" />}
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${tab === "script" ? "active" : ""}`}
-          onClick={() => setTab("script")}
-        >
-          全页台词 ({nodes.length})
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${tab === "lore" ? "active" : ""}`}
-          onClick={() => setTab("lore")}
-        >
-          人设术语
-        </button>
-      </div>
-
-      <div className="inspector-scroll">
+      <StudioTabs<InspectorTab> label="精修工具" panelId="inspector-content"
+        className="inspector-tabs" buttonClass="tab-btn" value={tab} onChange={setTab}
+        tabs={[
+          { value: "node", label: <>节点精修{isDirty && <span className="dirty-dot" title="有未渲染改动" />}</> },
+          { value: "script", label: `全页台词 (${nodes.length})` },
+          { value: "lore", label: "人设术语" },
+        ]}
+      />
+      <div className="inspector-scroll" role="tabpanel" id="inspector-content" aria-labelledby={`inspector-content-${tab}`}>
         {tab === "node" && (
           <div className="inspector-body">
             {activeNode ? (
@@ -674,6 +659,7 @@ export default function InspectorPanel({
             <button
               type="button"
               className="btn primary"
+              data-sakuga="celebrate"
               disabled={busy}
               onClick={() => onRerender(true)}
             >

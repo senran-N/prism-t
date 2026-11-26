@@ -7,6 +7,7 @@ import {
   IconCursor,
   IconHand,
   IconLayers,
+  IconMangaSparkle,
   IconMaximize,
   IconMinus,
   IconPlus,
@@ -246,9 +247,8 @@ export default function CanvasStage({
   const imgStyle: React.CSSProperties = (() => {
     if (!pageDOM) return {};
     if (zoomMode === "fit-h") {
-      const hOffset = viewMode === "side-by-side" ? (zenMode ? 116 : 186) : (zenMode ? 76 : 148);
       return {
-        maxHeight: `calc(100vh - ${hOffset}px)`,
+        maxHeight: viewMode === "side-by-side" ? "calc(100cqh - 2rem)" : "calc(100cqh - 2px)",
         maxWidth: "100%",
         width: "auto",
         height: "auto",
@@ -292,11 +292,12 @@ export default function CanvasStage({
           const [bx, by, bw, bh] = Array.isArray(n.bbox) && n.bbox.length === 4 ? n.bbox : [0, 0, 0, 0];
           const isSel = idx === selectedNodeIdx;
           const strokeCol = isSel
-            ? "#E11D48"
+            ? "#FF5FA8"
             : n.uncertainty?.needs_review
             ? "#D97706"
-            : "#0284C7";
-          const pillW = (n.reading_order ?? idx) + 1 >= 10 ? 30 : 24;
+            : "#8F8DF7";
+          const badgeBg = isSel ? "#1D1A4A" : n.uncertainty?.needs_review ? "#D97706" : "#1D1A4A";
+          const pillW = (n.reading_order ?? idx) + 1 >= 10 ? 32 : 24;
           const corners: { key: "nw" | "ne" | "sw" | "se"; cx: number; cy: number; cursor: string }[] = [
             { key: "nw", cx: bx, cy: by, cursor: "nwse-resize" },
             { key: "ne", cx: bx + bw, cy: by, cursor: "nesw-resize" },
@@ -332,9 +333,9 @@ export default function CanvasStage({
               {Array.isArray(n.bubble_polygon) && n.bubble_polygon.length >= 3 && (
                 <polygon
                   points={n.bubble_polygon.map((p) => `${p[0]},${p[1]}`).join(" ")}
-                  fill={isSel ? "rgba(225, 29, 72, 0.08)" : "rgba(2, 132, 199, 0.05)"}
+                  fill={isSel ? "rgba(255, 95, 168, 0.09)" : "rgba(143, 141, 247, 0.06)"}
                   stroke={strokeCol}
-                  strokeWidth={isSel ? 2.5 : 1.2}
+                  strokeWidth={isSel ? 2.6 : 1.4}
                   strokeDasharray="5 3"
                 />
               )}
@@ -343,14 +344,23 @@ export default function CanvasStage({
                 y={by}
                 width={bw}
                 height={bh}
-                fill={isSel ? "rgba(225, 29, 72, 0.14)" : "rgba(2, 132, 199, 0.03)"}
+                fill={isSel ? "rgba(255, 95, 168, 0.14)" : "rgba(143, 141, 247, 0.05)"}
                 stroke={strokeCol}
-                strokeWidth={isSel ? 3 : 1.6}
+                strokeWidth={isSel ? 3.2 : 1.8}
               />
-              <rect x={bx} y={Math.max(0, by - 20)} width={pillW} height={20} fill={strokeCol} />
+              <rect
+                x={bx}
+                y={Math.max(0, by - 22)}
+                width={pillW}
+                height={22}
+                rx={4}
+                fill={badgeBg}
+                stroke={isSel ? "#FF5FA8" : "#FFFFFF"}
+                strokeWidth={1.6}
+              />
               <text
                 x={bx + 6}
-                y={Math.max(14, by - 6)}
+                y={Math.max(15, by - 6)}
                 fill="#FFFFFF"
                 fontSize="13"
                 fontWeight="800"
@@ -367,9 +377,10 @@ export default function CanvasStage({
                     y={c.cy - handleSize / 2}
                     width={handleSize}
                     height={handleSize}
+                    rx={2}
                     fill="#FFFFFF"
-                    stroke="#E11D48"
-                    strokeWidth={2.2}
+                    stroke="#1D1A4A"
+                    strokeWidth={2.4}
                     style={{ cursor: c.cursor }}
                     onMouseDown={(e) => {
                       e.stopPropagation();
@@ -396,8 +407,8 @@ export default function CanvasStage({
             y={Math.min(dragAction.startY, dragAction.curY)}
             width={Math.abs(dragAction.curX - dragAction.startX)}
             height={Math.abs(dragAction.curY - dragAction.startY)}
-            fill="rgba(225, 29, 72, 0.16)"
-            stroke="#E11D48"
+            fill="rgba(255, 95, 168, 0.16)"
+            stroke="#FF5FA8"
             strokeWidth={3}
             strokeDasharray="6 4"
           />
@@ -409,9 +420,10 @@ export default function CanvasStage({
   return (
     <section className="canvas-column">
       <div className="canvas-toolbar">
-        <div className="segmented-control" role="tablist" aria-label="画布视图模式">
+        <div className="segmented-control" role="group" aria-label="画布视图模式">
           <button
             type="button"
+            aria-pressed={viewMode === "composite"}
             className={`seg-btn ${viewMode === "composite" ? "active" : ""}`}
             onClick={() => onChangeViewMode("composite")}
             title="译制成品（快捷键 1，按住 Space 瞬看原图）"
@@ -420,6 +432,7 @@ export default function CanvasStage({
           </button>
           <button
             type="button"
+            aria-pressed={viewMode === "split"}
             className={`seg-btn ${viewMode === "split" ? "active" : ""}`}
             onClick={() => onChangeViewMode("split")}
             title="左右拉帘对照（快捷键 2）"
@@ -428,6 +441,7 @@ export default function CanvasStage({
           </button>
           <button
             type="button"
+            aria-pressed={viewMode === "side-by-side"}
             className={`seg-btn ${viewMode === "side-by-side" ? "active" : ""}`}
             onClick={() => onChangeViewMode("side-by-side")}
             title="左右并排对照（快捷键 3）"
@@ -436,6 +450,7 @@ export default function CanvasStage({
           </button>
           <button
             type="button"
+            aria-pressed={viewMode === "raw"}
             className={`seg-btn ${viewMode === "raw" ? "active" : ""}`}
             onClick={() => onChangeViewMode("raw")}
             title="原始生肉图（快捷键 4）"
@@ -447,6 +462,7 @@ export default function CanvasStage({
         <div className="segmented-control" role="group" aria-label="画布交互工具">
           <button
             type="button"
+            aria-pressed={toolMode === "select"}
             className={`seg-btn ${toolMode === "select" ? "active-cyan" : ""}`}
             onClick={() => onChangeToolMode("select")}
             title="选择 / 拖动移动 / 拖拽四角缩放文本框 (V)"
@@ -455,6 +471,7 @@ export default function CanvasStage({
           </button>
           <button
             type="button"
+            aria-pressed={toolMode === "draw"}
             className={`seg-btn ${toolMode === "draw" ? "active" : ""}`}
             onClick={() => onChangeToolMode("draw")}
             title="在漏检文字处拖拽框选新增文本节点 (A)"
@@ -463,6 +480,7 @@ export default function CanvasStage({
           </button>
           <button
             type="button"
+            aria-pressed={toolMode === "pan"}
             className={`seg-btn ${toolMode === "pan" ? "active-cyan" : ""}`}
             onClick={() => onChangeToolMode("pan")}
             title="抓手拖动画布平移 (H)"
@@ -658,6 +676,9 @@ export default function CanvasStage({
         ) : (
           <div className="canvas-empty-hero">
             <div className="hero-card">
+              <span className="empty-speech-tag">
+                <IconMangaSparkle size={14} /> 精修台待命
+              </span>
               <h2>当前作品暂无页面</h2>
               <p>拖拽任意漫画图片或 .cbz/.zip 到窗口中，即可全自动去字、视觉翻译与无缝嵌字。</p>
               <button type="button" className="btn primary" onClick={onOpenUpload}>

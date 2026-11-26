@@ -336,7 +336,7 @@ func (s *Server) handleProxyCover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SourceKind        string             `json:"source_kind"` // "mangadex" | "opds" | "json_manifest" | "direct_urls" | "direct_archive" | "direct_gallery"
+		SourceKind        string             `json:"source_kind"` // "mangadex" | "opds" | "json_manifest" | "direct_urls" | "direct_archive" | "direct_gallery" | "webtoon"
 		WorkTitle         string             `json:"work_title"`
 		ChapterTitle      string             `json:"chapter_title"`
 		FormatProfile     string             `json:"format_profile"`
@@ -428,6 +428,9 @@ func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Re
 	if req.MaxPages > 0 && len(pages) > req.MaxPages {
 		pages = pages[:req.MaxPages]
 	}
+	if srcKind == "webtoon" && req.FormatProfile == "auto" {
+		req.FormatProfile = "webtoon_vertical"
+	}
 
 	totalExpected := len(pages)
 	if totalExpected == 0 && archiveURL != "" {
@@ -440,6 +443,16 @@ func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Re
 		srcKind = "online_source"
 	}
 	s.jobs.SetSourceKind(snap.ID, srcKind)
+	if len(pages) > 0 {
+		names := make([]string, len(pages))
+		for i, p := range pages {
+			names[i] = p.Filename
+		}
+		s.jobs.SeedUnits(snap.ID, names)
+		if refreshed, ok := s.jobs.Get(snap.ID); ok {
+			snap = refreshed
+		}
+	}
 
 	go func() {
 		defer cancel()
@@ -458,6 +471,11 @@ func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Re
 				return
 			}
 			s.jobs.MarkDownloaded(snap.ID, len(inputPages), len(inputPages), inputPages[0].Filename)
+			seedNames := make([]string, len(inputPages))
+			for i, pg := range inputPages {
+				seedNames[i] = pg.Filename
+			}
+			s.jobs.SeedUnits(snap.ID, seedNames)
 			work, results, runErr = s.orch.TranslatePages(jobCtx, inputPages, engine.TranslateBatchOptions{
 				WorkTitle:     req.WorkTitle,
 				ChapterTitle:  req.ChapterTitle,
@@ -466,6 +484,9 @@ func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Re
 				AnalyzeOnly:   req.AnalyzeOnly,
 				OnProgress: func(ev engine.TranslateProgressEvent) {
 					s.jobs.Update(snap.ID, ev)
+				},
+				OnPageError: func(idx int, filename string, pageErr error) {
+					s.jobs.RecordUnitError(snap.ID, idx, filename, pageErr)
 				},
 			})
 		} else {
@@ -498,6 +519,9 @@ func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Re
 				AnalyzeOnly:   req.AnalyzeOnly,
 				OnProgress: func(ev engine.TranslateProgressEvent) {
 					s.jobs.Update(snap.ID, ev)
+				},
+				OnPageError: func(idx int, filename string, pageErr error) {
+					s.jobs.RecordUnitError(snap.ID, idx, filename, pageErr)
 				},
 			})
 		}

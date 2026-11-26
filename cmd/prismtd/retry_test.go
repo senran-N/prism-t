@@ -98,3 +98,96 @@ func TestRetryRequiresExactlyOneStoredScope(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamFailureLogReflectsRecoveredPages(t *testing.T) {
+	root := t.TempDir()
+	in, out := filepath.Join(root, "input"), filepath.Join(root, "output")
+	if err := os.Mkdir(in, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var raster bytes.Buffer
+	if err := png.Encode(&raster, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	first, second := filepath.Join(in, "001.png"), filepath.Join(in, "002.png")
+	if err := os.WriteFile(first, raster.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, []byte("invalid PNG"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		case "/v1/analyze":
+			json.NewEncoder(w).Encode(engine.AnalyzeResponse{
+				DOM:                dom.PageDOM{Width: 2, Height: 2, FormatProfile: "comic_ltr"},
+				CleanPreviewPNGB64: base64.StdEncoding.EncodeToString(raster.Bytes()),
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+	args := []string{"--in", in, "--out", out, "--db", filepath.Join(root, "work.db"), "--engine-url", server.URL, "--profile", "comic_ltr", "--resume", "--continue-on-error", "--analyze-only"}
+	if err := runTranslate(args); err == nil {
+		t.Fatal("corrupt input did not fail the batch")
+	}
+	logPath := filepath.Join(out, "_failed_pages.jsonl")
+	logData, err := os.ReadFile(logPath)
+	var failure struct {
+		Filename string `json:"filename"`
+		Index    int    `json:"index"`
+	}
+	if err != nil || json.Unmarshal(logData, &failure) != nil || failure.Filename != "002.png" || failure.Index != 1 {
+		t.Fatalf("unexpected first-run failure log: %q, %v", logData, err)
+	}
+	if err := os.WriteFile(second, raster.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTranslate(args); err != nil {
+		t.Fatalf("resume after repairing the input: %v", err)
+	}
+	if logData, err := os.ReadFile(logPath); err != nil || len(logData) != 0 {
+		t.Fatalf("successful resume retained stale failures: %q, %v", logData, err)
+	}
+	for _, name := range []string{"001.png", "002.png"} {
+		if png, err := os.ReadFile(filepath.Join(out, name)); err != nil || !bytes.Equal(png, raster.Bytes()) {
+			t.Fatalf("missing completed output %s: %v", name, err)
+		}
+	}
+}
+
+func TestExportDoesNotReplaceArchiveWhenAPageIsPending(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "pending.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := st.EnsureWork(ctx, "pending", "ja", "zh-CN", "manga_rtl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.SavePage(ctx, work.ID, "1", 0, "001.png", "pending", dom.PageDOM{}, []byte{1}, []byte{2}, "translation_pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(root, "work.cbz")
+	previous := []byte("previous export")
+	if err := os.WriteFile(destination, previous, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runExport([]string{"--work-id", "1", "--db", dbPath, "--out", destination}); err == nil {
+		t.Fatal("pending analysis preview was archived as a translated page")
+	}
+	data, err := os.ReadFile(destination)
+	if err != nil || !bytes.Equal(data, previous) {
+		t.Fatalf("existing output was altered: %q, %v", data, err)
+	}
+}

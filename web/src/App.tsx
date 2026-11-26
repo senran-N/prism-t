@@ -12,23 +12,32 @@ import type {
   WorkItem,
 } from "./types";
 import SettingsModal from "./SettingsModal";
-import UploadModal from "./components/UploadModal";
-import SourceModal from "./components/SourceModal";
+import ImportModal from "./components/ImportModal";
+import type { ImportModalTab } from "./components/ImportModal";
+import JobMonitorDrawer, { stageShortLabel } from "./components/JobMonitorDrawer";
 import BookshelfView from "./components/BookshelfView";
+import { playControlFocus, playControlImpact } from "./utils/controlImpact";
+import { playToastSkid } from "./utils/sakugaFx";
 import PageFilmstrip from "./components/PageFilmstrip";
 import CanvasStage from "./components/CanvasStage";
 import type { CanvasToolMode, CanvasViewMode } from "./components/CanvasStage";
 import InspectorPanel from "./components/InspectorPanel";
+import { useJobStream } from "./hooks/useJobStream";
 import {
+  IconActivity,
+  IconAlert,
   IconBookshelf,
+  IconBrandMark,
+  IconCheck,
+  IconChevronDown,
   IconClose,
   IconDownload,
-  IconGlobe,
   IconHelp,
   IconPanelLeft,
   IconPanelRight,
   IconPlus,
   IconSettings,
+  IconSparkles,
   IconStudio,
 } from "./components/Icons";
 import { extractFilesFromDataTransfer } from "./utils/folderFiles";
@@ -41,6 +50,34 @@ interface ToastItem {
   id: number;
   kind: "ok" | "err" | "info";
   text: string;
+}
+
+function SakugaToastCard({ toast }: { toast: ToastItem }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      playToastSkid(el.getBoundingClientRect(), toast.kind);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [toast.id, toast.kind]);
+
+  return (
+    <div ref={ref} className={`toast-item ${toast.kind}`}>
+      <span className="toast-badge" aria-hidden="true">
+        {toast.kind === "ok" ? (
+          <IconCheck size={13} />
+        ) : toast.kind === "err" ? (
+          <IconAlert size={13} />
+        ) : (
+          <IconSparkles size={13} />
+        )}
+      </span>
+      <span>{toast.text}</span>
+    </div>
+  );
 }
 
 function readInitialToken(): string {
@@ -75,14 +112,16 @@ function readInitialToken(): string {
   }
 }
 
-function compactDeviceLabel(health: HealthResponse | null): string {
-  if (!health?.engine_connected) return "离线";
+function compactSystemLabel(health: HealthResponse | null): string {
+  if (!health?.engine_connected) return "引擎离线";
   const hw = health.engine?.hardware;
-  if (!hw) return health.device.toUpperCase();
-  if (hw.cuda_available && hw.vram_total_mb > 0) {
-    return `${hw.active_device.toUpperCase()} ${(hw.vram_total_mb / 1024).toFixed(0)}G`;
-  }
-  return `${hw.active_device.toUpperCase()} ${hw.cpu_threads}C`;
+  const dev = hw
+    ? hw.cuda_available && hw.vram_total_mb > 0
+      ? `${hw.active_device.toUpperCase()} ${(hw.vram_total_mb / 1024).toFixed(0)}G`
+      : `${hw.active_device.toUpperCase()} ${hw.cpu_threads}C`
+    : health.device.toUpperCase();
+  const llm = health.llm_configured ? health.llm_model || "模型就绪" : "未配模型";
+  return `${dev} · ${llm}`;
 }
 
 async function parseJsonSafe(res: Response): Promise<Record<string, any>> {
@@ -116,45 +155,84 @@ export default function App() {
   const [pageDOM, setPageDOM] = useState<PageDOM | null>(null);
   const [savedDOMSnapshot, setSavedDOMSnapshot] = useState<string>("");
   const [selectedNodeIdx, setSelectedNodeIdx] = useState<number>(0);
-  const [cacheBust, setCacheBust] = useState<number>(Date.now());
+  // Per-page cache version map: prevents global thumbnail flicker when a single page updates
+  const [pageVersions, setPageVersions] = useState<Record<number, number>>({});
 
   const [viewMode, setViewMode] = useState<CanvasViewMode>("composite");
   const [toolMode, setToolMode] = useState<CanvasToolMode>("select");
   const [showOverlay, setShowOverlay] = useState<boolean>(false);
   const [peekingRaw, setPeekingRaw] = useState<boolean>(false);
   const [zenMode, setZenMode] = useState<boolean>(false);
-  const [leftOpen, setLeftOpen] = useState<boolean>(true);
-  const [rightOpen, setRightOpen] = useState<boolean>(true);
+  const [leftOpen, setLeftOpen] = useState(() => !window.matchMedia("(max-width: 760px)").matches);
+  const [rightOpen, setRightOpen] = useState(() => !window.matchMedia("(max-width: 760px)").matches);
 
   const [glossary, setGlossary] = useState<GlossaryTerm[]>([]);
   const [personas, setPersonas] = useState<CharacterPersona[]>([]);
   const [relations, setRelations] = useState<CharacterRelation[]>([]);
 
-  const [activeJob, setActiveJob] = useState<TranslationJob | null>(null);
   const [targetLang, setTargetLang] = useState<string>("zh-CN");
   const [busy, setBusy] = useState<boolean>(false);
   const [translatingNode, setTranslatingNode] = useState<boolean>(false);
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
-  const [uploadOpen, setUploadOpen] = useState<boolean>(false);
-  const [sourcesOpen, setSourcesOpen] = useState<boolean>(false);
+  const [importOpen, setImportOpen] = useState<boolean>(false);
+  const [importInitialTab, setImportInitialTab] = useState<ImportModalTab>("local");
+  const [jobsDrawerOpen, setJobsDrawerOpen] = useState<boolean>(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
+
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
   const [droppedFolderName, setDroppedFolderName] = useState<string>("");
   const [globalDragging, setGlobalDragging] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const lastAutoOpenedPageRef = useRef<number>(0);
-  const lastCompletedJobRef = useRef<string>("");
   const dragCounterRef = useRef<number>(0);
   const toastIdRef = useRef<number>(1);
+  const selectedWorkIdRef = useRef<number>(0);
+  const selectedPageIdRef = useRef<number>(0);
+  const reviewOnlyRef = useRef<boolean>(false);
+  const isDirtyRef = useRef<boolean>(false);
+
+  const isDirty = Boolean(pageDOM && savedDOMSnapshot && JSON.stringify(pageDOM) !== savedDOMSnapshot);
+
+  useEffect(() => {
+    selectedWorkIdRef.current = selectedWorkId;
+  }, [selectedWorkId]);
+  useEffect(() => {
+    selectedPageIdRef.current = selectedPageId;
+  }, [selectedPageId]);
+  useEffect(() => {
+    reviewOnlyRef.current = reviewOnly;
+  }, [reviewOnly]);
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onDocClick = () => setExportMenuOpen(false);
+    window.addEventListener("click", onDocClick);
+    return () => window.removeEventListener("click", onDocClick);
+  }, [exportMenuOpen]);
 
   const pushToast = useCallback((kind: ToastItem["kind"], text: string) => {
     const id = toastIdRef.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    setToasts((prev) => [...prev.slice(-2), { id, kind, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
+    }, 3800);
+  }, []);
+
+  const bumpPageVersions = useCallback((pageIds: number[]) => {
+    if (pageIds.length === 0) return;
+    const stamp = Date.now();
+    setPageVersions((prev) => {
+      const next = { ...prev };
+      for (const id of pageIds) {
+        if (id > 0) next[id] = stamp;
+      }
+      return next;
+    });
   }, []);
 
   const authHeaders = useCallback(
@@ -179,8 +257,6 @@ export default function App() {
       // ignore
     }
   }, []);
-
-  const isDirty = Boolean(pageDOM && savedDOMSnapshot && JSON.stringify(pageDOM) !== savedDOMSnapshot);
 
   const fetchHealth = useCallback(async () => {
     try {
@@ -222,41 +298,44 @@ export default function App() {
     return [];
   }, []);
 
-  const fetchPages = useCallback(
-    async (workId: number, revOnly: boolean) => {
-      if (!workId) {
-        setPages([]);
-        setSelectedPageId(0);
-        setPageDOM(null);
-        setSavedDOMSnapshot("");
-        return;
-      }
-      const qs = new URLSearchParams();
-      qs.set("work_id", String(workId));
-      if (revOnly) qs.set("needs_review", "true");
-      try {
-        const res = await fetch(`/api/v1/pages?${qs.toString()}`);
-        if (res.ok) {
-          const data = await res.json();
-          const raw = Array.isArray(data) ? data : data?.pages;
-          const safe = Array.isArray(raw) ? (raw as PageSummary[]) : [];
-          setPages(safe);
-          if (safe.length > 0 && !safe.some((p) => p.id === selectedPageId)) {
+  // Decoupled from selectedPageId so switching pages NEVER refetches page list or personas
+  const fetchPages = useCallback(async (workId: number, revOnly: boolean, preferredPageId?: number) => {
+    if (!workId) {
+      setPages([]);
+      setSelectedPageId(0);
+      setPageDOM(null);
+      setSavedDOMSnapshot("");
+      return;
+    }
+    const qs = new URLSearchParams();
+    qs.set("work_id", String(workId));
+    if (revOnly) qs.set("needs_review", "true");
+    try {
+      const res = await fetch(`/api/v1/pages?${qs.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        const raw = Array.isArray(data) ? data : data?.pages;
+        const safe = Array.isArray(raw) ? (raw as PageSummary[]) : [];
+        setPages(safe);
+        const curSel = preferredPageId && preferredPageId > 0 ? preferredPageId : selectedPageIdRef.current;
+        if (safe.length > 0) {
+          if (curSel > 0 && safe.some((p) => p.id === curSel)) {
+            if (preferredPageId && preferredPageId > 0) setSelectedPageId(preferredPageId);
+          } else {
             setSelectedPageId(safe[0].id);
-          } else if (safe.length === 0) {
-            setSelectedPageId(0);
-            setPageDOM(null);
-            setSavedDOMSnapshot("");
           }
+        } else {
+          setSelectedPageId(0);
+          setPageDOM(null);
+          setSavedDOMSnapshot("");
         }
-      } catch {
-        // ignore
       }
-    },
-    [selectedPageId]
-  );
+    } catch {
+      // ignore
+    }
+  }, []);
 
-  const fetchPageDetail = useCallback(async (pageId: number) => {
+  const fetchPageDetail = useCallback(async (pageId: number, preserveSelection = false) => {
     if (!pageId) return;
     try {
       const res = await fetch(`/api/v1/pages/${pageId}/dom`);
@@ -265,7 +344,9 @@ export default function App() {
         const data = (payload?.dom ? payload.dom : payload) as PageDOM;
         setPageDOM(data);
         setSavedDOMSnapshot(JSON.stringify(data));
-        setSelectedNodeIdx(0);
+        if (!preserveSelection) {
+          setSelectedNodeIdx(0);
+        }
       }
     } catch {
       // ignore
@@ -287,24 +368,49 @@ export default function App() {
     }
   }, []);
 
-  const fetchActiveJobs = useCallback(async () => {
-    try {
-      const res = await fetch("/api/v1/jobs");
-      if (!res.ok) return;
-      const data = await res.json();
-      const jobs = (data.jobs || []) as TranslationJob[];
-      const running = jobs.find((j) => j.status === "running");
-      if (running) setActiveJob(running);
-    } catch {
-      // ignore
-    }
-  }, []);
+  // Real-time SSE job synchronization (replaces broken 900ms interval polling!)
+  const { jobs, activeJob, latestJob, connectionState, upsertOptimisticJob } = useJobStream({
+    onUnitProgress: (job, newlyDonePageIds) => {
+      bumpPageVersions(newlyDonePageIds);
+      void fetchWorks();
+      if (job.work_id > 0 && selectedWorkIdRef.current === job.work_id) {
+        void fetchPages(job.work_id, reviewOnlyRef.current);
+        void fetchWorkPersonas(job.work_id);
+        // If the user is currently viewing one of the newly finished pages without unsaved edits,
+        // refresh its DOM silently so the translated overlay appears seamlessly.
+        if (
+          selectedPageIdRef.current > 0 &&
+          newlyDonePageIds.includes(selectedPageIdRef.current) &&
+          !isDirtyRef.current
+        ) {
+          void fetchPageDetail(selectedPageIdRef.current, true);
+        }
+      }
+    },
+    onJobTerminal: (job) => {
+      bumpPageVersions(job.page_ids || []);
+      void fetchWorks();
+      if (job.work_id > 0 && selectedWorkIdRef.current === job.work_id) {
+        void fetchPages(job.work_id, reviewOnlyRef.current);
+        void fetchWorkPersonas(job.work_id);
+        if (selectedPageIdRef.current > 0 && !isDirtyRef.current) {
+          void fetchPageDetail(selectedPageIdRef.current, true);
+        }
+      }
+      if (job.status === "completed") {
+        pushToast("ok", `《${job.work_title}》已完成 (${job.page_ids?.length || 0} 页)`);
+      } else if (job.status === "failed") {
+        pushToast("err", `《${job.work_title}》失败：${job.error || "请打开任务观测台查看日志"}`);
+      } else if (job.status === "canceled") {
+        pushToast("info", `《${job.work_title}》已中止，已完成页面已保留`);
+      }
+    },
+  });
 
   useEffect(() => {
     void fetchHealth();
     void fetchWorks();
-    void fetchActiveJobs();
-  }, [fetchHealth, fetchWorks, fetchActiveJobs]);
+  }, [fetchHealth, fetchWorks]);
 
   useEffect(() => {
     void checkAuth();
@@ -323,68 +429,7 @@ export default function App() {
     }
   }, [selectedPageId, fetchPageDetail]);
 
-  // Poll live background job (supports streaming download-while-translating!)
-  useEffect(() => {
-    if (!activeJob || activeJob.status !== "running") return;
-    let cancelled = false;
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await fetch(`/api/v1/jobs/${activeJob.id}`);
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        const job = data.job as TranslationJob;
-        if (!job || cancelled) return;
-        setActiveJob(job);
-
-        const pageCount = job.page_ids ? job.page_ids.length : 0;
-        if (pageCount > 0) {
-          const latestPage = job.page_ids[pageCount - 1];
-          if (latestPage !== lastAutoOpenedPageRef.current) {
-            lastAutoOpenedPageRef.current = latestPage;
-            await fetchWorks();
-            if (job.work_id > 0) {
-              if (selectedWorkId === job.work_id || appView === "reader") {
-                await fetchPages(job.work_id, reviewOnly);
-              }
-              if (pageCount === 1) {
-                setSelectedWorkId(job.work_id);
-                setSelectedPageId(job.page_ids[0]);
-                setCacheBust(Date.now());
-                setAppView("reader");
-                pushToast("ok", `《${job.work_title}》第 1 页已译完，现在即可边看边等！`);
-              } else if (selectedWorkId === job.work_id) {
-                setCacheBust(Date.now());
-              }
-            }
-          }
-        }
-
-        if (job.status !== "running" && lastCompletedJobRef.current !== job.id) {
-          lastCompletedJobRef.current = job.id;
-          await fetchWorks();
-          if (job.work_id > 0) {
-            await fetchPages(job.work_id, reviewOnly);
-          }
-          setCacheBust(Date.now());
-          if (job.status === "completed") {
-            pushToast("ok", `《${job.work_title}》全部 ${job.page_ids?.length || 0} 页译制完成`);
-          } else if (job.status === "failed") {
-            pushToast("err", job.error || "翻译任务执行失败");
-          } else if (job.status === "canceled") {
-            pushToast("info", "后台任务已中止，已译页面已保留");
-          }
-        }
-      } catch {
-        // transient
-      }
-    }, 900);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [activeJob, appView, fetchPages, fetchWorks, pushToast, reviewOnly, selectedWorkId]);
-
-  // Global window drag-and-drop -> UploadModal
+  // Global window drag-and-drop -> Unified ImportModal
   useEffect(() => {
     const onDragEnter = (e: DragEvent) => {
       if (!e.dataTransfer?.types?.includes("Files")) return;
@@ -414,7 +459,8 @@ export default function App() {
         }
         setDroppedFiles(extracted);
         setDroppedFolderName(folderName);
-        setUploadOpen(true);
+        setImportInitialTab("local");
+        setImportOpen(true);
       });
     };
     window.addEventListener("dragenter", onDragEnter);
@@ -427,7 +473,7 @@ export default function App() {
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, []);
+  }, [pushToast]);
 
   const currentPagePos = pages.findIndex((p) => p.id === selectedPageId);
 
@@ -446,14 +492,14 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (shortcutsOpen) return setShortcutsOpen(false);
-        if (uploadOpen) return setUploadOpen(false);
-        if (sourcesOpen) return setSourcesOpen(false);
+        if (jobsDrawerOpen) return setJobsDrawerOpen(false);
+        if (importOpen) return setImportOpen(false);
         if (settingsOpen) return setSettingsOpen(false);
         if (toolMode === "draw") return setToolMode("select");
         if (zenMode) return setZenMode(false);
         return;
       }
-      if (isEditableElement(e.target) || settingsOpen || uploadOpen || sourcesOpen) return;
+      if (isEditableElement(e.target) || settingsOpen || importOpen || jobsDrawerOpen) return;
       if (appView !== "reader") return;
 
       if (e.code === "Space") {
@@ -505,22 +551,34 @@ export default function App() {
     appView,
     goNextPage,
     goPrevPage,
+    importOpen,
+    jobsDrawerOpen,
     pageDOM?.nodes?.length,
     settingsOpen,
     shortcutsOpen,
-    sourcesOpen,
     toolMode,
-    uploadOpen,
     zenMode,
   ]);
 
-  // ==================== Bookshelf & Page Management ====================
+  // ==================== Navigation & Bookshelf Actions ====================
 
-  const handleOpenWork = (workId: number) => {
+  const handleOpenImport = (tab: ImportModalTab = "local") => {
+    setDroppedFiles([]);
+    setDroppedFolderName("");
+    setImportInitialTab(tab);
+    setImportOpen(true);
+  };
+
+  const handleOpenWork = (workId: number, pageId?: number) => {
     setSelectedWorkId(workId);
-    setSelectedPageId(0);
     setReviewOnly(false);
     setAppView("reader");
+    if (pageId && pageId > 0) {
+      setSelectedPageId(pageId);
+      void fetchPages(workId, false, pageId);
+    } else if (workId !== selectedWorkId) {
+      setSelectedPageId(0);
+    }
   };
 
   const handleRenameWork = async (workId: number, title: string) => {
@@ -561,7 +619,7 @@ export default function App() {
         setSavedDOMSnapshot("");
         setAppView("bookshelf");
       }
-      pushToast("info", "已永久删除该作品及关联页面");
+      pushToast("info", "已删除该作品");
     } catch (err) {
       pushToast("err", String(err));
     }
@@ -588,56 +646,6 @@ export default function App() {
     }
   };
 
-  // ==================== Upload & Job Handlers ====================
-
-  const handleUploadSubmit = async (payload: {
-    files: File[];
-    refFiles: File[];
-    workTitle: string;
-    chapterTitle: string;
-    formatProfile: string;
-    targetLang: string;
-    analyzeOnly: boolean;
-  }): Promise<boolean> => {
-    setBusy(true);
-    try {
-      const fd = new FormData();
-      fd.append("work_title", payload.workTitle);
-      fd.append("chapter_title", payload.chapterTitle);
-      fd.append("format_profile", payload.formatProfile);
-      fd.append("target_lang", payload.targetLang);
-      fd.append("analyze_only", String(payload.analyzeOnly));
-      payload.files.forEach((f) => fd.append("files", f));
-      payload.refFiles.forEach((f) => fd.append("ref_files", f));
-
-      const res = await fetch("/api/v1/jobs/translate", {
-        method: "POST",
-        headers: authHeaders(false),
-        body: fd,
-      });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        pushToast("err", data.error || `提交失败: HTTP ${res.status}`);
-        if (res.status === 412 || res.status === 401) setSettingsOpen(true);
-        return false;
-      }
-      if (data.job) {
-        const job = data.job as TranslationJob;
-        lastAutoOpenedPageRef.current = 0;
-        lastCompletedJobRef.current = "";
-        setActiveJob(job);
-        pushToast("info", `已提交《${payload.workTitle}》(${payload.files.length} 文件)，后台加速处理中`);
-        return true;
-      }
-      return false;
-    } catch (err) {
-      pushToast("err", String(err));
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleCancelJob = async (jobId: string) => {
     try {
       const res = await fetch(`/api/v1/jobs/${jobId}/cancel`, {
@@ -646,7 +654,7 @@ export default function App() {
       });
       if (res.ok) {
         const data = await res.json();
-        if (data.job) setActiveJob(data.job);
+        if (data.job) upsertOptimisticJob(data.job as TranslationJob);
         pushToast("info", "正在中止当前任务...");
       }
     } catch (err) {
@@ -756,7 +764,7 @@ export default function App() {
       setSelectedNodeIdx(nextNodes.length - 1);
       setShowOverlay(true);
       setRightOpen(true);
-      pushToast("info", "已新增手动文本框，可点击「AI 识图翻译」或手填译文后点击「实时重排」");
+      pushToast("info", "已新增手动文本框，可点击「AI 识图翻译」或输入译文后重排");
     },
     [pageDOM, pushToast]
   );
@@ -782,7 +790,7 @@ export default function App() {
         setSelectedNodeIdx(Math.max(0, Math.min(idx, nodes.length - 1)));
         return { ...prev, nodes };
       });
-      pushToast("info", "已移除该文本框，点击「实时重排」即可无损还原底图原画");
+      pushToast("info", "已移除文本框，点击「实时重排」即可还原原画");
     },
     [pushToast]
   );
@@ -809,7 +817,7 @@ export default function App() {
         return;
       }
       if (!data.is_text || (!data.target_text && !data.source_text)) {
-        pushToast("info", "模型未在该框内识别到有效文字，可直接手动输入译文");
+        pushToast("info", "框内未识别到有效文字，可直接手动输入译文");
         return;
       }
       updateNodeAt(idx, (n) => ({
@@ -818,7 +826,7 @@ export default function App() {
         target_text: data.target_text || n.target_text,
         target_segments: Array.isArray(data.target_segments) ? data.target_segments : [],
       }));
-      pushToast("ok", "单框 AI 识图翻译完成！点击「实时重排」立即擦除并嵌字");
+      pushToast("ok", "单框识别翻译完成，点击「实时重排」即可嵌字");
     } catch (err) {
       pushToast("err", String(err));
     } finally {
@@ -830,7 +838,7 @@ export default function App() {
     if (!savedDOMSnapshot) return;
     try {
       setPageDOM(JSON.parse(savedDOMSnapshot) as PageDOM);
-      pushToast("info", "已还原未保存的节点改动");
+      pushToast("info", "已还原未保存改动");
     } catch {
       // ignore
     }
@@ -853,13 +861,13 @@ export default function App() {
       }
       setPageDOM(data.dom);
       setSavedDOMSnapshot(JSON.stringify(data.dom));
-      setCacheBust(Date.now());
+      bumpPageVersions([selectedPageId]);
       await fetchWorks();
       if (selectedWorkId > 0) await fetchPages(selectedWorkId, reviewOnly);
       pushToast(
         "ok",
         markReviewed
-          ? "已标记审校通过并保存成品"
+          ? "已标记审校通过"
           : `重排完成 (${Math.round(data.dom?.metrics?.render_ms || 0)}ms · L∞=${data.dom?.metrics?.unmasked_linf ?? 0})`
       );
     } catch (err) {
@@ -886,10 +894,10 @@ export default function App() {
       }
       setPageDOM(data.dom);
       setSavedDOMSnapshot(JSON.stringify(data.dom));
-      setCacheBust(Date.now());
+      bumpPageVersions([selectedPageId]);
       await fetchWorks();
       if (selectedWorkId > 0) await fetchPages(selectedWorkId, reviewOnly);
-      pushToast("ok", `AI 重译完成 (${Math.round(data.elapsed_ms || 0)}ms)`);
+      pushToast("ok", "本页 AI 重译完成");
     } catch (err) {
       pushToast("err", String(err));
     } finally {
@@ -963,7 +971,7 @@ export default function App() {
         return false;
       }
       await fetchWorkPersonas(selectedWorkId);
-      pushToast("ok", "已绑定跨话称谓关系");
+      pushToast("ok", "已绑定称谓关系");
       return true;
     } catch (err) {
       pushToast("err", String(err));
@@ -982,43 +990,60 @@ export default function App() {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      pushToast("info", "已复制原文到剪贴板");
+      pushToast("info", "已复制到剪贴板");
     } catch {
       pushToast("err", "浏览器拒绝写入剪贴板");
     }
   };
 
   const llmReady = Boolean(health?.llm_configured);
+  const currentWork = works.find((w) => w.id === selectedWorkId) || null;
   const pageCounterLabel =
-    pages.length > 0 && currentPagePos >= 0 ? `${currentPagePos + 1} / ${pages.length}` : "";
+    pages.length > 0 && currentPagePos >= 0 ? `${reviewOnly ? "待审 " : ""}${currentPagePos + 1} / ${pages.length}` : "";
+  const selectedPageCacheKey = selectedPageId > 0 ? pageVersions[selectedPageId] || 1 : 1;
 
   const effectiveLeftOpen = !zenMode && leftOpen;
   const effectiveRightOpen = !zenMode && rightOpen;
 
+  const runningTotal = activeJob ? Math.max(1, activeJob.total_units || 1) : 1;
+  const runningPct = activeJob
+    ? Math.min(100, Math.round((activeJob.completed_units / runningTotal) * 100))
+    : 0;
+  const hasRecentFailure = !activeJob && latestJob?.status === "failed";
+
   return (
-    <div className={`studio-shell ${zenMode ? "zen-mode" : ""}`}>
+    <div
+      className={`studio-shell view-${appView} ${zenMode ? "zen-mode" : ""}`}
+      onClickCapture={playControlImpact}
+      onFocusCapture={playControlFocus}
+    >
       {!zenMode && (
         <header className="studio-topbar">
+          {/* Zone 1: Brand + Clean 2-Workspace Switch */}
           <div className="topbar-left">
             <button
               type="button"
               className="brand-mark brand-btn"
               onClick={() => setAppView("bookshelf")}
-              title="返回漫画书架"
+              title="返回书架"
             >
-              PRISM-T <span className="brand-tag mono">STUDIO</span>
+              <IconBrandMark size={28} />
+              <span className="brand-wordmark">Prism-T</span>
+              <span className="brand-manga-stamp">漫画工坊</span>
             </button>
 
-            <div className="segmented-control" role="tablist" aria-label="主视图切换">
+            <div className="segmented-control" role="group" aria-label="主视图">
               <button
                 type="button"
+                aria-pressed={appView === "bookshelf"}
                 className={`seg-btn ${appView === "bookshelf" ? "active" : ""}`}
                 onClick={() => setAppView("bookshelf")}
               >
-                <IconBookshelf size={14} /> 书架 ({works.length})
+                <IconBookshelf size={13} /> 书架
               </button>
               <button
                 type="button"
+                aria-pressed={appView === "reader"}
                 className={`seg-btn ${appView === "reader" ? "active" : ""}`}
                 onClick={() => {
                   if (selectedWorkId === 0 && works.length > 0) {
@@ -1027,118 +1052,146 @@ export default function App() {
                   setAppView("reader");
                 }}
               >
-                <IconStudio size={14} /> 精修台
+                <IconStudio size={13} /> 精修台
               </button>
             </div>
-
-            <button
-              type="button"
-              className="status-chip mono"
-              onClick={() => setSettingsOpen(true)}
-              title="查看硬件与模型运行设置"
-            >
-              <span className={`dot ${health?.engine_connected ? "ok" : "err"}`} />
-              {compactDeviceLabel(health)}
-            </button>
-
-            <button
-              type="button"
-              className={`status-chip mono ${llmReady ? "" : "warn"}`}
-              onClick={() => setSettingsOpen(true)}
-              title="配置大模型接口"
-            >
-              <span className={`dot ${llmReady ? "ok" : "warn"}`} />
-              {llmReady ? health?.llm_model || "模型就绪" : "未配置模型"}
-            </button>
           </div>
 
+          {/* Zone 2: Calm Contextual Title (Reader only) */}
+          <div className="topbar-center">
+            {appView === "reader" && currentWork && (
+              <div className="topbar-context mono" title={currentWork.title}>
+                <span className="topbar-work-name">{currentWork.title}</span>
+                {pageCounterLabel && <span className="topbar-page-num">{pageCounterLabel}</span>}
+              </div>
+            )}
+          </div>
+
+          {/* Zone 3: Focused Actions (Task Pill · Import · Export▾ · System/Settings) */}
           <div className="topbar-right">
             <button
               type="button"
-              className="btn btn-sm cyan"
-              onClick={() => setSourcesOpen(true)}
-              title="从在线漫画源边下载边翻译"
+              className={`task-pill mono ${activeJob ? "is-running" : hasRecentFailure ? "is-failed" : ""}`}
+              onClick={() => setJobsDrawerOpen(true)}
+              title="打开实时任务观测面板"
             >
-              <IconGlobe size={14} /> 漫源
+              <IconActivity size={13} />
+              {activeJob ? (
+                <>
+                  <span>
+                    {stageShortLabel(activeJob.current_stage)} {activeJob.completed_units}/
+                    {activeJob.total_units || "?"}
+                  </span>
+                  <span className="task-pill-bar">
+                    <span style={{ width: `${runningPct}%` }} />
+                  </span>
+                </>
+              ) : hasRecentFailure ? (
+                <span>任务失败</span>
+              ) : (
+                <span>任务{jobs.length > 0 ? ` (${jobs.length})` : ""}</span>
+              )}
             </button>
 
-            <button
+            {appView === "reader" && <button
               type="button"
               className="btn btn-sm primary"
-              onClick={() => {
-                setDroppedFiles([]);
-                setDroppedFolderName("");
-                setUploadOpen(true);
-              }}
-              title="导入本地图片或 CBZ/ZIP"
+              onClick={() => handleOpenImport("local")}
             >
-              <IconPlus size={14} /> 导入
-            </button>
+              <IconPlus size={13} /> 导入
+            </button>}
 
             {appView === "reader" && selectedPageId > 0 && (
-              <div className="export-group">
-                <a
+              <div className="export-dropdown-wrap">
+                <button
+                  type="button"
                   className="btn btn-sm"
-                  href={`/api/v1/pages/${selectedPageId}/composite?download=1&t=${cacheBust}`}
-                  download
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExportMenuOpen((v) => !v);
+                  }}
                 >
-                  <IconDownload size={13} /> PNG
-                </a>
-                <a
-                  className="btn btn-sm"
-                  href={`/api/v1/pages/${selectedPageId}/export/psd`}
-                  download
-                >
-                  <IconDownload size={13} /> PSD
-                </a>
-                {selectedWorkId > 0 && (
-                  <a
-                    className="btn btn-sm"
-                    href={`/api/v1/works/${selectedWorkId}/export/cbz`}
-                    download
-                  >
-                    <IconDownload size={13} /> CBZ
-                  </a>
+                  <IconDownload size={13} /> 导出 <IconChevronDown size={12} />
+                </button>
+                {exportMenuOpen && (
+                  <div className="dropdown-menu dropdown-right" onClick={(e) => e.stopPropagation()}>
+                    <a
+                      className="dropdown-item"
+                      href={`/api/v1/pages/${selectedPageId}/composite?download=1&v=${selectedPageCacheKey}`}
+                      download
+                      onClick={() => setExportMenuOpen(false)}
+                    >
+                      <IconDownload size={13} /> 当前页成品 PNG
+                    </a>
+                    <a
+                      className="dropdown-item"
+                      href={`/api/v1/pages/${selectedPageId}/export/psd`}
+                      download
+                      onClick={() => setExportMenuOpen(false)}
+                    >
+                      <IconDownload size={13} /> 当前页分层 PSD
+                    </a>
+                    {selectedWorkId > 0 && (
+                      <a
+                        className="dropdown-item"
+                        href={`/api/v1/works/${selectedWorkId}/export/cbz`}
+                        download
+                        onClick={() => setExportMenuOpen(false)}
+                      >
+                        <IconDownload size={13} /> 整本归档 CBZ
+                      </a>
+                    )}
+                  </div>
                 )}
               </div>
             )}
 
             {appView === "reader" && (
-              <>
+              <div className="panel-toggle-group">
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => setLeftOpen((v) => !v)}
-                  title="显示/隐藏左侧页面栏"
+                  className={`btn btn-sm icon-only ${leftOpen ? "is-on" : ""}`}
+                  onClick={() => {
+                    if (window.matchMedia("(max-width: 760px)").matches) setRightOpen(false);
+                    setLeftOpen((v) => !v);
+                  }}
+                  title="切换左侧页栏"
                 >
                   <IconPanelLeft size={14} />
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => setRightOpen((v) => !v)}
-                  title="显示/隐藏右侧精修栏"
+                  className={`btn btn-sm icon-only ${rightOpen ? "is-on" : ""}`}
+                  onClick={() => {
+                    if (window.matchMedia("(max-width: 760px)").matches) setLeftOpen(false);
+                    setRightOpen((v) => !v);
+                  }}
+                  title="切换右侧精修栏"
                 >
                   <IconPanelRight size={14} />
                 </button>
-              </>
+                <button
+                  type="button"
+                  className="btn btn-sm icon-only"
+                  onClick={() => setShortcutsOpen(true)}
+                  title="快捷键 (?)"
+                >
+                  <IconHelp size={14} />
+                </button>
+              </div>
             )}
 
             <button
               type="button"
-              className="btn btn-sm"
-              onClick={() => setShortcutsOpen(true)}
-              title="快捷键速查 (?)"
-            >
-              <IconHelp size={14} />
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-sm"
+              className={`system-pill mono ${!health?.engine_connected ? "err" : !llmReady ? "warn" : ""}`}
               onClick={() => setSettingsOpen(true)}
+              title="引擎、硬件与模型设置"
             >
-              <IconSettings size={14} /> 设置
+              <span
+                className={`dot ${!health?.engine_connected ? "err" : llmReady ? "ok" : "warn"}`}
+              />
+              <span className="system-pill-text">{compactSystemLabel(health)}</span>
+              <IconSettings size={13} />
             </button>
           </div>
         </header>
@@ -1147,23 +1200,19 @@ export default function App() {
       {appView === "bookshelf" ? (
         <BookshelfView
           works={works}
-          cacheBust={cacheBust}
-          activeJob={activeJob}
+          jobs={jobs}
+          pageVersions={pageVersions}
           onOpenWork={handleOpenWork}
           onRenameWork={handleRenameWork}
           onDeleteWork={handleDeleteWork}
-          onOpenUpload={() => {
-            setDroppedFiles([]);
-            setUploadOpen(true);
-          }}
-          onOpenSources={() => setSourcesOpen(true)}
-          onCancelJob={handleCancelJob}
+          onOpenImport={handleOpenImport}
+          onOpenJobMonitor={() => setJobsDrawerOpen(true)}
         />
       ) : (
         <div
           className="studio-body"
           style={{
-            gridTemplateColumns: `${effectiveLeftOpen ? "240px" : "0px"} minmax(0, 1fr) ${
+            gridTemplateColumns: `${effectiveLeftOpen ? "232px" : "0px"} minmax(0, 1fr) ${
               effectiveRightOpen ? "344px" : "0px"
             }`,
           }}
@@ -1179,17 +1228,15 @@ export default function App() {
               onBackToShelf={() => setAppView("bookshelf")}
               pages={pages}
               selectedPageId={selectedPageId}
-              onSelectPage={setSelectedPageId}
+              onSelectPage={(id) => {
+                setSelectedPageId(id);
+                if (window.matchMedia("(max-width: 760px)").matches) setLeftOpen(false);
+              }}
               onDeletePage={handleDeletePage}
               reviewOnly={reviewOnly}
               onToggleReviewOnly={setReviewOnly}
-              cacheBust={cacheBust}
-              activeJob={activeJob}
-              onCancelJob={handleCancelJob}
-              onOpenUpload={() => {
-                setDroppedFiles([]);
-                setUploadOpen(true);
-              }}
+              pageVersions={pageVersions}
+              onOpenImport={() => handleOpenImport("local")}
             />
           ) : (
             <div />
@@ -1198,7 +1245,7 @@ export default function App() {
           <CanvasStage
             pageId={selectedPageId}
             pageDOM={pageDOM}
-            cacheBust={cacheBust}
+            cacheBust={selectedPageCacheKey}
             viewMode={viewMode}
             onChangeViewMode={setViewMode}
             toolMode={toolMode}
@@ -1223,10 +1270,7 @@ export default function App() {
             pageCounterLabel={pageCounterLabel}
             onPrevPage={goPrevPage}
             onNextPage={goNextPage}
-            onOpenUpload={() => {
-              setDroppedFiles([]);
-              setUploadOpen(true);
-            }}
+            onOpenUpload={() => handleOpenImport("local")}
           />
 
           {effectiveRightOpen ? (
@@ -1269,9 +1313,12 @@ export default function App() {
       {globalDragging && (
         <div className="global-drop-overlay">
           <div className="global-drop-box">
-            <div style={{ fontSize: 22, fontWeight: 900 }}>松开鼠标立即导入漫画</div>
-            <div className="mono" style={{ fontSize: 13 }}>
-              支持整个漫画文件夹、多张 PNG / JPG / WebP / AVIF，或整卷 .cbz / .zip 归档
+            <IconBrandMark size={40} />
+            <div style={{ fontSize: 22, fontWeight: 900, fontStyle: "italic" }}>
+              松开鼠标 · 立即导入漫画！
+            </div>
+            <div className="mono" style={{ fontSize: 12, color: "var(--zinc-note)" }}>
+              支持整个文件夹、多张 PNG / JPG / WebP / AVIF 或 .cbz / .zip
             </div>
           </div>
         </div>
@@ -1288,53 +1335,52 @@ export default function App() {
             </div>
             <div className="shortcuts-grid mono">
               <kbd>Space (按住)</kbd>
-              <span>瞬看原图生肉，松开秒回译图</span>
+              <span>瞬看原图，松开返回译图</span>
               <kbd>V / A / H</kbd>
-              <span>选框移动 / 拖拽框选新增 / 抓手平移</span>
+              <span>选框移动 / 框选新增 / 抓手平移</span>
               <kbd>← / →</kbd>
               <span>上一页 / 下一页</span>
               <kbd>[ / ]</kbd>
               <span>上一个 / 下一个文本气泡</span>
               <kbd>1 / 2 / 3 / 4</kbd>
               <span>成品 / 拉帘 / 并排 / 原图</span>
-              <kbd>O</kbd>
-              <span>显示或隐藏文本检测框线</span>
-              <kbd>F</kbd>
-              <span>进入或退出沉浸阅读模式</span>
+              <kbd>O / F</kbd>
+              <span>检测框显示 / 沉浸阅读</span>
               <kbd>Ctrl + 滚轮</kbd>
               <span>画布自由缩放</span>
               <kbd>Ctrl + Enter</kbd>
-              <span>译文编辑框内一键实时重排渲染</span>
+              <span>译文编辑框内一键实时重排</span>
             </div>
           </div>
         </div>
       )}
 
-      <UploadModal
-        open={uploadOpen}
-        onClose={() => setUploadOpen(false)}
+      <ImportModal
+        open={importOpen}
+        initialTab={importInitialTab}
+        onClose={() => setImportOpen(false)}
+        token={token}
+        works={works}
         initialFiles={droppedFiles}
         initialFolderName={droppedFolderName}
         defaultTargetLang={targetLang}
         llmReady={llmReady}
-        busy={busy}
-        jobRunning={activeJob?.status === "running"}
-        onSubmit={handleUploadSubmit}
-      />
-
-      <SourceModal
-        open={sourcesOpen}
-        onClose={() => setSourcesOpen(false)}
-        token={token}
-        defaultTargetLang={targetLang}
-        llmReady={llmReady}
-        jobRunning={activeJob?.status === "running"}
         onJobStarted={(job) => {
-          lastAutoOpenedPageRef.current = 0;
-          lastCompletedJobRef.current = "";
-          setActiveJob(job);
+          upsertOptimisticJob(job);
+          setJobsDrawerOpen(true);
         }}
         onToast={pushToast}
+        onRequireSettings={() => setSettingsOpen(true)}
+      />
+
+      <JobMonitorDrawer
+        open={jobsDrawerOpen}
+        onClose={() => setJobsDrawerOpen(false)}
+        jobs={jobs}
+        connectionState={connectionState}
+        onCancelJob={handleCancelJob}
+        onOpenWorkPage={handleOpenWork}
+        onCopyText={handleCopyText}
       />
 
       <SettingsModal
@@ -1344,16 +1390,14 @@ export default function App() {
         onChangeToken={handleSaveToken}
         authAuthorized={authAuthorized}
         health={health}
-        hasActiveJob={activeJob?.status === "running"}
+        hasActiveJob={Boolean(activeJob)}
         onSaved={handleSettingsSaved}
       />
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">
           {toasts.map((t) => (
-            <div key={t.id} className={`toast-item ${t.kind}`}>
-              {t.text}
-            </div>
+            <SakugaToastCard key={t.id} toast={t} />
           ))}
         </div>
       )}

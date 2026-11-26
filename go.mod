@@ -5,6 +5,8 @@ go 1.25.0
 require (
 	github.com/zeebo/blake3 v0.2.4
 	golang.org/x/image v0.25.0
+	golang.org/x/net v0.49.0
+	golang.org/x/text v0.33.0
 	modernc.org/sqlite v1.36.0
 )
 

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 from functools import lru_cache
 from pathlib import Path
+import threading
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -56,26 +58,68 @@ _VERTICAL_CENTERED_PUNCT = _VERTICAL_SYMMETRIC_BRACKETS | {"︙", "︱"}
 _VERTICAL_CORNER_BRACKETS = set("﹁﹂﹃﹄")
 
 
-@lru_cache(maxsize=32768)
+_FONT_METRIC_LOCK = threading.Lock()
+_FONT_RESOLVE_LOCK = threading.Lock()
+_THREAD_LOCAL_FONTS = threading.local()
+_FONT_BBOX_CACHE: dict[tuple, tuple[int, int, int, int]] = {}
+_FONT_TIGHT_BBOX_CACHE: dict[tuple, tuple[int, int, int, int]] = {}
+_FONT_METRICS_CACHE: dict[tuple, tuple[int, int]] = {}
+_TEXT_ADVANCE_CACHE: dict[tuple, float] = {}
+_MAX_METRIC_CACHE_ENTRIES = 65536
+
+
+def _font_cache_key(font: ImageFont.FreeTypeFont) -> tuple:
+    key = getattr(font, "_prism_key", None)
+    if key is not None:
+        return key
+    return (getattr(font, "path", id(font)), getattr(font, "size", 0), False)
+
+
 def _font_bbox(font: ImageFont.FreeTypeFont, text: str, anchor: str | None = None) -> tuple[int, int, int, int]:
+    key = (_font_cache_key(font), text, anchor)
+    with _FONT_METRIC_LOCK:
+        cached = _FONT_BBOX_CACHE.get(key)
+    if cached is not None:
+        return cached
     bb = font.getbbox(text, anchor=anchor) if anchor is not None else font.getbbox(text)
-    return int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])
+    val = (int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3]))
+    with _FONT_METRIC_LOCK:
+        if len(_FONT_BBOX_CACHE) >= _MAX_METRIC_CACHE_ENTRIES:
+            _FONT_BBOX_CACHE.clear()
+        _FONT_BBOX_CACHE[key] = val
+    return val
 
 
-@lru_cache(maxsize=32768)
 def _font_tight_bbox(font: ImageFont.FreeTypeFont, ch: str) -> tuple[int, int, int, int]:
     """Return tight pixel-ink bounding box in font draw coordinates (trims empty glyph box padding)."""
+    key = (_font_cache_key(font), ch)
+    with _FONT_METRIC_LOCK:
+        cached = _FONT_TIGHT_BBOX_CACHE.get(key)
+    if cached is not None:
+        return cached
     bb = _font_bbox(font, ch)
     mbb = font.getmask(ch).getbbox()
-    if mbb is None:
-        return bb
-    return (bb[0] + int(mbb[0]), bb[1] + int(mbb[1]), bb[0] + int(mbb[2]), bb[1] + int(mbb[3]))
+    val = bb if mbb is None else (bb[0] + int(mbb[0]), bb[1] + int(mbb[1]), bb[0] + int(mbb[2]), bb[1] + int(mbb[3]))
+    with _FONT_METRIC_LOCK:
+        if len(_FONT_TIGHT_BBOX_CACHE) >= _MAX_METRIC_CACHE_ENTRIES:
+            _FONT_TIGHT_BBOX_CACHE.clear()
+        _FONT_TIGHT_BBOX_CACHE[key] = val
+    return val
 
 
-@lru_cache(maxsize=512)
 def _font_metrics(font: ImageFont.FreeTypeFont) -> tuple[int, int]:
+    key = _font_cache_key(font)
+    with _FONT_METRIC_LOCK:
+        cached = _FONT_METRICS_CACHE.get(key)
+    if cached is not None:
+        return cached
     a, d = font.getmetrics()
-    return int(a), int(d)
+    val = (int(a), int(d))
+    with _FONT_METRIC_LOCK:
+        if len(_FONT_METRICS_CACHE) >= 2048:
+            _FONT_METRICS_CACHE.clear()
+        _FONT_METRICS_CACHE[key] = val
+    return val
 
 
 def _vertical_char_metrics(
@@ -179,44 +223,71 @@ _font_path_cache: dict[tuple, str | None] = {}
 _font_dir_index: dict[Path, dict[str, str]] = {}
 
 
+_font_coverage_cache: dict[str, frozenset[int]] = {}
+_font_variations_cache: dict[tuple[str, bool], tuple[float, ...]] = {}
+
+
 def _get_dir_font_index(d: Path) -> dict[str, str]:
-    idx = _font_dir_index.get(d)
-    if idx is None:
-        idx = {}
-        try:
-            for p in d.rglob("*"):
-                if p.is_file():
-                    lname = p.name.lower()
-                    if lname not in idx:
-                        idx[lname] = str(p)
-        except OSError:
-            pass
-        _font_dir_index[d] = idx
-    return idx
+    with _FONT_RESOLVE_LOCK:
+        idx = _font_dir_index.get(d)
+    if idx is not None:
+        return idx
+    built: dict[str, str] = {}
+    try:
+        for p in d.rglob("*"):
+            if p.is_file():
+                lname = p.name.lower()
+                if lname not in built:
+                    built[lname] = str(p)
+    except OSError:
+        pass
+    with _FONT_RESOLVE_LOCK:
+        return _font_dir_index.setdefault(d, built)
 
 
-@lru_cache(maxsize=128)
 def _font_coverage(path: str) -> frozenset[int]:
+    with _FONT_RESOLVE_LOCK:
+        cached = _font_coverage_cache.get(path)
+    if cached is not None:
+        return cached
     with TTFont(path, fontNumber=0, lazy=True) as font:
-        return frozenset(font.getBestCmap() or ())
+        cov = frozenset(font.getBestCmap() or ())
+    with _FONT_RESOLVE_LOCK:
+        if len(_font_coverage_cache) >= 256:
+            _font_coverage_cache.clear()
+        return _font_coverage_cache.setdefault(path, cov)
 
 
-@lru_cache(maxsize=128)
 def _font_variations(path: str, bold: bool) -> tuple[float, ...]:
-    with TTFont(path,fontNumber=0,lazy=True) as font:
+    key = (path, bold)
+    with _FONT_RESOLVE_LOCK:
+        cached = _font_variations_cache.get(key)
+    if cached is not None:
+        return cached
+    with TTFont(path, fontNumber=0, lazy=True) as font:
         if "fvar" not in font:
-            return ()
-        # OpenType/CSS nominal weights: a variable font's own default may be
-        # Thin (100), rather than Regular (400). Select the requested weight.
-        return tuple(float(np.clip(700 if bold else 400,axis.minValue,axis.maxValue))
-                     if axis.axisTag == "wght" else axis.defaultValue for axis in font["fvar"].axes)
+            vars_t: tuple[float, ...] = ()
+        else:
+            # OpenType/CSS nominal weights: a variable font's own default may be
+            # Thin (100), rather than Regular (400). Select the requested weight.
+            vars_t = tuple(
+                float(np.clip(700 if bold else 400, axis.minValue, axis.maxValue))
+                if axis.axisTag == "wght"
+                else axis.defaultValue
+                for axis in font["fvar"].axes
+            )
+    with _FONT_RESOLVE_LOCK:
+        if len(_font_variations_cache) >= 256:
+            _font_variations_cache.clear()
+        return _font_variations_cache.setdefault(key, vars_t)
 
 
 def resolve_font_path(category: str, needs_cjk: bool = False, bold: bool = False, required_text: str = "") -> str | None:
     required = frozenset(ord(ch) for ch in required_text if not ch.isspace())
     cache_key = (category, needs_cjk, bold, required)
-    if cache_key in _font_path_cache:
-        return _font_path_cache[cache_key]
+    with _FONT_RESOLVE_LOCK:
+        if cache_key in _font_path_cache:
+            return _font_path_cache[cache_key]
 
     eff_cat = "gothic_bold" if (category == "gothic" and bold) else category
     search_dirs = [
@@ -233,31 +304,42 @@ def resolve_font_path(category: str, needs_cjk: bool = False, bold: bool = False
         names = [n for n in raw_names if n.lower() not in _ASCII_ONLY_FONTS]
     else:
         names = raw_names
+    resolved: str | None = None
     for d in search_dirs:
         if not d.exists():
             continue
         for name in names:
             direct = d / name
             if direct.is_file() and required <= _font_coverage(str(direct)):
-                _font_path_cache[cache_key] = str(direct)
-                return str(direct)
+                resolved = str(direct)
+                break
+        if resolved is not None:
+            break
         dir_idx = _get_dir_font_index(d)
         for name in names:
             hit = dir_idx.get(name.lower())
             if hit is not None and required <= _font_coverage(hit):
-                _font_path_cache[cache_key] = hit
-                return hit
+                resolved = hit
+                break
+        if resolved is not None:
+            break
 
     # Symbol-only effects can require a math or symbol face outside the chosen
     # family. Select an installed face by actual cmap coverage, preserving the
     # requested Unicode characters rather than substituting missing-glyph boxes.
-    for d in search_dirs:
-        for path in _get_dir_font_index(d).values():
-            if Path(path).suffix.lower() in (".ttf", ".ttc", ".otf") and required <= _font_coverage(path):
-                _font_path_cache[cache_key] = path
-                return path
-    _font_path_cache[cache_key] = None
-    return None
+    if resolved is None:
+        for d in search_dirs:
+            for path in _get_dir_font_index(d).values():
+                if Path(path).suffix.lower() in (".ttf", ".ttc", ".otf") and required <= _font_coverage(path):
+                    resolved = path
+                    break
+            if resolved is not None:
+                break
+    with _FONT_RESOLVE_LOCK:
+        if len(_font_path_cache) >= 4096:
+            _font_path_cache.clear()
+        _font_path_cache[cache_key] = resolved
+    return resolved
 
 
 def load_font(
@@ -267,23 +349,46 @@ def load_font(
     fpath = resolve_font_path(category, needs_cjk=needs_cjk, bold=bold, required_text=required_text)
     if fpath is None:
         raise ValueError(f"No installed font covers requested text in category {category}")
-    return _load_font_face(fpath,sz,bold)
+    return _load_font_face(fpath, sz, bold)
 
 
-@lru_cache(maxsize=512)
 def _load_font_face(fpath: str, size: int, bold: bool) -> ImageFont.FreeTypeFont:
-    # A face depends on path, raster size and axes, not the set/order of
-    # characters that led cmap selection to that face.
+    # Each worker thread owns its own FreeTypeFont (FT_Face) handles via thread-local
+    # storage, enabling lock-free concurrent rasterization across nodes.
+    faces: OrderedDict[tuple[str, int, bool], ImageFont.FreeTypeFont] | None = getattr(
+        _THREAD_LOCAL_FONTS, "faces", None
+    )
+    if faces is None:
+        faces = OrderedDict()
+        _THREAD_LOCAL_FONTS.faces = faces
+    key = (fpath, size, bold)
+    cached = faces.get(key)
+    if cached is not None:
+        faces.move_to_end(key)
+        return cached
     font = ImageFont.truetype(fpath, size)
-    variations = _font_variations(fpath,bold)
+    variations = _font_variations(fpath, bold)
     if variations:
         font.set_variation_by_axes(list(variations))
+    font._prism_key = key
+    faces[key] = font
+    while len(faces) > 256:
+        faces.popitem(last=False)
     return font
 
 
-@lru_cache(maxsize=32768)
 def _text_advance(font: ImageFont.FreeTypeFont, text: str) -> float:
-    return float(font.getlength(text))
+    key = (_font_cache_key(font), text)
+    with _FONT_METRIC_LOCK:
+        cached = _TEXT_ADVANCE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    val = float(font.getlength(text))
+    with _FONT_METRIC_LOCK:
+        if len(_TEXT_ADVANCE_CACHE) >= _MAX_METRIC_CACHE_ENTRIES:
+            _TEXT_ADVANCE_CACHE.clear()
+        _TEXT_ADVANCE_CACHE[key] = val
+    return val
 
 
 def build_interior_sdf(
@@ -430,10 +535,16 @@ def _tokenize_with_ruby(text: str, ruby_pairs: list[RubyPair]) -> list[_Token]:
         elif _is_cjk_char(ch):
             tokens.append(_Token(ch, is_cjk=True))
             i += 1
+        elif ch in "—…⋯":
+            j = i + 1
+            while j < n and text[j] == ch and j not in span_map:
+                j += 1
+            tokens.append(_Token(text[i:j], is_cjk=False))
+            i = j
         else:
             # Collect contiguous Latin/digit word
             j = i + 1
-            while j < n and j not in span_map and (not _is_cjk_char(text[j])) and (not text[j].isspace()):
+            while j < n and j not in span_map and not _is_cjk_char(text[j]) and not text[j].isspace() and text[j] not in "—…⋯":
                 j += 1
             tokens.append(_Token(text[i:j], is_cjk=False))
             i = j
@@ -449,8 +560,12 @@ def _semantic_breaks(text: str, segments: list[str] | None, tokens: list[_Token]
     Ruby and Latin atoms remain intact; an incompatible proposed boundary
     cannot split either. A manually edited target invalidates its old segments.
     """
+    # A whole utterance in one JSON segment supplies no internal boundary.
+    # Use printed clause punctuation when the editor supplied no finer units.
+    printed = {i + 1 for i, token in enumerate(tokens[:-1])
+               if token.text and token.text[-1] in "，。；：！？、,.;:!?"}
     if not segments or "".join(segments) != text:
-        return None
+        return printed or None
     compact = lambda value: "".join(c for c in value if not c.isspace())
     ends, offset = {0}, 0
     for segment in segments:
@@ -461,7 +576,7 @@ def _semantic_breaks(text: str, segments: list[str] | None, tokens: list[_Token]
         offset += len(compact(token.text))
         if offset in ends:
             allowed.add(index+1)
-    return allowed
+    return allowed if any(0 < boundary < len(tokens) for boundary in allowed) else printed or None
 
 
 def _semantic_break_penalties(count: int, boundaries: set[int] | None) -> np.ndarray:
@@ -670,6 +785,13 @@ def _source_ribbon_plan(tokens, lines, style, vertical, char_spacing, required_t
         return None
     n, count = len(flat), len(tracks)
     semantic_penalties=_semantic_break_penalties(n,allowed_breaks)
+    if vertical and allowed_breaks is not None:
+        boundaries = sorted(allowed_breaks | {0, n})
+        for start, end in zip(boundaries, boundaries[1:]):
+            if any(any(c.isdecimal() for c in token.text) for token in flat[start:end]):
+                # A numeric expression and its printed unit belong in one
+                # vertical track when that is feasible near the source scale.
+                semantic_penalties[start + 1:end] += 1.0
     widths = np.array([b[2] if vertical else b[3] for b in tracks])
     maximum = min(float(np.median(widths)), float(style.source_font_size_px) or float(np.median(widths)))
     source_scale = float(style.source_font_size_px) or float(np.median(widths))
@@ -838,8 +960,14 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
         anchor_frames = frames
     if not vertical and len(frames) > 1:
         anchors = np.array([[f[0] @ along_axis + t * f[3] for t in (0.0, 0.5, 1.0)] for f in anchor_frames])
-        dispersion = np.mean((anchors - anchors.mean(axis=0)) ** 2, axis=0)
-        alignment = (0.0, 0.5, 1.0)[int(np.argmin(dispersion))]
+        spread = np.std(anchors, axis=0)
+        best = int(np.argmin(spread))
+        # Equal-width rows do not distinguish edge alignment from centering.
+        # Prefer the middle when their scatter differs by less than the
+        # uncertainty of a sampled stroke edge.
+        edge_uncertainty = max(1.0, float(style.stroke_width_px)) / 2
+        if spread[1] > spread[best] + edge_uncertainty:
+            alignment = (0.0, 0.5, 1.0)[best]
     if not vertical and len(frames) > 1:
         # Latin cap height is smaller than an em. Use observed baseline spacing
         # as available row height when fitting CJK, rather than treating a thin
@@ -921,8 +1049,49 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
                                 [glyph.x+glyph.w,glyph.y+glyph.h],[glyph.x,glyph.y+glyph.h]]) @ axes.T + origin
             lo, hi = corners.min(axis=0), corners.max(axis=0)
             glyphs.append(glyph.model_copy(update={"x":float(lo[0]),"y":float(lo[1]),"w":float(hi[0]-lo[0]),"h":float(hi[1]-lo[1])}))
-    return TypesetLayout(font_size=fs, lines=rendered, glyphs=glyphs,
+    return TypesetLayout(font_size=fs, reference_font_size_px=style.source_font_size_px, lines=rendered, glyphs=glyphs,
                          silhouette_score=float(1/(1+plan[0])), ink_density_rendered=float(alpha.mean())), alpha
+
+
+def _consistent_tilted_enclosed_angle(
+    quads: list[list[list[float]]], vertical: bool
+) -> float | None:
+    if not quads:
+        return None
+    ref = np.array([0.0, 1.0]) if vertical else np.array([1.0, 0.0])
+    angles: list[float] = []
+    weights: list[float] = []
+    for q in quads:
+        pts = np.asarray(q, dtype=np.float64)
+        if pts.shape != (4, 2):
+            continue
+        edges = np.roll(pts, -1, axis=0) - pts
+        lengths = np.linalg.norm(edges, axis=1)
+        if float(np.max(lengths)) <= 2.0:
+            continue
+        units = edges / np.maximum(lengths[:, None], 1e-6)
+        best_i = int(np.argmax(np.abs(units @ ref)))
+        u = units[best_i]
+        if float(u @ ref) < 0.0:
+            u = -u
+        ang = float(np.arctan2(u[1], u[0]) - np.arctan2(ref[1], ref[0]))
+        ang = float((ang + np.pi) % (2.0 * np.pi) - np.pi)
+        if abs(ang) > 0.5 * np.pi:
+            ang -= float(np.sign(ang)) * np.pi
+        span = float(np.ptp(pts @ u))
+        if span >= 8.0:
+            angles.append(ang)
+            weights.append(span)
+    if not angles:
+        return None
+    ang_arr = np.asarray(angles, dtype=np.float64)
+    w_arr = np.maximum(np.asarray(weights, dtype=np.float64), 1.0)
+    mean_ang = float(np.sum(ang_arr * w_arr) / np.sum(w_arr))
+    std_deg = float(np.degrees(np.sqrt(np.sum(w_arr * (ang_arr - mean_ang) ** 2) / np.sum(w_arr))))
+    deg = float(np.degrees(mean_ang))
+    if 10.0 <= abs(deg) <= 45.0 and std_deg <= 8.0:
+        return deg
+    return None
 
 
 def solve_sdf_knuth_plass_layout(
@@ -962,7 +1131,76 @@ def solve_sdf_knuth_plass_layout(
         required = clean_txt + "".join(r.ruby for r in ruby_pairs)
         if vertical:
             required = required.translate(_VERTICAL_PUNCT_MAP)
-        return _quadrilateral_layout(tokens, source_quadrilaterals, (h, w), style, required, allowed_breaks)
+        try:
+            return _quadrilateral_layout(tokens, source_quadrilaterals, (h, w), style, required, allowed_breaks)
+        except ValueError:
+            pass
+
+    if enclosed_bubble and source_quadrilaterals:
+        tilt_deg = _consistent_tilted_enclosed_angle(source_quadrilaterals, vertical=vertical)
+        if tilt_deg is not None:
+            pad = max(h, w) // 2
+            cx_pad = float(pole_xy[0]) + float(pad)
+            cy_pad = float(pole_xy[1]) + float(pad)
+            sdf_pad = np.pad(sdf, ((pad, pad), (pad, pad)), mode="constant", constant_values=0.0)
+            m_fwd = cv2.getRotationMatrix2D((cx_pad, cy_pad), tilt_deg, 1.0)
+            sdf_rot = cv2.warpAffine(
+                sdf_pad,
+                m_fwd,
+                (w + 2 * pad, h + 2 * pad),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+            rot_layout, rot_alpha = solve_sdf_knuth_plass_layout(
+                target_text=target_text,
+                ruby_pairs=ruby_pairs,
+                sdf=sdf_rot,
+                pole_xy=(cx_pad, cy_pad),
+                style=style,
+                enclosed_bubble=True,
+                source_lines=source_lines,
+                source_quadrilaterals=None,
+                target_segments=target_segments,
+            )
+            m_back = cv2.getRotationMatrix2D((cx_pad, cy_pad), -tilt_deg, 1.0)
+            m_back[0, 2] -= float(pad)
+            m_back[1, 2] -= float(pad)
+            glyph_alpha = cv2.warpAffine(
+                rot_alpha,
+                m_back,
+                (w, h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+            glyph_alpha = np.where(sdf > 0.0, np.clip(glyph_alpha, 0.0, 1.0), 0.0).astype(np.float32)
+            mapped_glyphs: list[GlyphBox] = []
+            for g in rot_layout.glyphs:
+                corners = np.array(
+                    [
+                        [g.x, g.y, 1.0],
+                        [g.x + g.w, g.y, 1.0],
+                        [g.x + g.w, g.y + g.h, 1.0],
+                        [g.x, g.y + g.h, 1.0],
+                    ],
+                    dtype=np.float64,
+                )
+                pts = corners @ m_back.T
+                lo, hi = pts.min(axis=0), pts.max(axis=0)
+                mapped_glyphs.append(
+                    g.model_copy(
+                        update={
+                            "x": float(lo[0]),
+                            "y": float(lo[1]),
+                            "w": float(hi[0] - lo[0]),
+                            "h": float(hi[1] - lo[1]),
+                        }
+                    )
+                )
+            rot_layout.glyphs = mapped_glyphs
+            rot_layout.ink_density_rendered = float(np.sum(glyph_alpha)) / max(float(h * w), 1.0)
+            return rot_layout, glyph_alpha
 
     max_sdf = float(np.max(sdf))
     s0 = float(getattr(style, "source_font_size_px", 0.0) or 0.0)
@@ -978,6 +1216,16 @@ def solve_sdf_knuth_plass_layout(
         safe_mask = sdf > 0.0
 
     geom_max_fs = max(11.0, min(float(min(h, w)) * 0.65, max(8.0, (max_sdf - margin) * 1.35)))
+    single_column_span = range(0)
+    if enclosed_bubble and vertical and s0 > geom_max_fs and not ruby_pairs and "\n" not in clean_txt:
+        px, py = pole_xy
+        left, right, width_at_pole = _ribbon_chord_bounds_at(sdf, margin, py, 0.0, px, False, safe_mask)
+        _, _, height_at_pole = _ribbon_chord_bounds_at(sdf, margin, px, 0.0, py, True, safe_mask)
+        if geom_max_fs < width_at_pole < 2 * s0 and height_at_pole > width_at_pole:
+            # A single column can use the measured interior width. Its actual
+            # length and clearance are checked by the ribbon search below.
+            geom_max_fs = width_at_pole
+            single_column_span = range(int(left), int(right))
     if s0 > 4.0:
         scale_up = (0.96 if vertical else 0.92) if enclosed_bubble else 0.96
         max_up = 1.02
@@ -1007,7 +1255,10 @@ def solve_sdf_knuth_plass_layout(
     )
     required_text = (clean_txt + "".join(rp.ruby for rp in ruby_pairs)).translate(_VERTICAL_PUNCT_MAP) if vertical else clean_txt + "".join(rp.ruby for rp in ruby_pairs)
     if not enclosed_bubble and source_lines:
-        best_plan = _source_ribbon_plan(tokens, source_lines, style, vertical, char_spacing, required_text, allowed_breaks)
+        try:
+            best_plan = _source_ribbon_plan(tokens, source_lines, style, vertical, char_spacing, required_text, allowed_breaks)
+        except ValueError:
+            best_plan = None
     for fs in ([] if best_plan is not None else fs_candidates):
         fs_f = float(fs)
         if s0 > 4.0 and fs_f < target_fs and best_plan is not None:
@@ -1063,6 +1314,18 @@ def solve_sdf_knuth_plass_layout(
                     vertical=vertical,
                     valid_mask=safe_mask,
                 )
+                if K == 1 and single_column_span:
+                    required = pref_seg[-1] + pref_gap[-2]
+                    if len_c < required:
+                        # The distance maximum can sit off the long axis of an
+                        # irregular capsule. Try the closest intact ribbon.
+                        for candidate_x in sorted(single_column_span, key=lambda x: abs(x - c_pos)):
+                            start, end, length = _ribbon_chord_bounds_at(
+                                sdf, margin, candidate_x, 0.46 * fs_f, pole_y, True, safe_mask,
+                            )
+                            if length >= required:
+                                c_pos, s_c, e_c, len_c = candidate_x, start, end, length
+                                break
                 if len_c < fs_f * 0.90:
                     feasible_chords = False
                     break

@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"prism-t/internal/dom"
@@ -45,8 +47,9 @@ func IsEndpointNotFound(err error) bool {
 }
 
 type Client struct {
-	baseURL string
-	http    *http.Client
+	baseURL       string
+	http          *http.Client
+	stagedAnalyze atomic.Bool
 }
 
 type HardwareStatus struct {
@@ -60,12 +63,13 @@ type HardwareStatus struct {
 }
 
 type HealthStatus struct {
-	Status   string          `json:"status"`
-	Version  string          `json:"version"`
-	Device   string          `json:"device"`
-	Hardware *HardwareStatus `json:"hardware,omitempty"`
-	OCR      map[string]any  `json:"ocr,omitempty"`
-	Models   map[string]any  `json:"models,omitempty"`
+	Status        string          `json:"status"`
+	Version       string          `json:"version"`
+	StagedAnalyze bool            `json:"staged_analyze"`
+	Device        string          `json:"device"`
+	Hardware      *HardwareStatus `json:"hardware,omitempty"`
+	OCR           map[string]any  `json:"ocr,omitempty"`
+	Models        map[string]any  `json:"models,omitempty"`
 }
 
 type AnalyzeRequest struct {
@@ -138,6 +142,7 @@ func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return HealthStatus{}, err
 	}
+	c.stagedAnalyze.Store(hs.StagedAnalyze)
 	return hs, nil
 }
 
@@ -169,11 +174,18 @@ func (c *Client) Analyze(ctx context.Context, rawPNG []byte, refPNG []byte, prof
 func (c *Client) DetectLayout(ctx context.Context, rawPNG []byte, refPNG []byte, profile string, slices []dom.SeamSlice, recognizeText bool) (DetectLayoutResponse, error) {
 	reqPayload := buildAnalyzeRequest(rawPNG, refPNG, profile, slices, recognizeText)
 	var out DetectLayoutResponse
-	if err := c.postJSON(ctx, "/v1/detect_layout", reqPayload, &out); err != nil {
+	path := "/v1/detect_layout"
+	if c.stagedAnalyze.Load() {
+		path = "/v1/analyze?stage=layout"
+	}
+	if err := c.postJSON(ctx, path, reqPayload, &out); err != nil {
 		if errors.Is(err, io.EOF) || IsEndpointNotFound(err) {
 			return DetectLayoutResponse{}, fmt.Errorf("%w: %v", ErrEndpointNotFound, err)
 		}
 		return DetectLayoutResponse{}, err
+	}
+	if out.LayoutToken == "" {
+		return DetectLayoutResponse{}, fmt.Errorf("engine layout response did not include a layout token")
 	}
 	return out, nil
 }
@@ -182,9 +194,13 @@ func (c *Client) RestorePage(ctx context.Context, layoutToken string, rawPNG []b
 	if profile == "" {
 		profile = "auto"
 	}
+	imgB64 := ""
+	if layoutToken == "" {
+		imgB64 = base64.StdEncoding.EncodeToString(rawPNG)
+	}
 	reqPayload := RestoreRequest{
 		LayoutToken:    layoutToken,
-		ImagePNGB64:    base64.StdEncoding.EncodeToString(rawPNG),
+		ImagePNGB64:    imgB64,
 		FormatProfile:  profile,
 		RecognizeText:  recognizeText,
 		SeamSlices:     slices,
@@ -194,7 +210,20 @@ func (c *Client) RestorePage(ctx context.Context, layoutToken string, rawPNG []b
 		reqPayload.ReferenceEditionPNGB64 = base64.StdEncoding.EncodeToString(refPNG)
 	}
 	var out AnalyzeResponse
-	if err := c.postJSON(ctx, "/v1/restore_page", reqPayload, &out); err != nil {
+	path := "/v1/restore_page"
+	if c.stagedAnalyze.Load() {
+		path = "/v1/analyze?stage=restore"
+	}
+	if err := c.postJSON(ctx, path, reqPayload, &out); err != nil {
+		var se *httpStatusError
+		if errors.As(err, &se) && se.StatusCode == http.StatusGone && reqPayload.ImagePNGB64 == "" && len(rawPNG) > 0 {
+			reqPayload.ImagePNGB64 = base64.StdEncoding.EncodeToString(rawPNG)
+			out = AnalyzeResponse{}
+			if retryErr := c.postJSON(ctx, path, reqPayload, &out); retryErr != nil {
+				return AnalyzeResponse{}, retryErr
+			}
+			return out, nil
+		}
 		return AnalyzeResponse{}, err
 	}
 	return out, nil
@@ -285,6 +314,18 @@ func (c *Client) Render(ctx context.Context, rawPNG []byte, pageDOM dom.PageDOM,
 	if err := c.postJSON(ctx, "/v1/render", reqPayload, &out); err != nil {
 		return RenderResponse{}, err
 	}
+	img, decodeErr := png.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(out.CompositePNGB64)))
+	if decodeErr != nil {
+		return RenderResponse{}, fmt.Errorf("render returned an invalid composite PNG: %w", decodeErr)
+	}
+	if pageDOM.Width > 0 && pageDOM.Height > 0 && (img.Width != pageDOM.Width || img.Height != pageDOM.Height) {
+		return RenderResponse{}, fmt.Errorf("render returned %dx%d for a %dx%d canvas", img.Width, img.Height, pageDOM.Width, pageDOM.Height)
+	}
+	if out.DOM.Metrics.UnmaskedLInf != 0 {
+		return RenderResponse{}, fmt.Errorf("render changed protected pixels (L_inf=%d)", out.DOM.Metrics.UnmaskedLInf)
+	}
+	out.DOM.TargetLang = pageDOM.TargetLang
+	out.DOM.NameBindings = pageDOM.NameBindings
 	restoreDebugPatchLayers(&out.DOM, savedDebug)
 	return out, nil
 }

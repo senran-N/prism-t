@@ -416,19 +416,30 @@ func BuildFromComicDOM(rawImgBytes, compositeImgBytes []byte, pageDOM dom.PageDO
 		if err != nil {
 			return nil, err
 		}
+		z2Extension, err := patch(node.Patches.RenderedZ2ExtensionB64)
+		if err != nil {
+			return nil, err
+		}
 		if (z0 == nil) != (alpha == nil) {
 			return nil, fmt.Errorf("node %s: clean plate and stroke alpha must be supplied together", node.ID)
 		}
 		for y := 0; y < rh; y++ {
 			for x := 0; x < rw; x++ {
 				si, di := (y*rw+x)*4, ((ry+y)*W+rx+x)*4
-				if z0 != nil && alpha.Pix[si] > 0 && (z2 == nil || z2.Pix[si] == 0) {
+				if z0 != nil && alpha.Pix[si] > 0 && (z2 == nil || z2.Pix[si] < 255) {
 					copy(clean[di:di+3], z0.Pix[si:si+3])
 					clean[di+3] = 255
 				}
-				if z2 != nil && z2.Pix[si] > 127 {
+				foregroundAlpha := uint8(0)
+				if z2 != nil {
+					foregroundAlpha = z2.Pix[si]
+				}
+				if z2Extension != nil {
+					foregroundAlpha = max(foregroundAlpha, z2Extension.Pix[si])
+				}
+				if foregroundAlpha > foreground[di+3] {
 					copy(foreground[di:di+3], raw.Pix[di:di+3])
-					foreground[di+3] = 255
+					foreground[di+3] = foregroundAlpha
 				}
 			}
 		}

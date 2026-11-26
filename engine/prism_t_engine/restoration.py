@@ -4,14 +4,183 @@ import cv2
 import logging
 import numpy as np
 from scipy.special import gammaln, logsumexp
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_fill_holes, distance_transform_edt, median_filter
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
-from scipy.stats import chi2
-from .preprocess import estimate_noise_sigma, estimate_substrate_noise, substrate_squared_distance
+from scipy.stats import chi2, norm
+from .preprocess import estimate_noise_sigma, estimate_substrate_noise, otsu_threshold_and_eta, substrate_squared_distance
 from .schemas import RestorationPath
 
 SPECTRAL_FALSE_ALARM = 1e-6
+
+
+def recover_flat_substrate_ink(
+    rgb: np.ndarray,
+    domain: np.ndarray,
+    observed: np.ndarray,
+    neighbors: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Recover connected ink supported by a statistically flat visible collar."""
+    if not observed.any():
+        return None
+    observed_radii = distance_transform_edt(observed)[observed]
+    q1, q3 = np.quantile(observed_radii, [.25, .75])
+    radius = q3 + 1.5 * (q3 - q1)
+    distance = distance_transform_edt(~domain)
+    collar = (distance > radius) & (distance <= 2 * radius) & ~observed
+    if neighbors.any():
+        neighbor_distance = distance_transform_edt(~neighbors)
+        collar &= neighbor_distance > radius
+    false_alarm = .05
+    # Budget the collar by the number of stroke-sized neighborhoods needed
+    # to estimate a tail, independent of the total area of the lettering.
+    if np.count_nonzero(collar) < np.pi * radius**2 / false_alarm:
+        return None
+    paper = np.median(rgb[collar], axis=0)
+    noise = estimate_substrate_noise(rgb, collar)
+    deviation = substrate_squared_distance(rgb, paper, noise)
+    if any(np.quantile(deviation[collar], q) > chi2.ppf(q, 3) for q in (.75, .95)):
+        return None
+    owned = distance <= radius
+    if neighbors.any():
+        owned &= distance < neighbor_distance
+    owned_count = int(np.count_nonzero(owned))
+    if owned_count == 0:
+        return None
+    strong = owned & domain & (deviation > chi2.isf(false_alarm / owned_count, 3))
+    weak = owned & (deviation > chi2.isf(false_alarm, 3))
+    count, labels = cv2.connectedComponents(weak.astype(np.uint8), connectivity=8)
+    has_contrast = np.bincount(labels[strong], minlength=count) > 0
+    has_glyph = np.bincount(labels[observed & weak], minlength=count) > 0
+    ink = (has_contrast & has_glyph)[labels]
+    if np.count_nonzero(ink & observed) <= np.count_nonzero(observed) / 2:
+        return None
+    substrate = collar | (owned & ~weak)
+    return ink, substrate
+
+
+def detached_light_paper_samples(
+    rgb: np.ndarray, active: np.ndarray, unknown: np.ndarray,
+) -> np.ndarray | None:
+    """Measure a flat paper mode next to ink beside a dark drawn outline."""
+    known = ~(active | unknown)
+    collar = validation_collar(active, known)
+    if not collar.any():
+        return None
+    luminance = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    cut, _ = otsu_threshold_and_eta(luminance[collar])
+    light = known & (luminance > cut)
+    paper = light & collar
+    if np.count_nonzero(paper) <= np.count_nonzero(collar) / 2:
+        return None
+    center = np.median(rgb[paper], axis=0)
+    noise = estimate_substrate_noise(rgb, light)
+    distances = substrate_squared_distance(rgb, center, noise)
+    if np.quantile(distances[paper], .95) > chi2.ppf(.95, 3):
+        return None
+    # A sampled light surface must surround the mask. A single bright patch
+    # on one side can be a separate panel or a highlight in textured art.
+    ys, xs = np.nonzero(active)
+    height, width = active.shape
+    for grid, middle in (
+        (np.arange(height)[:, None], np.median(ys)),
+        (np.arange(width)[None, :], np.median(xs)),
+    ):
+        before = grid < middle
+        if not (np.any(paper & before) and np.any(paper & ~before)):
+            return None
+    return light & (distances <= chi2.ppf(.95, 3))
+
+
+def restore_light_lettering_on_gradient(
+    rgb: np.ndarray,
+    domain: np.ndarray,
+    observed: np.ndarray,
+    neighbors: np.ndarray,
+    line_height: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Restore light lettering on a measured color gradient behind foreground art."""
+    if not observed.any() or line_height <= 0:
+        return None
+    q1, q3 = np.quantile(distance_transform_edt(observed)[observed], (.25, .75))
+    radius = int(np.ceil(q3 + 1.5 * (q3 - q1)))
+    collar = domain & (distance_transform_edt(~observed) > radius) & ~neighbors
+    rows = np.flatnonzero(collar.sum(axis=1) > 2 * radius)
+    if rows.size < line_height or np.ptp(rows) <= line_height:
+        return None
+
+    heights = np.arange(rgb.shape[0])
+    row_samples = np.array([np.median(rgb[y, collar[y]], axis=0) for y in rows])
+    profile = np.stack([median_filter(np.interp(heights, rows, channel), 2 * radius + 1) for channel in row_samples.T], axis=1)
+    row_residual = rgb - profile[:, None, :]
+    spread = np.maximum(1.4826 * np.median(np.abs(row_residual[collar]), axis=0), estimate_substrate_noise(rgb, collar))
+    consistent = (np.sum((row_residual / spread) ** 2, axis=2) <= chi2.isf(.01, 3)) & ~neighbors
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(consistent.astype(np.uint8))
+    if count <= 1:
+        return None
+    seeds = np.bincount(labels[collar], minlength=count)
+    primary = int(np.argmax(seeds[1:])) + 1
+    x, y, w, h, area = stats[primary]
+    if area <= line_height ** 2:
+        return None
+    panel = np.zeros_like(domain)
+    panel[y:y+h, x:x+w] = True
+    substrate = consistent & panel
+
+    # Compare the row profile to a single constant color at stroke-scale sample spacing.
+    sample = (substrate & collar)[::radius, ::radius]
+    values = rgb[::radius, ::radius][sample]
+    if values.shape[0] <= 3:
+        return None
+    baseline = np.mean(((values - np.median(values, axis=0)) / spread) ** 2)
+    trend = np.mean((row_residual[::radius, ::radius][sample] / spread) ** 2)
+    n = len(values)
+    if 3 * n * np.log(max(baseline, 1) / max(trend, 1)) <= 3 * (np.ptp(rows) / radius) * np.log(n):
+        return None
+
+    def ellipse(r: int) -> np.ndarray:
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
+
+    samples = rgb[observed & panel]
+    if not samples.size:
+        return None
+    lightness = samples.min(axis=1)
+    pigment = np.median(samples[lightness >= np.quantile(lightness, .75)], axis=0)
+    if np.any(pigment < np.median(values, axis=0) - spread):
+        return None
+
+    sigma = float(np.sqrt(line_height * radius))
+    weighted = cv2.GaussianBlur(rgb.astype(np.float64) * substrate[:, :, None], (0, 0), sigma)
+    weights = cv2.GaussianBlur(substrate.astype(np.float64), (0, 0), sigma)
+    background = weighted / np.maximum(weights[:, :, None], np.finfo(float).eps)
+    direction = (pigment - background) / spread
+    delta = (rgb - background) / spread
+    energy = np.sum(direction ** 2, axis=2)
+    signal = np.sum(delta * direction, axis=2) / np.maximum(np.sqrt(energy), np.finfo(float).eps)
+    off_axis = np.sum(delta ** 2, axis=2) - signal ** 2
+    too_dark = np.count_nonzero(delta < -norm.isf(.001), axis=2) >= 2
+    art = cv2.morphologyEx((panel & (weights > 0) & too_dark).astype(np.uint8), cv2.MORPH_CLOSE, ellipse(radius))
+    _, art_labels, art_stats, _ = cv2.connectedComponentsWithStats(art)
+    foreground_labels = art_stats[:, cv2.CC_STAT_AREA] >= line_height ** 2
+    foreground_labels[0] = False
+    foreground = binary_fill_holes(foreground_labels[art_labels]) & ~neighbors
+    if not foreground.any():
+        return None
+
+    connected = cv2.morphologyEx(substrate.astype(np.uint8), cv2.MORPH_CLOSE, ellipse(2 * radius))
+    backdrop = binary_fill_holes(connected > 0)
+    row_bands = cv2.dilate(np.broadcast_to(domain.any(axis=1)[:, None], domain.shape).astype(np.uint8), ellipse(radius)) > 0
+    allowed = panel & row_bands & (weights > 0) & ~foreground & ~neighbors
+    allowed &= distance_transform_edt(~backdrop) <= radius
+    core = allowed & (signal > norm.isf(.01)) & (off_axis <= chi2.isf(.01, 2))
+    if np.count_nonzero(core & observed) <= np.count_nonzero(observed) / 2:
+        return None
+    fringe = (distance_transform_edt(~core) <= radius) & (signal > 0)
+    ink = allowed & (core | fringe)
+    clean = rgb.copy()
+    clean[ink] = np.rint(background[ink]).clip(0, 255).astype(np.uint8)
+    predict_error = float(np.sqrt(np.mean((rgb[substrate] - background[substrate]) ** 2)) / 255)
+    return ink, clean, foreground, predict_error
 
 
 def repair_observed_paper_residue(
@@ -20,6 +189,7 @@ def repair_observed_paper_residue(
     occluders: np.ndarray | None = None,
     source_domain: np.ndarray | None = None,
     context_exclusion: np.ndarray | None = None,
+    preserve_ink: np.ndarray | None = None,
 ) -> tuple[np.ndarray,np.ndarray,float | None,float | None,int]:
     """Audit observed glyph ink and repair it only on a measured flat substrate.
 
@@ -34,6 +204,8 @@ def repair_observed_paper_residue(
     known = (substrate > 0) & ~evidence & (alpha == 0)
     if context_exclusion is not None:
         known &= ~context_exclusion
+    if preserve_ink is not None:
+        known &= ~preserve_ink
     if not known.any():
         return clean,alpha,None,None,0
     samples = raw[known].astype(float)
@@ -60,6 +232,8 @@ def repair_observed_paper_residue(
     source_ink = source_support & (raw_dev > critical)
     if occluders is not None:
         source_ink &= occluders == 0
+    if preserve_ink is not None:
+        source_ink &= ~preserve_ink
     total = np.count_nonzero(source_ink)
     if not total:
         return clean, alpha, 0.0, 0.0, 0
@@ -96,6 +270,8 @@ def repair_observed_paper_residue(
     repair = (source_ink | fringe_ink | ((alpha > 0) & (substrate > 0))) & changed_for_repair
     if occluders is not None:
         repair &= occluders == 0
+    if preserve_ink is not None:
+        repair &= ~preserve_ink
     if repair.any():
         recorded[repair] = 1
         # The flat-paper model passed on observable pixels; applying its
@@ -124,11 +300,124 @@ def fisher_g_survival(g: float, frequencies: int) -> float:
     return float(np.clip(sign * np.exp(log_tail), 0.0, 1.0))
 
 
+def recover_screened_sign(
+    rgb: np.ndarray, line_polygon: list[list[float]]
+) -> tuple[list[list[float]], tuple[int, int, np.ndarray, np.ndarray]] | None:
+    """Find a bounded frame carrying light lettering over a periodic screen."""
+    page_h, page_w = rgb.shape[:2]
+    corners = np.asarray(line_polygon)
+    if corners.shape != (4, 2) or not np.isfinite(corners).all():
+        return None
+    x0, y0 = np.floor(corners.min(axis=0)).astype(int)
+    x1, y1 = np.ceil(corners.max(axis=0)).astype(int)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(page_w, x1), min(page_h, y1)
+    h, w = y1 - y0, x1 - x0
+    if min(h, w) < 3:
+        return None
+
+    pad = h // 2
+    lx, ly = max(0, x0 - pad), max(0, y0 - pad)
+    crop = cv2.cvtColor(rgb[ly:min(page_h, y1 + pad), lx:min(page_w, x1 + pad)], cv2.COLOR_RGB2GRAY)
+    line = crop[y0-ly:y1-ly, x0-lx:x1-lx]
+    # Use a Laplacian window to suppress the DC band of broad, light strokes.
+    residual = cv2.Laplacian(line, cv2.CV_32F)
+    window = np.outer(np.hanning(h), np.hanning(w))
+    power = np.abs(np.fft.rfft2(residual * window)) ** 2
+    fy, fx = np.meshgrid(np.fft.fftfreq(h), np.fft.rfftfreq(w), indexing="ij")
+    frequency = np.hypot(fx, fy)
+    half_plane = (fx > 0) | (fy > 0)
+    # Require a resolvable full period across the shorter side of the line.
+    band = (frequency >= 1 / min(h, w)) & (frequency <= 0.5) & half_plane
+    power[~band] = 0
+    total = float(power.sum())
+    peak = np.unravel_index(power.argmax(), power.shape)
+    if total == 0 or fisher_g_survival(float(power[peak]) / total, int(band.sum())) > SPECTRAL_FALSE_ALARM:
+        return None
+    # The Gaussian response at the measured lattice peak reaches the
+    # square root of the power-based false-alarm level.
+    sigma = np.sqrt(-np.log(np.sqrt(SPECTRAL_FALSE_ALARM)) / 2) / (np.pi * frequency[peak])
+    blurred = cv2.GaussianBlur(crop, (0, 0), sigma)
+    gradient = np.hypot(cv2.Sobel(blurred, cv2.CV_32F, 1, 0), cv2.Sobel(blurred, cv2.CV_32F, 0, 1))
+    low = float(np.median(gradient))
+    high, _ = otsu_threshold_and_eta(gradient)
+    contours, _ = cv2.findContours(cv2.Canny(blurred, low, high, L2gradient=True),
+                                   cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    rects = []
+    for contour in contours:
+        x, y, rw, rh = cv2.boundingRect(contour)
+        if x + lx > x0 or y + ly > y0 or x + lx + rw < x1 or y + ly + rh < y1:
+            continue
+        # Reject frames whose missing corners exceed one diagonal raster step.
+        area = cv2.contourArea(contour)
+        if rw * rh - area <= cv2.arcLength(contour, True) * np.sqrt(2):
+            rects.append((area, contour, x, y, rw, rh))
+    for _, contour, x, y, rw, rh in sorted(rects, key=lambda item: item[0]):
+        if x == 0 or y == 0 or x + rw == crop.shape[1] or y + rh == crop.shape[0]:
+            continue
+        sx, sy = x + lx, y + ly
+        surface = np.zeros((rh, rw), dtype=np.uint8)
+        cv2.drawContours(surface, [contour], 0, 1, cv2.FILLED, offset=(-x, -y))
+        surface = distance_transform_edt(surface) > sigma
+        local = crop[y:y+rh, x:x+rw].astype(np.float32)
+        # Less smoothing suffices for separating the letters from screen dots.
+        letter_sigma = 1 / (frequency[peak] * 2 * np.sqrt(2 * np.log(2)))
+        tone = cv2.GaussianBlur(local, (0, 0), letter_sigma)
+        domain = np.zeros_like(surface)
+        domain[y0-sy:y1-sy, x0-sx:x1-sx] = True
+        collar = tone[surface & ~domain]
+        if collar.size < np.pi / frequency[peak] ** 2 / 0.05 or not np.any(surface & domain):
+            continue
+        q1, q3 = np.quantile(collar, [0.25, 0.75])
+        candidate = surface & domain
+        threshold, _ = otsu_threshold_and_eta(tone[candidate])
+        if threshold <= q3 + 1.5 * (q3 - q1):
+            continue
+        pigment = candidate & (tone > threshold)
+        if not np.any(pigment):
+            continue
+        # Confirm the periodic model on the surrounding raw surface before
+        # overriding the speech-bubble classifier.
+        radius = int(np.ceil(letter_sigma))
+        ink = (distance_transform_edt(~pigment) <= radius) & surface
+        screened, _ = detect_and_synthesize_halftone_fft(rgb[sy:sy+rh, sx:sx+rw], ink | ~surface)
+        if screened:
+            polygon = [[float(sx), float(sy)], [float(sx+rw-1), float(sy)],
+                       [float(sx+rw-1), float(sy+rh-1)], [float(sx), float(sy+rh-1)]]
+            return polygon, (sx, sy, surface, ink)
+    return None
+
+
 def validation_collar(active: np.ndarray, known: np.ndarray) -> np.ndarray:
     radii = distance_transform_edt(active)[active]
     exterior_distance = distance_transform_edt(~active)
     thickness = max(float(np.quantile(radii, 0.75)), float(np.min(exterior_distance[known])))
     return known & (exterior_distance <= thickness)
+
+
+def restore_screened_surface(
+    rgb: np.ndarray, active: np.ndarray, substrate: np.ndarray, excluded: np.ndarray
+) -> tuple[np.ndarray, float] | None:
+    """Fit the bounded screen and verify it on withheld neighboring dots."""
+    unknown = active | excluded | ~substrate
+    known = ~unknown
+    if not np.any(active) or not np.any(known):
+        return None
+    holdout = validation_collar(active, known)
+    if not np.any(holdout):
+        return None
+    valid, predicted = detect_and_synthesize_halftone_fft(rgb, unknown | holdout)
+    if not valid:
+        return None
+    valid, fitted = detect_and_synthesize_halftone_fft(rgb, unknown)
+    if not valid:
+        return None
+    error = normalized_prediction_error(predicted, rgb, holdout)
+    baseline = np.median(rgb[known], axis=0)
+    baseline_error = float(np.sqrt(np.mean((rgb[holdout].astype(float) - baseline) ** 2)) / 255.0)
+    if error >= baseline_error:
+        return None
+    return np.clip(np.rint(fitted), 0, 255).astype(np.uint8), error
 
 
 def reconstruction_unknown(stroke_support: np.ndarray, observed: np.ndarray,
@@ -182,11 +471,24 @@ def select_context_restoration(rgb: np.ndarray, active: np.ndarray, known: np.nd
         # Derivatives are evaluated only where their complete raw stencil is
         # observable. Whitening by the exact stencil gain puts color and edge
         # errors in the same sensor-noise units, without an aesthetic weight.
+        # Add whitened gradient energy conservation across the holdout domain to
+        # penalize over-smoothed/flat blurry fills alongside pointwise phase lag.
+        grad_energy_pred=0.0
+        grad_energy_truth=0.0
+        has_grad=bool(np.any(domain))
         for gradient,(dx,dy) in zip(truth_gradients,((1,0),(0,1))):
-            delta=cv2.Scharr(predicted,cv2.CV_64F,dx,dy)-gradient
+            pred_grad=cv2.Scharr(predicted,cv2.CV_64F,dx,dy)
+            delta=pred_grad-gradient
             errors[domain] += np.mean(delta[domain]**2,axis=1)/gradient_gain
+            if has_grad:
+                grad_energy_pred += float(np.mean(pred_grad[domain]**2))/gradient_gain
+                grad_energy_truth += float(np.mean(gradient[domain]**2))/gradient_gain
         errors[domain] /= 3
-        return errors[holdout]
+        out=errors[holdout]
+        if has_grad and out.size > 0:
+            energy_pen=((max(grad_energy_pred,0.0)**0.5)-(max(grad_energy_truth,0.0)**0.5))**2/3.0
+            out=out+energy_pen
+        return out
     solvers = {
         "solid_fill": lambda image, mask: solve_laplace_dirichlet(image, mask),
         "structure_tensor_line": lambda image, mask: solve_anisotropic_tensor_inpaint(image, mask)[0],
@@ -1030,11 +1332,23 @@ def _fast_physics_gated_restoration(
         def _val_loss(pred: np.ndarray) -> float:
             p = pred.astype(float)
             errs = np.mean((p - truth) ** 2, axis=2)
+            grad_energy_pred = 0.0
+            grad_energy_truth = 0.0
+            has_grad = bool(np.any(gradient_domain))
             for grad, (dx, dy) in zip(truth_grads, ((1, 0), (0, 1))):
-                delta = cv2.Scharr(p, cv2.CV_64F, dx, dy) - grad
+                pred_grad = cv2.Scharr(p, cv2.CV_64F, dx, dy)
+                delta = pred_grad - grad
                 errs[gradient_domain] += np.mean(delta[gradient_domain] ** 2, axis=1) / gradient_gain
+                if has_grad:
+                    grad_energy_pred += float(np.mean(pred_grad[gradient_domain] ** 2)) / gradient_gain
+                    grad_energy_truth += float(np.mean(grad[gradient_domain] ** 2)) / gradient_gain
             errs[gradient_domain] /= 3.0
-            return float(np.mean(errs[holdout])) if np.any(holdout) else 0.0
+            if not np.any(holdout):
+                return 0.0
+            loss = float(np.mean(errs[holdout]))
+            if has_grad:
+                loss += ((max(grad_energy_pred, 0.0) ** 0.5) - (max(grad_energy_truth, 0.0) ** 0.5)) ** 2 / 3.0
+            return loss
 
         from .learned import learned_clean_plate
         cand_tensor = solve_anisotropic_tensor_inpaint(rgb, validation_mask)[0]
@@ -1067,11 +1381,23 @@ def _fast_physics_gated_restoration(
     def _val_loss_enc(pred: np.ndarray) -> float:
         p = pred.astype(float)
         errs = np.mean((p - truth) ** 2, axis=2)
+        grad_energy_pred = 0.0
+        grad_energy_truth = 0.0
+        has_grad = bool(np.any(gradient_domain))
         for grad, (dx, dy) in zip(truth_grads, ((1, 0), (0, 1))):
-            delta = cv2.Scharr(p, cv2.CV_64F, dx, dy) - grad
+            pred_grad = cv2.Scharr(p, cv2.CV_64F, dx, dy)
+            delta = pred_grad - grad
             errs[gradient_domain] += np.mean(delta[gradient_domain] ** 2, axis=1) / gradient_gain
+            if has_grad:
+                grad_energy_pred += float(np.mean(pred_grad[gradient_domain] ** 2)) / gradient_gain
+                grad_energy_truth += float(np.mean(grad[gradient_domain] ** 2)) / gradient_gain
         errs[gradient_domain] /= 3.0
-        return float(np.mean(errs[holdout])) if np.any(holdout) else 0.0
+        if not np.any(holdout):
+            return 0.0
+        loss = float(np.mean(errs[holdout]))
+        if has_grad:
+            loss += ((max(grad_energy_pred, 0.0) ** 0.5) - (max(grad_energy_truth, 0.0) ** 0.5)) ** 2 / 3.0
+        return loss
 
     solvers: dict[RestorationPath, object] = {
         "solid_fill": lambda image, mask: solve_laplace_dirichlet(image, mask),
@@ -1104,6 +1430,7 @@ def restore_clean_plate_roi(
     substrate_mask: np.ndarray | None = None,
     context_exclusion: np.ndarray | None = None,
     precomputed_lama_roi: np.ndarray | None = None,
+    screened_surface: bool = False,
 ) -> tuple[np.ndarray, RestorationPath, float, np.ndarray]:
     """
     Physics-Gated Clean-Plate Restoration Engine with strict bit-exact invariant:
@@ -1161,6 +1488,14 @@ def restore_clean_plate_roi(
                 return out, "cross_edition_fusion", ring_err / 255.0, aligned_ref_roi.copy()
 
     ring_pixels = roi_rgb[ring].astype(np.float64) if np.any(ring) else roi_rgb[known].astype(np.float64)
+
+    if screened_surface and sub_bool is not None:
+        screened = restore_screened_surface(roi_rgb, active, sub_bool, unknown)
+        if screened is not None:
+            background, error = screened
+            out = roi_rgb.copy()
+            out[active] = background[active]
+            return out, "fft_halftone_lattice", error, background
 
     # Isolate working image outside enclosed bubble substrate so bubble outline walls never pollute PDEs!
     work_rgb = roi_rgb

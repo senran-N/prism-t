@@ -81,6 +81,30 @@ func TestWrongResponseEnvelopeIsAnExplicitContractError(t *testing.T) {
 	}
 }
 
+func TestLockedMultilineSourceKeepsStrictSchemaCompatible(t *testing.T) {
+	format := translationResponseFormat([]NodeTranslationRequest{
+		{ID: "multiline", SourceTextLocked: true, SourceText: "7\nsource", ProtectedCaptionOrdinal: true},
+		{ID: "single", SourceTextLocked: true, SourceText: "7 source"},
+	})
+	schema := format["json_schema"].(map[string]any)["schema"].(map[string]any)
+	translations := schema["properties"].(map[string]any)["translations"].(map[string]any)
+	nodes := translations["properties"].(map[string]any)
+	multiline := nodes["multiline"].(map[string]any)["properties"].(map[string]any)
+	if field, ok := multiline["source_text"].(map[string]string); !ok || field["type"] != "string" {
+		t.Fatalf("multiline source must use a plain string field: %v", multiline["source_text"])
+	}
+	if field, ok := multiline["caption_ordinal"].(map[string]string); !ok || field["type"] != "string" {
+		t.Fatalf("protected ordinal must have its own field: %v", multiline)
+	}
+	single := nodes["single"].(map[string]any)["properties"].(map[string]any)
+	if _, exists := single["caption_ordinal"]; exists {
+		t.Fatal("unprotected captions must use the ordinary translation contract")
+	}
+	if enum := single["source_text"].(map[string]any)["enum"].([]string); len(enum) != 1 || enum[0] != "7 source" {
+		t.Fatalf("single-line source must stay locked in the schema: %v", enum)
+	}
+}
+
 func TestKeyedTranslationRejectsDuplicateAndConflictingIdentity(t *testing.T) {
 	for _, raw := range []string{
 		`{"node":{"id":"node","target_segments":["a"]},"node":{"id":"node","target_segments":["b"]}}`,

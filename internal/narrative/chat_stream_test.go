@@ -1,11 +1,18 @@
 package narrative
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
+
+	"prism-t/internal/config"
 )
 
 func streamEvent(delta map[string]string, finish any) string {
@@ -54,5 +61,52 @@ func TestChatStreamNeverAcceptsPartialOrRefusedAnswers(t *testing.T) {
 				t.Fatal("an incomplete/refused stream became an accepted answer")
 			}
 		})
+	}
+}
+
+func TestTranslationShrinksBatchAndRetriesInterruptedStream(t *testing.T) {
+	var mu sync.Mutex
+	var counts []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct{ Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || len(payload.Messages) != 2 {
+			t.Errorf("bad request: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		var user struct{ Nodes []NodeTranslationRequest }
+		if err := json.Unmarshal([]byte(payload.Messages[1].Content), &user); err != nil || len(user.Nodes) == 0 {
+			t.Errorf("bad user payload: %v", err)
+			http.Error(w, "bad user payload", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		counts = append(counts, len(user.Nodes))
+		call := len(counts)
+		mu.Unlock()
+		if len(user.Nodes) > 1 {
+			fmt.Fprint(w, streamEvent(map[string]string{"content": "{\"translations\":"}, "length"))
+			return
+		}
+		if call == 2 {
+			fmt.Fprint(w, streamEvent(map[string]string{"content": "{\"translations\":"}, nil))
+			return
+		}
+		n := user.Nodes[0]
+		writeChatStream(w, fmt.Sprintf(`{"translations":{%q:{"id":%q,"is_text":true,"source_text":%q,"target_segments":["测试译文"],"reason":"","rubies":[]}}}`, n.ID, n.ID, n.SourceText))
+	}))
+	defer server.Close()
+	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
+	compiler := NewCompilerWithBackend(config.Config{}, backend)
+	got, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "a", SourceText: "first"}, {ID: "b", SourceText: "second"}})
+	if err != nil || len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" || got[1].TargetText == "" {
+		t.Fatalf("failed to recover the whole translation: %+v, %v", got, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(counts, []int{2, 1, 1, 1}) {
+		t.Fatalf("unexpected request sizes: %v", counts)
 	}
 }

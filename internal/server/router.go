@@ -96,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/works/{id}/personas", s.handleGetPersonas)
 	mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
+	mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
 	mux.HandleFunc("GET /api/v1/sources", s.handleListSources)
 	mux.HandleFunc("GET /api/v1/sources/cover", s.handleProxyCover)
 
@@ -235,10 +236,21 @@ func (s *Server) handleGetPageComposite(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-cache")
 	if dl := r.URL.Query().Get("download"); dl == "1" || dl == "true" {
+		if !rec.HasExportableComposite() {
+			writeErr(w, http.StatusConflict, "page has no completed composite")
+			return
+		}
 		dlName := strings.TrimSuffix(rec.Summary.Filename, filepath.Ext(rec.Summary.Filename)) + "_translated.png"
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dlName))
 	}
-	_, _ = w.Write(rec.CompositePNG)
+	if len(rec.CompositePNG) > 0 {
+		_, _ = w.Write(rec.CompositePNG)
+		return
+	}
+	if len(rec.RawPNG) > 0 {
+		w.Header().Set("X-Prism-Image-State", "raw-fallback")
+		_, _ = w.Write(rec.RawPNG)
+	}
 }
 
 func (s *Server) handleExportPagePSD(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +262,10 @@ func (s *Server) handleExportPagePSD(w http.ResponseWriter, r *http.Request) {
 	rec, err := s.store.GetPage(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "page not found")
+		return
+	}
+	if !rec.HasExportableComposite() {
+		writeErr(w, http.StatusConflict, "page has no completed composite")
 		return
 	}
 	doc, err := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
@@ -293,6 +309,10 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 		rec, gErr := s.store.GetPage(r.Context(), sm.ID)
 		if gErr != nil {
 			writeErr(w, http.StatusInternalServerError, gErr.Error())
+			return
+		}
+		if !rec.HasExportableComposite() {
+			writeErr(w, http.StatusConflict, fmt.Sprintf("page %d (%s) has no completed composite", sm.ID, sm.Filename))
 			return
 		}
 		if len(rec.DOM.SeamSlices) > 0 {
@@ -432,6 +452,14 @@ func (s *Server) handleStartTranslateJob(w http.ResponseWriter, r *http.Request)
 	}
 	snap := s.jobs.Start(title, chap, len(form.pages), cancel)
 	jobID := snap.ID
+	seedNames := make([]string, len(form.pages))
+	for i, pg := range form.pages {
+		seedNames[i] = pg.Filename
+	}
+	s.jobs.SeedUnits(jobID, seedNames)
+	if refreshed, ok := s.jobs.Get(jobID); ok {
+		snap = refreshed
+	}
 	go func() {
 		work, results, err := s.orch.TranslatePages(jobCtx, form.pages, engine.TranslateBatchOptions{
 			WorkTitle:     form.workTitle,
@@ -443,6 +471,9 @@ func (s *Server) handleStartTranslateJob(w http.ResponseWriter, r *http.Request)
 			OnProgress: func(ev engine.TranslateProgressEvent) {
 				s.jobs.Update(jobID, ev)
 			},
+			OnPageError: func(idx int, filename string, pageErr error) {
+				s.jobs.RecordUnitError(jobID, idx, filename, pageErr)
+			},
 		})
 		pageIDs := make([]int64, len(results))
 		for i, res := range results {
@@ -451,6 +482,40 @@ func (s *Server) handleStartTranslateJob(w http.ResponseWriter, r *http.Request)
 		s.jobs.Finish(jobID, work.ID, pageIDs, err)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": snap})
+}
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch, unsub := s.jobs.Subscribe()
+	defer unsub()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case payload, open := <-ch:
+			if !open {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: jobs\ndata: %s\n\n", payload)
+			flusher.Flush()
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, _ *http.Request) {

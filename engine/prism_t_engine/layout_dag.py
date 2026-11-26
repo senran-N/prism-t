@@ -4,8 +4,64 @@ import base64
 import heapq
 import cv2
 import numpy as np
-from .preprocess import otsu_threshold_and_eta
+from .preprocess import estimate_noise_sigma, otsu_threshold_and_eta
 from .schemas import ResolvedFormatProfile
+
+
+def _split_color_gutter_panels(img_rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Split full-color/gradient pages along uniform horizontal/vertical panel gutters."""
+    H, W = img_rgb.shape[:2]
+    if H < 32 or W < 32:
+        return [(0, 0, W, H)]
+
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    sigma_n = estimate_noise_sigma(gray)
+    min_gutter_span = max(3, int(round(min(H, W) * 0.005)))
+    min_panel_area = 0.025 * float(H * W)
+
+    img_f = img_rgb.astype(np.float32)
+    diff_tol = max(2.5 * sigma_n, 2.0)
+    std_tol = max(3.5 * sigma_n, 3.0)
+
+    def _active_spans(is_gutter: np.ndarray, total_len: int) -> list[tuple[int, int]]:
+        non_g = ~is_gutter
+        if not np.any(non_g) or np.all(non_g):
+            return [(0, total_len)]
+        # Suppress short gutter flickers smaller than min_gutter_span inside active artwork
+        pad_g = np.concatenate([[False], is_gutter, [False]])
+        gs = np.flatnonzero(pad_g[1:] & ~pad_g[:-1])
+        ge = np.flatnonzero(~pad_g[1:] & pad_g[:-1])
+        clean_g = is_gutter.copy()
+        for s_i, e_i in zip(gs, ge):
+            if (e_i - s_i) < min_gutter_span:
+                clean_g[s_i:e_i] = False
+        active = ~clean_g
+        pad_a = np.concatenate([[False], active, [False]])
+        starts = np.flatnonzero(pad_a[1:] & ~pad_a[:-1])
+        ends = np.flatnonzero(~pad_a[1:] & pad_a[:-1])
+        return [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_gutter_span]
+
+    row_diff = np.mean(np.abs(np.diff(img_f, axis=1)), axis=(1, 2))
+    row_std = np.mean(np.std(img_f, axis=1), axis=1)
+    row_gutter = (row_diff <= diff_tol) & (row_std <= std_tol)
+    y_bands = _active_spans(row_gutter, H)
+
+    panels: list[tuple[int, int, int, int]] = []
+    for y0, y1 in y_bands:
+        band = img_f[y0:y1, :, :]
+        bh = y1 - y0
+        if bh >= 8:
+            col_diff = np.mean(np.abs(np.diff(band, axis=0)), axis=(0, 2))
+            col_std = np.mean(np.std(band, axis=0), axis=1)
+            col_gutter = (col_diff <= diff_tol) & (col_std <= std_tol)
+            x_bands = _active_spans(col_gutter, W)
+        else:
+            x_bands = [(0, W)]
+        for x0, x1 in x_bands:
+            if float((x1 - x0) * bh) >= min_panel_area:
+                panels.append((x0, y0, x1 - x0, bh))
+
+    return panels if len(panels) >= 2 else [(0, 0, W, H)]
 
 
 def extract_panel_boxes(
@@ -25,7 +81,7 @@ def extract_panel_boxes(
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
     thresh, eta = otsu_threshold_and_eta(gray)
     if eta < 0.08:
-        return [(0, 0, W, H)]
+        return _split_color_gutter_panels(img_rgb)
 
     # Gutter substrate is typically the dominant border intensity (white or black gutter)
     border_pixels = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
@@ -174,8 +230,9 @@ def ground_speaker_via_tail_ray(
 ) -> tuple[np.ndarray | None, str]:
     """
     Raycast along the bubble tail vector (tail_tip + t * tail_dir) within panel_box to locate
-    the speaking character region, extracting a 64-dim L2-normalized CIE-Lab + gradient-orientation
-    appearance descriptor for cross-node speaker clustering.
+    the speaking character region, extracting a 64-dim L2-normalized background-suppressed
+    appearance descriptor (luminance/screentone, chroma-gated hue, spatial edge orientation,
+    and multi-scale Laplacian texture spectrum) for cross-node speaker clustering.
     """
     if tail_tip is None or tail_dir is None:
         return None, ""
@@ -187,6 +244,7 @@ def ground_speaker_via_tail_ray(
     tx, ty = tail_tip
     vx, vy = tail_dir
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    sigma_n = estimate_noise_sigma(gray)
     gx = cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0
     gy = cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0
     grad = np.hypot(gx, gy)
@@ -211,31 +269,98 @@ def ground_speaker_via_tail_ray(
     if hit_x < 0:
         return None, ""
 
+    # Refine hit center toward local gradient-weighted centroid so the patch anchors on character art
+    # rather than straddling half into an empty gutter.
+    rx0, ry0 = max(px, hit_x - patch_r // 2), max(py, hit_y - patch_r // 2)
+    rx1, ry1 = min(px + pw, hit_x + patch_r // 2 + 1), min(py + ph, hit_y + patch_r // 2 + 1)
+    if rx1 > rx0 and ry1 > ry0:
+        sub_g = grad[ry0:ry1, rx0:rx1]
+        g_sum = float(np.sum(sub_g))
+        if g_sum > 1e-5:
+            yy_g, xx_g = np.mgrid[ry0:ry1, rx0:rx1]
+            cx_ref = int(round(float(np.sum(xx_g * sub_g) / g_sum)))
+            cy_ref = int(round(float(np.sum(yy_g * sub_g) / g_sum)))
+            hit_x = int(np.clip(cx_ref, px, px + pw - 1))
+            hit_y = int(np.clip(cy_ref, py, py + ph - 1))
+
     x0, y0 = max(0, hit_x - patch_r), max(0, hit_y - patch_r)
     x1, y1 = min(W, hit_x + patch_r), min(H, hit_y + patch_r)
     patch = img_rgb[y0:y1, x0:x1]
-    if patch.size < 48:
+    if patch.size < 48 or patch.shape[0] < 4 or patch.shape[1] < 4:
         return None, ""
-
-    # 64D compact appearance descriptor: 3x16 CIE Lab histograms + 16-bin weighted gradient orientation histogram
-    lab = cv2.cvtColor(patch, cv2.COLOR_RGB2LAB).astype(np.float32)
-    h_l, _ = np.histogram(lab[:, :, 0], bins=16, range=(0.0, 256.0), density=False)
-    h_a, _ = np.histogram(lab[:, :, 1], bins=16, range=(0.0, 256.0), density=False)
-    h_b, _ = np.histogram(lab[:, :, 2], bins=16, range=(0.0, 256.0), density=False)
 
     p_gx = gx[y0:y1, x0:x1]
     p_gy = gy[y0:y1, x0:x1]
     p_mag = grad[y0:y1, x0:x1]
-    angles = (np.arctan2(p_gy, p_gx) + np.pi) % (2.0 * np.pi)
-    h_ori, _ = np.histogram(angles, bins=16, range=(0.0, 2.0 * np.pi), weights=p_mag)
+    p_gray = gray[y0:y1, x0:x1]
 
-    vec = np.concatenate([h_l, h_a, h_b, h_ori]).astype(np.float32)
+    quiet = p_mag <= max(0.35 * g_thresh, 2.5 * sigma_n)
+    bg_color = (
+        np.median(patch[quiet].astype(np.float32), axis=0)
+        if np.any(quiet)
+        else np.median(patch.reshape(-1, 3).astype(np.float32), axis=0)
+    )
+    bg_dist = np.linalg.norm(patch.astype(np.float32) - bg_color[None, None, :], axis=2)
+    mag_ref = max(float(np.percentile(p_mag, 90)), 1e-3)
+    fg_weight = np.clip(
+        0.05 + 0.55 * np.tanh(bg_dist / max(4.0 * sigma_n, 16.0)) + 0.40 * np.clip(p_mag / mag_ref, 0.0, 1.0),
+        0.05,
+        1.0,
+    ).astype(np.float32)
+
+    lab = cv2.cvtColor(patch, cv2.COLOR_RGB2LAB).astype(np.float32)
+    h_l, _ = np.histogram(lab[:, :, 0], bins=16, range=(0.0, 256.0), weights=fg_weight)
+
+    da = lab[:, :, 1] - 128.0
+    db = lab[:, :, 2] - 128.0
+    chroma = np.hypot(da, db)
+    chroma_gate = max(6.0, 2.5 * sigma_n)
+    chroma_w = fg_weight * np.clip((chroma - chroma_gate) / chroma_gate, 0.0, 1.0) * chroma
+    if np.any(chroma_w > 0.0):
+        hue = (np.arctan2(db, da) + np.pi) % (2.0 * np.pi)
+        h_hue, _ = np.histogram(hue, bins=16, range=(0.0, 2.0 * np.pi), weights=chroma_w)
+    else:
+        h_hue = np.zeros(16, dtype=np.float32)
+
+    ph_h = patch.shape[0]
+    mid_y = max(2, ph_h // 2)
+    angles = (np.arctan2(p_gy, p_gx) + np.pi) % (2.0 * np.pi)
+    ori_w = p_mag * fg_weight
+    h_ori_top, _ = np.histogram(angles[:mid_y, :], bins=16, range=(0.0, 2.0 * np.pi), weights=ori_w[:mid_y, :])
+    h_ori_bot, _ = np.histogram(angles[mid_y:, :], bins=8, range=(0.0, 2.0 * np.pi), weights=ori_w[mid_y:, :])
+
+    lap = np.abs(cv2.Laplacian(p_gray, cv2.CV_32F, ksize=3))
+    h_lap, _ = np.histogram(np.log1p(lap), bins=8, range=(0.0, 6.0), weights=fg_weight)
+
+    def _unit(block: np.ndarray, scale: float = 1.0) -> np.ndarray:
+        arr = np.asarray(block, dtype=np.float32)
+        n = float(np.linalg.norm(arr))
+        if n <= 1e-8:
+            return np.zeros_like(arr)
+        return (arr / n) * np.float32(scale)
+
+    inv_sqrt2 = 1.0 / float(np.sqrt(2.0))
+    vec = np.concatenate([
+        _unit(h_l),
+        _unit(h_hue),
+        _unit(h_ori_top),
+        _unit(h_ori_bot, inv_sqrt2),
+        _unit(h_lap, inv_sqrt2),
+    ]).astype(np.float32)
     norm = float(np.linalg.norm(vec))
     if norm <= 1e-8:
         return None, ""
     vec /= norm
     b64 = base64.b64encode(vec.tobytes()).decode("ascii")
     return vec, b64
+
+
+def _box_distance(a: list[int], b: list[int]) -> float:
+    ax0, ay0, aw, ah = a
+    bx0, by0, bw, bh = b
+    dx = max(0.0, float(bx0 - (ax0 + aw)), float(ax0 - (bx0 + bw)))
+    dy = max(0.0, float(by0 - (ay0 + ah)), float(ay0 - (by0 + bh)))
+    return float(np.hypot(dx, dy))
 
 
 def build_narrative_dag_and_ground_speakers(
@@ -290,29 +415,79 @@ def build_narrative_dag_and_ground_speakers(
         else:
             m["track"] = "primary"
 
-    # Order nodes panel-by-panel, primary track before aside track within the same panel
+    # The rightmost balloon can start on the same row as its reply even
+    # when the printed words sit lower inside it. Measure the balloon body
+    # through the text center so a side tail cannot pull it into another row.
+    reading_boxes = []
+    for i, node in enumerate(nodes_meta):
+        x, y, w, h = node["bbox"]
+        top, bottom = y, y + h
+        polygon = node.get("bubble_polygon")
+        if rtl and polygon and node["bubble_kind"] in ("speech_oval", "thought_cloud", "shout_spiky"):
+            pid = node["_panel_id"]
+            contour = np.asarray(polygon, np.float32)
+            cx, cy = x + w / 2, y + h / 2
+            shared = False
+            for other in panel_buckets[pid]:
+                if other == i:
+                    continue
+                ox, oy, ow, oh = nodes_meta[other]["bbox"]
+                if cv2.pointPolygonTest(contour, (ox + ow / 2, oy + oh / 2), False) >= 0:
+                    shared = True
+                    break
+            if not shared:
+                crossings = sorted(
+                    ay + (cx - ax) * (by - ay) / (bx - ax)
+                    for (ax, ay), (bx, by) in zip(polygon, polygon[1:] + polygon[:1])
+                    if min(ax, bx) <= cx < max(ax, bx)
+                )
+                _, py, _, ph = panels[pid]
+                for upper, lower in zip(crossings[::2], crossings[1::2]):
+                    if upper <= cy <= lower:
+                        top, bottom = min(y, max(py, upper)), max(y + h, min(py + ph, lower))
+                        break
+        reading_boxes.append((x, top, x + w, bottom))
+
+    def _sort_group(indices: list[int]) -> list[int]:
+        if len(indices) <= 1:
+            return list(indices)
+        g_boxes = [reading_boxes[i] for i in indices]
+        local_ord = _topological_order_boxes(g_boxes, rtl=rtl)
+        return [indices[k] for k in local_ord]
+
+    # Order nodes panel-by-panel: attach localized aside commentary immediately after its closest
+    # primary anchor within the panel, keeping distant isolated asides at the end of the panel.
     global_order: list[int] = []
     for pid in sorted(panel_buckets.keys(), key=lambda p: panel_rank[p]):
         members = panel_buckets[pid]
         if not members:
             continue
-        prim = [i for i in members if nodes_meta[i]["track"] == "primary"]
+        prim = _sort_group([i for i in members if nodes_meta[i]["track"] == "primary"])
         aside = [i for i in members if nodes_meta[i]["track"] == "aside"]
-        for group in (prim, aside):
-            if len(group) <= 1:
-                global_order.extend(group)
+        if not prim:
+            global_order.extend(_sort_group(aside))
+            continue
+        if not aside:
+            global_order.extend(prim)
+            continue
+
+        _, _, pw, ph = panels[pid]
+        anchor_limit = 0.35 * float(np.hypot(pw, ph))
+        attached: dict[int, list[int]] = {p_idx: [] for p_idx in prim}
+        unattached: list[int] = []
+        for a_idx in aside:
+            a_box = nodes_meta[a_idx]["bbox"]
+            best_p = min(prim, key=lambda p_idx: _box_distance(a_box, nodes_meta[p_idx]["bbox"]))
+            if _box_distance(a_box, nodes_meta[best_p]["bbox"]) <= anchor_limit:
+                attached[best_p].append(a_idx)
             else:
-                g_boxes = [
-                    (
-                        float(nodes_meta[i]["bbox"][0]),
-                        float(nodes_meta[i]["bbox"][1]),
-                        float(nodes_meta[i]["bbox"][0] + nodes_meta[i]["bbox"][2]),
-                        float(nodes_meta[i]["bbox"][1] + nodes_meta[i]["bbox"][3]),
-                    )
-                    for i in group
-                ]
-                local_ord = _topological_order_boxes(g_boxes, rtl=rtl)
-                global_order.extend(group[k] for k in local_ord)
+                unattached.append(a_idx)
+        for p_idx in prim:
+            global_order.append(p_idx)
+            if attached[p_idx]:
+                global_order.extend(_sort_group(attached[p_idx]))
+        if unattached:
+            global_order.extend(_sort_group(unattached))
 
     for rank, node_idx in enumerate(global_order):
         nodes_meta[node_idx]["reading_order"] = rank
@@ -341,7 +516,7 @@ def build_narrative_dag_and_ground_speakers(
                 m["speaker_cluster_id"] = f"spk_{len(centroids)}"
         else:
             m["speaker_cluster_id"] = ""
-        m.pop("_panel_id", None)
+        m["panel_index"] = panel_rank[m.pop("_panel_id")]
 
     nodes_meta.sort(key=lambda item: item["reading_order"])
     return nodes_meta

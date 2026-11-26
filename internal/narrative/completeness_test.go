@@ -81,6 +81,73 @@ func TestRejectedArtworkRetainsTheFalseRecognizerEvidence(t *testing.T) {
 	}
 }
 
+func TestDisputedEnclosedWritingIsReadFromOriginalAndTranslatedWithLockedSource(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "disputed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	work, err := st.EnsureWork(ctx, "Disputed", "ja", "zh-CN", "manga_rtl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Messages []struct{ Content json.RawMessage }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		calls++
+		system, content := request.Messages[0].Content, request.Messages[1].Content
+		switch calls {
+		case 1:
+			writeChatStream(w, `{"translations":{"sound":{"id":"sound","is_text":false,"source_text":"","target_segments":[],"reason":"a tool","rubies":[]},"art":{"id":"art","is_text":true,"source_text":"旧字","target_segments":["旧字"],"reason":"","rubies":[]}}}`)
+		case 2:
+			writeChatStream(w, `{"translations":{"sound":{"id":"sound","is_text":false,"source_text":"","target_segments":[],"reason":"a tool","rubies":[]},"art":{"id":"art","is_text":false,"source_text":"","target_segments":[],"reason":"a buckle","rubies":[]}}}`)
+		case 3:
+			if !bytes.Contains(system, []byte("enclosure")) || !bytes.Contains(content, []byte("data:image/png;base64,")) ||
+				!bytes.Contains(content, []byte("[2,3,14,17]")) || bytes.Contains(content, []byte("source_lines")) ||
+				bytes.Contains(content, []byte("ニ")) || bytes.Contains(content, []byte("a tool")) {
+				t.Error("source reconciliation did not use the complete, independent native crop")
+			}
+			writeChatStream(w, `{"sources":{"sound":{"id":"sound","is_text":true,"line_texts":["コツ"],"line_order":[0],"reason":""},"art":{"id":"art","is_text":false,"line_texts":[""],"line_order":[0],"reason":"fastener without lettering"}}}`)
+		case 4:
+			if !bytes.Contains(content, []byte("コツ")) || !bytes.Contains(content, []byte(`source_text_locked\":true`)) ||
+				bytes.Contains(content, []byte("data:image/")) || bytes.Contains(content, []byte("ニ")) {
+				t.Error("translation did not receive the locked new transcription")
+			}
+			writeChatStream(w, `{"translations":{"sound":{"id":"sound","is_text":true,"source_text":"コツ","target_segments":["嗒"],"reason":"","rubies":[]}}}`)
+		case 5:
+			if !bytes.Contains(content, []byte("コツ")) || bytes.Contains(content, []byte("嗒")) || bytes.Contains(content, []byte("data:image/")) {
+				t.Error("name identification must use the reconciled original writing")
+			}
+			writeChatStream(w, `{"names":[]}`)
+		default:
+			t.Errorf("unexpected request %d", calls)
+		}
+	}))
+	defer server.Close()
+	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
+	cfg := config.Config{LLMVision: true, LLMVisionAudit: true}
+	page := dom.PageDOM{Nodes: []dom.TextNode{
+		{ID: "sound", BBox: []int{6, 9, 4, 7}, BubbleKind: "speech_oval", BubblePolygon: [][]float64{{2, 3}, {15, 3}, {15, 19}, {2, 19}},
+			SourceLines: [][]int{{6, 9, 4, 7}}, SourceReadings: []dom.SourceReading{{Text: "ニ"}}},
+		{ID: "art", BBox: []int{19, 9, 4, 7}, BubbleKind: "speech_oval", BubblePolygon: [][]float64{{17, 3}, {25, 3}, {25, 19}, {17, 19}}},
+	}}
+	if err := NewCompilerWithBackend(cfg, backend).CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, makeBlankVisionTestPNG(30, 30)); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 5 || len(page.Nodes) != 1 || page.Nodes[0].SourceText != "コツ" || page.Nodes[0].TargetText != "嗒" ||
+		!page.Nodes[0].Uncertainty.NeedsReview ||
+		len(page.RejectedRegions) != 1 || page.RejectedRegions[0].ID != "art" {
+		t.Fatalf("unexpected enclosure reconciliation: calls=%d nodes=%+v rejected=%+v", calls, page.Nodes, page.RejectedRegions)
+	}
+}
+
 type responseBackend struct {
 	fixtureSourceOrdering
 	responses [][]NodeTranslationResult
@@ -202,10 +269,12 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var httpCalls int
+	var visionCalls, namingCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		httpCalls++
 		var req struct {
+			Format struct {
+				Schema struct{ Name string } `json:"json_schema"`
+			} `json:"response_format"`
 			Messages []struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
@@ -216,6 +285,16 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 		if len(req.Messages) < 2 {
 			t.Fatalf("expected system and user messages, got %d", len(req.Messages))
 		}
+		if req.Format.Schema.Name == "comic_proper_names" {
+			namingCalls++
+			body := req.Messages[1].Content
+			if !bytes.Contains(body, []byte("ドォン")) || bytes.Contains(body, []byte("data:image/")) {
+				t.Error("name identification lost the original text or duplicated an image upload")
+			}
+			writeChatStream(w, `{"names":[]}`)
+			return
+		}
+		visionCalls++
 		var parts []struct {
 			Type     string `json:"type"`
 			Text     string `json:"text"`
@@ -298,8 +377,8 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 	if err := NewCompilerWithBackend(cfg, backend).CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, rawPNG.Bytes()); err != nil {
 		t.Fatalf("CompilePageTranslations: %v", err)
 	}
-	if httpCalls != 1 {
-		t.Fatalf("expected 1 single-pass holistic HTTP request (no prepass/compress/audit), got %d", httpCalls)
+	if visionCalls != 1 || namingCalls != 1 {
+		t.Fatalf("expected one visual reading and one source-only naming request, got %d and %d", visionCalls, namingCalls)
 	}
 	if len(page.Nodes) != 2 || page.Nodes[0].TargetText != "真的吗？" || page.Nodes[1].TargetText != "轰！" {
 		t.Fatalf("unexpected compiled nodes: %+v", page.Nodes)

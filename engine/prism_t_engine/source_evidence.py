@@ -8,6 +8,55 @@ from .ocr_tps import _get_rapidocr, _rapid_inference_lock
 from .source_ocr import get_source_ocr
 
 
+def horizontal_word_polygon(polygons: list) -> list | None:
+    """Join detector fragments sharing a baseline within one lettering region."""
+    if len(polygons) < 2:
+        return None
+    parts = [np.asarray(p, np.float32) for p in polygons]
+    hull = cv2.boxPoints(cv2.minAreaRect(np.vstack(parts)))
+    edges = np.roll(hull, -1, axis=0) - hull
+    axis = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+    if abs(axis[0]) <= abs(axis[1]):
+        return None
+    axis = axis / np.linalg.norm(axis)
+    normal = np.array([-axis[1], axis[0]])
+    bands = [p @ normal for p in parts]
+    thickness = np.median([np.ptp(b) for b in bands])
+    if thickness <= 0 or min(b.max() for b in bands) - max(b.min() for b in bands) < thickness / 2:
+        return None
+    spans = sorted((v.min(), v.max()) for v in (p @ axis for p in parts))
+    end = spans[0][1]
+    for lo, hi in spans[1:]:
+        if lo - end > thickness:
+            return None
+        end = max(end, hi)
+    return hull.tolist()
+
+
+def complete_horizontal_word(rgb, word):
+    """Recover the full connected strokes whose majority lies in the OCR word."""
+    quad = np.asarray(word, np.float32)
+    x, y, w, h = cv2.boundingRect(quad)
+    left, top = max(0, x-h), max(0, y-h)
+    gray = cv2.cvtColor(rgb[top:y+2*h, left:x+w+h], cv2.COLOR_RGB2GRAY)
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    domain = np.zeros_like(ink)
+    cv2.fillPoly(domain, [np.rint(quad-[left, top]).astype(np.int32)], 1)
+    ids, counts = np.unique(labels[(ink > 0) & (domain > 0)], return_counts=True)
+    areas = stats[ids, cv2.CC_STAT_AREA]
+    owned = ids[counts > areas / 2]
+    # Border components may extend arbitrarily far into the surrounding art.
+    cx, cy, cw, ch, _ = stats[owned].T
+    owned = owned[(cx > 0) & (cy > 0) & (cx+cw < gray.shape[1]) & (cy+ch < gray.shape[0])]
+    mask = np.isin(labels, owned).astype(np.uint8)
+    if not mask.any() or (mask & domain).sum() <= (ink & domain).sum() / 2:
+        return None
+    polygon = cv2.boxPoints(cv2.minAreaRect(cv2.findNonZero(mask))) + [left, top]
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    return polygon.tolist(), [left+bx, top+by, bw, bh], mask[by:by+bh, bx:bx+bw]
+
+
 def rectify_source_line(rgb: np.ndarray, polygon: np.ndarray, vertical: bool) -> np.ndarray:
     """Keep upright glyphs while removing the observed line's rotation."""
     points = cv2.boxPoints(cv2.minAreaRect(np.asarray(polygon, np.float32)))
@@ -49,6 +98,32 @@ def collect_source_readings(
         [(polygons, vertical, japanese)],
         format_profile=format_profile,
     )[0]
+
+
+def collect_outline_fragment_readings(
+    rgb: np.ndarray, ink: np.ndarray, origin: tuple[int, int], bands: list[list[int]],
+) -> list[dict]:
+    """Emit an observation only when two crop margins give the same reading."""
+    model = get_source_ocr()
+    if model is None:
+        return []
+    readings = []
+    rx, ry = origin
+    for index, (x, y, w, h) in enumerate(bands):
+        local = ink[y-ry:y-ry+h, x-rx:x-rx+w] > 0
+        crop = np.where(local[:, :, None], rgb[y:y+h, x:x+w], 255).astype(np.uint8)
+        variants = []
+        for divisor in (8, 4):
+            pad = max(1, round(min(w, h) / divisor))
+            image = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+            variants.append(model.recognize(image))
+        (text, truncated), (alternate, alternate_truncated) = variants
+        if text.strip() and text == alternate and not truncated and not alternate_truncated:
+            readings.append(dict(
+                line_index=index, recognizer="manga_ocr_nar_small_isolated_fragment",
+                text=text, confidence=None, truncated=False,
+            ))
+    return readings
 
 
 def collect_page_source_readings(

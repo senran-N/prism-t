@@ -12,6 +12,18 @@ from .ocr_tps import solve_tps_weights, evaluate_tps_grid
 from .schemas import BubbleKind, FusionMode, StyleSpec
 
 
+def srgb_to_linear(u: np.ndarray) -> np.ndarray:
+    """Convert normalized sRGB [0, 1] values to linear radiance [0, 1] (IEC 61966-2-1)."""
+    x = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(v: np.ndarray) -> np.ndarray:
+    """Convert normalized linear radiance [0, 1] values to sRGB [0, 1] (IEC 61966-2-1)."""
+    y = np.clip(np.asarray(v, dtype=np.float64), 0.0, 1.0)
+    return np.where(y <= 0.0031308, y * 12.92, 1.055 * np.power(y, 1.0 / 2.4) - 0.055)
+
+
 def unmix_optical_alpha_layer(
     roi_rgb: np.ndarray, stroke_mask: np.ndarray,
     observed_ink: np.ndarray | None = None,
@@ -122,60 +134,108 @@ def unmix_optical_alpha_layer(
     tau = cov_io / max(var_out, 1e-9)  # tau = 1 - alpha_0
     corr_r2 = (cov_io * cov_io) / max(var_out * var_in, 1e-9)
 
+    from .learned import stroke_palette
+    if use_crop_edt:
+        rgb_sub = roi_rgb[cy0:cy1, cx0:cx1]
+        pigments, pigment_labels_c = stroke_palette(rgb_sub, in_shell_c)
+        assignments = pigment_labels_c[in_shell_c]
+        noise = estimate_substrate_noise(roi_rgb[cy0:cy1, cx0:cx1], safe_ext_c)
+    else:
+        pigments, pigment_labels = stroke_palette(roi_rgb, in_shell)
+        assignments = pigment_labels[in_shell]
+        noise = estimate_substrate_noise(roi_rgb, safe_ext)
+
+    counts = np.bincount(assignments, minlength=len(pigments))
+    n = len(I_in)
+    critical = chi2.isf(0.05 / (len(I_in) + 1), 3)
+
+    # Evaluate standard sRGB optical mixing hypothesis
     alpha_0 = 1.0 - tau
-    is_semi = (0.10 <= tau <= 0.88) and (0.12 <= alpha_0 <= 0.90) and (corr_r2 >= 0.25)
-    if is_semi:
-        # Opaque fill + a differently colored outline can correlate with its
-        # surrounding artwork too. Compare that discrete-pigment explanation
-        # with the actual optical regression instead of interpreting any
-        # positive correlation as transmitted background light.
-        from .learned import stroke_palette
-        if use_crop_edt:
-            rgb_sub = roi_rgb[cy0:cy1, cx0:cx1]
-            pigments, pigment_labels_c = stroke_palette(rgb_sub, in_shell_c)
-            assignments = pigment_labels_c[in_shell_c]
+    semi_ok_s = (0.10 <= tau <= 0.88) and (0.12 <= alpha_0 <= 0.90) and (corr_r2 >= 0.25)
+    F_est = np.zeros(3, dtype=np.float64)
+    rmse_s = float("inf")
+    if semi_ok_s:
+        floor = 1.0 / 12.0  # variance of uint8 quantization
+        opaque_errors = I_in - pigments[assignments]
+        opaque_var = max(floor, float(np.mean(opaque_errors ** 2)))
+        opaque_ll = np.sum(
+            np.log(counts[assignments] / n)
+            - 1.5 * np.log(2.0 * np.pi * opaque_var)
+            - np.sum(opaque_errors ** 2, axis=1) / (2.0 * opaque_var)
+        )
+        regression_errors = d_in - tau * d_out
+        regression_var = max(floor, float(np.mean(regression_errors ** 2)))
+        regression_ll = -0.5 * n * 3 * np.log(2.0 * np.pi * regression_var) - np.sum(regression_errors ** 2) / (2.0 * regression_var)
+        semi_ok_s = bool(5.0 * np.log(n) - 2.0 * regression_ll < 4.0 * len(pigments) * np.log(n) - 2.0 * opaque_ll)
+    if semi_ok_s:
+        F_est = (mean_in - tau * mean_out) / alpha_0
+        minimum, maximum = alpha_0 * F_est, alpha_0 * F_est + tau * 255.0
+        physical_error = np.maximum(minimum - I_in, 0.0) + np.maximum(I_in - maximum, 0.0)
+        impossible = np.sum((physical_error / noise) ** 2, axis=1)
+        foreground_error = np.maximum(-F_est, 0.0) + np.maximum(F_est - 255.0, 0.0)
+        if np.any(impossible > critical) or np.sum((alpha_0 * foreground_error / noise) ** 2) > critical:
+            semi_ok_s = False
         else:
-            pigments, pigment_labels = stroke_palette(roi_rgb, in_shell)
-            assignments = pigment_labels[in_shell]
-        counts = np.bincount(assignments,minlength=len(pigments))
-        n = len(I_in)
-        floor = 1/12  # variance of uint8 quantization
-        opaque_errors = I_in-pigments[assignments]
-        opaque_var = max(floor,float(np.mean(opaque_errors**2)))
-        opaque_ll = np.sum(np.log(counts[assignments]/n)-1.5*np.log(2*np.pi*opaque_var)
-                           -np.sum(opaque_errors**2,axis=1)/(2*opaque_var))
-        regression_errors = d_in-tau*d_out
-        regression_var = max(floor,float(np.mean(regression_errors**2)))
-        regression_ll = -.5*n*3*np.log(2*np.pi*regression_var)-np.sum(regression_errors**2)/(2*regression_var)
-        is_semi = 5*np.log(n)-2*regression_ll < 4*len(pigments)*np.log(n)-2*opaque_ll
-    if not is_semi:
+            F_est = np.clip(F_est, 0.0, 255.0)
+            pred_s = alpha_0 * F_est[None, :] + tau * I_out
+            rmse_s = float(np.sqrt(np.mean((I_in - pred_s) ** 2)))
+
+    # Evaluate physically linear radiance optical mixing hypothesis (IEC 61966-2-1)
+    L_in = srgb_to_linear(I_in / 255.0)
+    L_out = srgb_to_linear(I_out / 255.0)
+    mean_in_L = np.mean(L_in, axis=0)
+    mean_out_L = np.mean(L_out, axis=0)
+    d_in_L = L_in - mean_in_L
+    d_out_L = L_out - mean_out_L
+    var_out_L = float(np.sum(d_out_L * d_out_L))
+    var_in_L = max(float(np.sum(d_in_L * d_in_L)), 1e-12)
+    cov_io_L = float(np.sum(d_in_L * d_out_L))
+    tau_L = cov_io_L / max(var_out_L, 1e-12)
+    corr_r2_L = (cov_io_L * cov_io_L) / max(var_out_L * var_in_L, 1e-12)
+    alpha_L = 1.0 - tau_L
+    semi_ok_L = (var_out_L > 1e-9) and (0.10 <= tau_L <= 0.88) and (0.12 <= alpha_L <= 0.90) and (corr_r2_L >= 0.25)
+    F_L = np.zeros(3, dtype=np.float64)
+    rmse_L = float("inf")
+    if semi_ok_L:
+        pig_L = srgb_to_linear(pigments / 255.0)
+        floor_L = (1.0 / 255.0) ** 2 / 12.0
+        opaque_err_L = L_in - pig_L[assignments]
+        opaque_var_L = max(floor_L, float(np.mean(opaque_err_L ** 2)))
+        opaque_ll_L = np.sum(
+            np.log(counts[assignments] / n)
+            - 1.5 * np.log(2.0 * np.pi * opaque_var_L)
+            - np.sum(opaque_err_L ** 2, axis=1) / (2.0 * opaque_var_L)
+        )
+        reg_err_L = d_in_L - tau_L * d_out_L
+        reg_var_L = max(floor_L, float(np.mean(reg_err_L ** 2)))
+        reg_ll_L = -0.5 * n * 3 * np.log(2.0 * np.pi * reg_var_L) - np.sum(reg_err_L ** 2) / (2.0 * reg_var_L)
+        semi_ok_L = bool(5.0 * np.log(n) - 2.0 * reg_ll_L < 4.0 * len(pigments) * np.log(n) - 2.0 * opaque_ll_L)
+    if semi_ok_L:
+        F_L = (mean_in_L - tau_L * mean_out_L) / alpha_L
+        min_L = linear_to_srgb(alpha_L * np.clip(F_L, 0.0, 1.0)) * 255.0
+        max_L = linear_to_srgb(alpha_L * np.clip(F_L, 0.0, 1.0) + tau_L) * 255.0
+        phys_err_L = np.maximum(min_L - I_in, 0.0) + np.maximum(I_in - max_L, 0.0)
+        impossible_L = np.sum((phys_err_L / noise) ** 2, axis=1)
+        fg_err_L = (np.maximum(-F_L, 0.0) + np.maximum(F_L - 1.0, 0.0)) * 255.0
+        if np.any(impossible_L > critical) or np.sum((alpha_L * fg_err_L / noise) ** 2) > critical:
+            semi_ok_L = False
+        else:
+            F_L = np.clip(F_L, 0.0, 1.0)
+            pred_L_srgb = linear_to_srgb(alpha_L * F_L[None, :] + tau_L * L_out) * 255.0
+            rmse_L = float(np.sqrt(np.mean((I_in - pred_L_srgb) ** 2)))
+
+    if not semi_ok_s and not semi_ok_L:
         fg_int = [int(np.clip(np.rint(c), 0, 255)) for c in core_med]
         return False, roi_rgb.copy(), stroke_mask.astype(np.float32), fg_int, 1.0
 
-    F_est = (mean_in-tau*mean_out)/alpha_0
-    # An optical fit must have a physically attainable background. A dark
-    # fitted pigment at moderate opacity cannot produce nearly-white opaque
-    # outlines: their inverse would require B > 255. Clipping that inverse
-    # hid the contradiction and left whole original text columns in the plate.
-    if use_crop_edt:
-        noise = estimate_substrate_noise(roi_rgb[cy0:cy1, cx0:cx1], safe_ext_c)
-    else:
-        noise = estimate_substrate_noise(roi_rgb, safe_ext)
-    minimum,maximum = alpha_0*F_est,alpha_0*F_est+tau*255
-    physical_error = np.maximum(minimum-I_in,0)+np.maximum(I_in-maximum,0)
-    impossible = np.sum((physical_error/noise)**2,axis=1)
-    critical = chi2.isf(.05/(len(I_in)+1),3)
-    foreground_error = np.maximum(-F_est,0)+np.maximum(F_est-255,0)
-    if np.any(impossible > critical) or np.sum((alpha_0*foreground_error/noise)**2)>critical:
-        fg_int = [int(np.clip(np.rint(c),0,255)) for c in core_med]
-        return False,roi_rgb.copy(),stroke_mask.astype(np.float32),fg_int,1.0
-    F_est = np.clip(F_est,0,255)
+    use_linear = semi_ok_L and ((not semi_ok_s) or (rmse_L < rmse_s * 0.96))
+    eff_alpha_0 = alpha_L if use_linear else alpha_0
 
     # Construct spatially smooth opacity profile scaled to peak stroke_mask so background fluctuations
     # \Delta B(x) are NEVER absorbed into alpha(x)!
     peak_m = max(float(np.percentile(stroke_mask[active], 90)), 1e-3)
     norm_profile = np.clip(stroke_mask.astype(np.float64) / peak_m, 0.0, 1.0)
-    alpha_map = np.where(active, np.clip(alpha_0 * norm_profile, 0.0, 0.94), 0.0)
+    alpha_map = np.where(active, np.clip(eff_alpha_0 * norm_profile, 0.0, 0.94), 0.0)
 
     # Variational sparse solve for clean background B on active tight bbox:
     # ((1 - alpha)^2 + mu * L) B = (1 - alpha) * (I - alpha * F) + boundary coupling
@@ -205,10 +265,13 @@ def unmix_optical_alpha_layer(
     noise_ratio = float(np.clip((sigma_n / 32.0) ** 2, 1e-4, 0.05))
     mu_reg = max(1e-3, noise_ratio)
 
+    work_pad = srgb_to_linear(pad_I / 255.0) if use_linear else pad_I
+    work_F = F_L if use_linear else F_est
+
     rows_l = [np.arange(n_u, dtype=np.int32)]
     cols_l = [np.arange(n_u, dtype=np.int32)]
     vals_l = [data_w + 4.0 * mu_reg]
-    rhs = one_minus_a[:, None] * (pad_I[uy, ux, :] - pad_a[uy, ux, None] * F_est[None, :])
+    rhs = one_minus_a[:, None] * (work_pad[uy, ux, :] - pad_a[uy, ux, None] * work_F[None, :])
 
     for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
         ny, nx = uy + dy, ux + dx
@@ -222,22 +285,28 @@ def unmix_optical_alpha_layer(
         isk = ~isu
         if np.any(isk):
             ki = np.nonzero(isk)[0]
-            rhs[ki, :] += mu_reg * pad_I[ny[isk], nx[isk], :]
+            rhs[ki, :] += mu_reg * work_pad[ny[isk], nx[isk], :]
 
     A_mat = sparse.csc_matrix(
         (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
         shape=(n_u, n_u),
     )
     sol_B = spsolve(A_mat, rhs, permc_spec="MMD_AT_PLUS_A")
-    pad_B = pad_I.copy()
-    pad_B[uy, ux, :] = np.clip(sol_B, 0.0, 255.0)
+    pad_B = work_pad.copy()
+    if use_linear:
+        pad_B[uy, ux, :] = np.clip(sol_B, 0.0, 1.0)
+        restored_crop = np.clip(np.rint(linear_to_srgb(pad_B[1:-1, 1:-1, :]) * 255.0), 0, 255).astype(np.uint8)
+        fg_out = linear_to_srgb(F_L) * 255.0
+    else:
+        pad_B[uy, ux, :] = np.clip(sol_B, 0.0, 255.0)
+        restored_crop = np.clip(np.rint(pad_B[1:-1, 1:-1, :]), 0, 255).astype(np.uint8)
+        fg_out = F_est
     clean_B = roi_rgb.copy()
-    restored_crop = np.clip(np.rint(pad_B[1:-1, 1:-1, :]), 0, 255).astype(np.uint8)
     act_sub = active[sy0:sy1, sx0:sx1]
     clean_B[sy0:sy1, sx0:sx1][act_sub] = restored_crop[act_sub]
 
     med_alpha = float(np.median(alpha_map[core])) if np.any(core) else float(np.median(alpha_map[active]))
-    fg_int = [int(np.clip(np.rint(c), 0, 255)) for c in F_est]
+    fg_int = [int(np.clip(np.rint(c), 0, 255)) for c in fg_out]
     return True, clean_B, alpha_map.astype(np.float32), fg_int, float(np.clip(med_alpha, 0.15, 0.95))
 
 
@@ -303,98 +372,179 @@ def extract_z2_foreground_occluders(
     # zone or the subtitle's own outline for a foreground Z2 occluder!
     # Check both MAD (50th pct) and Q75 so a 60/40 bimodal exterior (where MAD == 0)
     # is still detected as multi-zone heterogeneous.
+    stroke_u8 = stroke_bin.astype(np.uint8)
+    core = cv2.erode(stroke_u8, np.ones((3, 3), np.uint8)) > 0
+    if np.count_nonzero(core) < 8:
+        core = stroke_bin
+    img_f = roi_rgb.astype(np.float32)
+
+    heterogeneous = False
     if not enclosed_bubble:
         roi_span = max(1.0, float(np.percentile(gray, 95) - np.percentile(gray, 5)))
         ext_abs = np.abs(ext_px - bg_med)
         bg_q75 = np.percentile(ext_abs, 75, axis=0)
         het_thresh = max(5.0 * sigma_n, 0.14 * roi_span)
-        if float(np.median(bg_mad)) > het_thresh or float(np.median(bg_q75)) > 1.5 * het_thresh:
-            return np.zeros((h, w), dtype=np.uint8), 0.0
-    far_px = roi_rgb[far_ext].astype(np.float32)
-    far_dist = np.sqrt(np.sum(((far_px - bg_med) / bg_mad) ** 2, axis=1))
-    if np.count_nonzero(far_dist > 3.5) < 6:
-        return np.zeros((h, w), dtype=np.uint8), 0.0
+        heterogeneous = bool(float(np.median(bg_mad)) > het_thresh or float(np.median(bg_q75)) > 1.5 * het_thresh)
 
-    img_f = roi_rgb.astype(np.float32)
-    dist_to_bg = np.sqrt(np.sum(((img_f - bg_med) / bg_mad) ** 2, axis=2))
+    text_veto = np.zeros((h, w), dtype=bool)
+    if text_probability is not None:
+        text_cut, _ = otsu_threshold_and_eta(text_probability)
+        veto_ratio = 0.45 if heterogeneous else 0.5
+        text_veto = cv2.dilate((text_probability > veto_ratio * text_cut).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
-    # 2. Estimate pure glyph ink color F from stroke core pixels NOT matching external foreground colors!
-    stroke_u8 = stroke_bin.astype(np.uint8)
-    core = cv2.erode(stroke_u8, np.ones((3, 3), np.uint8)) > 0
-    if np.count_nonzero(core) < 8:
-        core = stroke_bin
-    # Stroke alpha includes white counters and the erasure collar. The pure
-    # glyph is the component contrasting with the substrate, not the component
-    # farthest from the external artwork (which selected paper on monochrome).
-    core_contrast = np.linalg.norm(img_f[core] - bg_med, axis=1)
-    contrast_cut, _ = otsu_threshold_and_eta(core_contrast)
-    pure_core_pixels = img_f[core][core_contrast > contrast_cut]
-    if pure_core_pixels.shape[0] < 4:
-        pure_core_pixels = img_f[core]
-
-    fg_med = np.median(pure_core_pixels, axis=0)
-    fg_mad = np.maximum(
-        1.4826 * np.median(np.abs(pure_core_pixels - fg_med), axis=0),
-        max(3.0 * sigma_n, 4.0),
-    )
-    dist_to_glyph = np.sqrt(np.sum(((img_f - fg_med) / fg_mad) ** 2, axis=2))
-
-    # 3. Exact Convex Color-Segment Exclusion:
-    # Every anti-aliased edge pixel of text is a convex blend t*F + (1-t)*B (t in [0, 1])!
-    # A genuine Z2 foreground occluder MUST lie strictly off the convex segment [B, F]!
-    bf_vec = fg_med - bg_med
-    bf_len2 = max(float(np.dot(bf_vec, bf_vec)), 1e-6)
-    t_proj = np.clip(np.sum((img_f - bg_med[None, None, :]) * bf_vec[None, None, :], axis=2) / bf_len2, 0.0, 1.0)
-    closest_blend = bg_med[None, None, :] + t_proj[:, :, None] * bf_vec[None, None, :]
-    off_segment_dist = np.linalg.norm(img_f - closest_blend, axis=2)
-    seg_tol = max(14.0, 4.0 * sigma_n)
-
-    distinct_occluder = (dist_to_glyph > 3.5) & (dist_to_bg > 3.5) & (off_segment_dist > seg_tol)
-
-    # T-junction edge-bounded ribbon test: continuous structure anchored in far_ext and penetrating hull interior
-    inner_hull = cv2.erode(hull_mask, np.ones((3, 3), np.uint8)) > 0
-    if not np.any(inner_hull):
-        inner_hull = hull_bool
-    num_cc, cc_labels, stats, _ = cv2.connectedComponentsWithStats(
-        distinct_occluder.astype(np.uint8), connectivity=8
-    )
-    stroke_near = cv2.dilate(stroke_u8, np.ones((3, 3), np.uint8)) > 0
-    ring_k = max(5, min(11, (int(round(min(h, w) * 0.12)) | 1)))
-    stroke_halo_ring = cv2.dilate(stroke_u8, np.ones((ring_k, ring_k), np.uint8)) > 0
     z2_mask = np.zeros((h, w), dtype=np.uint8)
     ambiguity = 0.0
     grad: np.ndarray | None = None
-    for cid in range(1, num_cc):
-        comp_area = int(stats[cid, cv2.CC_STAT_AREA])
-        if comp_area < 10:
-            continue
-        comp = cc_labels == cid
-        if (
-            np.count_nonzero(comp & far_ext) >= max(6, int(0.15 * comp_area))
-            and np.count_nonzero(comp & (~stroke_halo_ring)) >= max(6, int(0.18 * comp_area))
-            and np.count_nonzero(comp & inner_hull) >= 4
-        ):
-            if enclosed_bubble and np.count_nonzero(comp & stroke_near) < 3:
+
+    if heterogeneous:
+        from .learned import stroke_palette
+        text_pigments, _ = stroke_palette(roi_rgb, stroke_bin)
+        if text_pigments.size == 0:
+            return z2_mask, 0.0
+        pal_dists = np.min(
+            np.linalg.norm(img_f[:, :, None, :] - text_pigments.astype(np.float32)[None, None, :, :], axis=3),
+            axis=2,
+        )
+        off_pal = (pal_dists > max(28.0, 5.5 * sigma_n)) & (~text_veto)
+        core_cands = hull_bool & core & off_pal
+        if np.count_nonzero(core_cands) < 6:
+            return z2_mask, 0.0
+
+        r_stroke = max(1.0, float(np.median(distance_transform_edt(stroke_bin)[stroke_bin])))
+        occ_colors, _ = stroke_palette(roi_rgb, core_cands)
+        inner_hull = cv2.erode(hull_mask, np.ones((3, 3), np.uint8)) > 0
+        if not np.any(inner_hull):
+            inner_hull = hull_bool
+        gx = cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0
+        gy = cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0
+        grad = np.hypot(gx, gy)
+        col_tol = max(24.0, 5.0 * sigma_n)
+        for occ_c in occ_colors:
+            occ_f = occ_c.astype(np.float32)
+            occ_match = (np.linalg.norm(img_f - occ_f[None, None, :], axis=2) <= col_tol) & off_pal
+            num_cc, cc_labels, stats, _ = cv2.connectedComponentsWithStats(occ_match.astype(np.uint8), connectivity=8)
+            for cid in range(1, num_cc):
+                comp_area = int(stats[cid, cv2.CC_STAT_AREA])
+                if comp_area < 12:
+                    continue
+                comp = cc_labels == cid
+                if (
+                    np.count_nonzero(comp & far_ext) >= max(6, int(0.08 * comp_area))
+                    and np.count_nonzero(comp & core) >= 6
+                    and np.count_nonzero(comp & inner_hull) >= 4
+                ):
+                    comp_in = comp & hull_bool
+                    comp_radii = distance_transform_edt(comp)[comp_in]
+                    if comp_radii.size == 0 or float(np.quantile(comp_radii, 0.75)) > max(3.0, 2.2 * r_stroke):
+                        continue
+                    in_med = np.median(img_f[comp_in], axis=0)
+                    ext_med = np.median(img_f[comp & far_ext], axis=0)
+                    if float(np.linalg.norm(in_med - ext_med)) > max(14.0, 3.5 * sigma_n):
+                        continue
+                    comp_perim = comp_in & (cv2.erode(comp.astype(np.uint8), np.ones((3, 3), np.uint8)) == 0)
+                    eval_zone = comp_perim if np.any(comp_perim) else comp_in
+                    if float(np.percentile(grad[eval_zone], 75)) >= 3.5 * sigma_n:
+                        z2_mask[comp_in] = 255
+                        ambiguity = max(ambiguity, 0.25)
+    else:
+        far_px = roi_rgb[far_ext].astype(np.float32)
+        far_dist = np.sqrt(np.sum(((far_px - bg_med) / bg_mad) ** 2, axis=1))
+        if np.count_nonzero(far_dist > 3.5) < 6:
+            return z2_mask, 0.0
+
+        dist_to_bg = np.sqrt(np.sum(((img_f - bg_med) / bg_mad) ** 2, axis=2))
+
+        # 2. Estimate pure glyph ink color F from stroke core pixels NOT matching external foreground colors!
+        core_contrast = np.linalg.norm(img_f[core] - bg_med, axis=1)
+        contrast_cut, _ = otsu_threshold_and_eta(core_contrast)
+        pure_core_pixels = img_f[core][core_contrast > contrast_cut]
+        if pure_core_pixels.shape[0] < 4:
+            pure_core_pixels = img_f[core]
+
+        fg_med = np.median(pure_core_pixels, axis=0)
+        fg_mad = np.maximum(
+            1.4826 * np.median(np.abs(pure_core_pixels - fg_med), axis=0),
+            max(3.0 * sigma_n, 4.0),
+        )
+        dist_to_glyph = np.sqrt(np.sum(((img_f - fg_med) / fg_mad) ** 2, axis=2))
+
+        # 3. Exact Convex Color-Segment Exclusion:
+        bf_vec = fg_med - bg_med
+        bf_len2 = max(float(np.dot(bf_vec, bf_vec)), 1e-6)
+        t_proj = np.clip(np.sum((img_f - bg_med[None, None, :]) * bf_vec[None, None, :], axis=2) / bf_len2, 0.0, 1.0)
+        closest_blend = bg_med[None, None, :] + t_proj[:, :, None] * bf_vec[None, None, :]
+        off_segment_dist = np.linalg.norm(img_f - closest_blend, axis=2)
+        seg_tol = max(14.0, 4.0 * sigma_n)
+
+        distinct_occluder = (dist_to_glyph > 3.5) & (dist_to_bg > 3.5) & (off_segment_dist > seg_tol)
+
+        # T-junction edge-bounded ribbon test: continuous structure anchored in far_ext and penetrating hull interior
+        inner_hull = cv2.erode(hull_mask, np.ones((3, 3), np.uint8)) > 0
+        if not np.any(inner_hull):
+            inner_hull = hull_bool
+        num_cc, cc_labels, stats, _ = cv2.connectedComponentsWithStats(
+            distinct_occluder.astype(np.uint8), connectivity=8
+        )
+        stroke_near = cv2.dilate(stroke_u8, np.ones((3, 3), np.uint8)) > 0
+        ring_k = max(5, min(11, (int(round(min(h, w) * 0.12)) | 1)))
+        stroke_halo_ring = cv2.dilate(stroke_u8, np.ones((ring_k, ring_k), np.uint8)) > 0
+        for cid in range(1, num_cc):
+            comp_area = int(stats[cid, cv2.CC_STAT_AREA])
+            if comp_area < 10:
                 continue
-            if grad is None:
-                gx = cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0
-                gy = cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0
-                grad = np.hypot(gx, gy)
-            comp_perim = (comp & hull_bool) & (
-                cv2.erode(comp.astype(np.uint8), np.ones((3, 3), np.uint8)) == 0
-            )
-            eval_zone = comp_perim if np.any(comp_perim) else (comp & hull_bool)
-            comp_grad = float(np.percentile(grad[eval_zone], 75))
-            if comp_grad >= 3.0 * sigma_n:
-                z2_mask[comp & hull_bool] = 255
-                ambiguity = max(ambiguity, 0.22)
+            comp = cc_labels == cid
+            if (
+                np.count_nonzero(comp & far_ext) >= max(6, int(0.15 * comp_area))
+                and np.count_nonzero(comp & (~stroke_halo_ring)) >= max(6, int(0.18 * comp_area))
+                and np.count_nonzero(comp & inner_hull) >= 4
+            ):
+                if enclosed_bubble and np.count_nonzero(comp & stroke_near) < 3:
+                    continue
+                if grad is None:
+                    gx = cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0
+                    gy = cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0
+                    grad = np.hypot(gx, gy)
+                comp_perim = (comp & hull_bool) & (
+                    cv2.erode(comp.astype(np.uint8), np.ones((3, 3), np.uint8)) == 0
+                )
+                eval_zone = comp_perim if np.any(comp_perim) else (comp & hull_bool)
+                comp_grad = float(np.percentile(grad[eval_zone], 75))
+                if comp_grad >= 3.0 * sigma_n:
+                    z2_mask[comp & hull_bool] = 255
+                    ambiguity = max(ambiguity, 0.22)
 
     if text_probability is not None:
-        text_cut, _ = otsu_threshold_and_eta(text_probability)
-        # Independent text evidence wins over a global color continuity guess.
-        # Otherwise original Japanese ink (and its immediate rim) can be composited above its translation.
-        text_veto = cv2.dilate((text_probability > 0.5 * text_cut).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         z2_mask[text_veto] = 0
+
+    # Soft continuous alpha feathering on the immediate 1px outer anti-alias edge of Z2 occluders.
+    if np.any(z2_mask > 0):
+        z2_bin = z2_mask > 0
+        outer_1px = (cv2.dilate(z2_bin.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (~z2_bin) & hull_bool
+        if text_probability is not None:
+            outer_1px &= ~text_veto
+        bg_pool = (~z2_bin) & (~outer_1px)
+        if np.any(outer_1px) and np.any(bg_pool):
+            _, nn_fg = distance_transform_edt(~z2_bin, return_indices=True)
+            _, nn_bg = distance_transform_edt(~bg_pool, return_indices=True)
+            oy, ox = np.nonzero(outer_1px)
+            I_e = img_f[oy, ox]
+            F_e = img_f[nn_fg[0, oy, ox], nn_fg[1, oy, ox]]
+            B_e = img_f[nn_bg[0, oy, ox], nn_bg[1, oy, ox]]
+            fb = F_e - B_e
+            fb_len2 = np.sum(fb * fb, axis=1)
+            valid_fb = fb_len2 > max(24.0 * sigma_n, 100.0)
+            t_e = np.divide(
+                np.sum((I_e - B_e) * fb, axis=1),
+                fb_len2,
+                out=np.zeros(oy.size, dtype=np.float32),
+                where=valid_fb,
+            )
+            t_clamp = np.clip(t_e, 0.0, 1.0)
+            perp = np.linalg.norm(I_e - (B_e + t_clamp[:, None] * fb), axis=1)
+            keep_aa = valid_fb & (t_e > 0.08) & (t_e < 0.96) & (perp <= max(16.0, 4.0 * sigma_n))
+            if np.any(keep_aa):
+                z2_mask[oy[keep_aa], ox[keep_aa]] = np.clip(np.rint(t_clamp[keep_aa] * 255.0), 1, 254).astype(np.uint8)
+
     return z2_mask, float(ambiguity)
 
 
@@ -466,6 +616,7 @@ def extract_stroke_style_and_halo(
     pigments, pigment_labels = stroke_palette(roi_rgb, active, lab_cache=lab_cache)
     dist_in = distance_transform_edt(active)
     depths = np.array([np.median(dist_in[pigment_labels == j]) for j in range(len(pigments))])
+    q90_depths = np.array([float(np.quantile(dist_in[pigment_labels == j], 0.90)) for j in range(len(pigments))])
     # Typography must not depend on whether background reconstruction succeeded.
     # Compare source pigments with actual visible source substrate, excluding
     # the complete erasure envelope and other nodes' unavailable pixels.
@@ -520,13 +671,17 @@ def extract_stroke_style_and_halo(
     for j,color in enumerate(pigments):
         others = np.concatenate((np.delete(pigments,j,axis=0), substrate_pigments))
         other_depths = np.concatenate((np.delete(depths,j), np.zeros(len(substrate_pigments))))
+        other_q90 = np.concatenate((np.delete(q90_depths,j), np.zeros(len(substrate_pigments))))
         for a,b in combinations(range(len(others)),2):
             # A boundary blends two layers, including at least one observed
             # ink. An arbitrary convex hull of artwork colors is not evidence
             # that a real source pigment is merely antialiasing.
             if a >= len(pigments)-1:
                 continue
-            if depths[j] > max(float(other_depths[a]), float(other_depths[b])):
+            if (
+                depths[j] > max(float(other_depths[a]), float(other_depths[b]))
+                and q90_depths[j] > max(float(other_q90[a]), float(other_q90[b]))
+            ):
                 continue
             direction = others[a]-others[b]
             energy = float(direction @ direction)
@@ -737,19 +892,32 @@ def extract_stroke_style_and_halo(
     else:
         font_cat = "gothic"
 
-    # Extract compact 32x32 vertical/spatial interior exemplar texture from pure core pixels;
-    # erode 1px outer transition when thick enough so solid outlined fills stay pure.
+    # Extract 2D spatially coherent 32x32 interior exemplar gradient field via harmonic extension
+    # across the tight core bounding box (preserving vertical/horizontal gradients & textures).
     core_dist = distance_transform_edt(core)
     deep_core = core & (core_dist > 1.0)
+    core_seed = deep_core if np.count_nonzero(deep_core) >= 8 else core
     texture_pixels = roi_rgb[deep_core] if np.count_nonzero(deep_core) >= 8 else (
         pure_core if internal_outlined and pure_core.shape[0] >= 4 else roi_rgb[core]
     )
-    core_pixels = (
-        np.clip(np.rint(pure_core), 0, 255).astype(np.uint8)
-        if internal_outlined and pure_core.shape[0] >= 4
-        else roi_rgb[core]
-    )
-    exemplar = np.resize(core_pixels, (32 * 32, 3)).reshape(32, 32, 3).astype(np.uint8)
+    cy_c, cx_c = np.nonzero(core_seed)
+    if cy_c.size > 0:
+        cy0, cy1 = int(cy_c.min()), int(cy_c.max()) + 1
+        cx0, cx1 = int(cx_c.min()), int(cx_c.max()) + 1
+        crop_rgb = roi_rgb[cy0:cy1, cx0:cx1]
+        crop_seed = core_seed[cy0:cy1, cx0:cx1]
+        if crop_seed.all() or crop_rgb.shape[0] < 2 or crop_rgb.shape[1] < 2:
+            field_2d = crop_rgb
+        else:
+            from .restoration import solve_laplace_dirichlet_fast
+            field_2d = np.clip(
+                np.rint(solve_laplace_dirichlet_fast(crop_rgb.astype(np.float64), ~crop_seed)),
+                0,
+                255,
+            ).astype(np.uint8)
+        exemplar = cv2.resize(field_2d, (32, 32), interpolation=cv2.INTER_AREA).astype(np.uint8)
+    else:
+        exemplar = np.zeros((32, 32, 3), dtype=np.uint8)
 
     # Determine FusionMode from physical geometry & interior texture variance:
     # solid-filled outlined dialogue uses exact SDF solid fill rather than stretching a 32x32 crop.
@@ -922,10 +1090,9 @@ def apply_exemplar_stroke_shader(
         inner_cov = np.maximum(inner_cov, fg_cov)
     total_cov = np.maximum(total_cov, inner_cov)
 
-    # Build interior RGB fill from exemplar patch (tiled/interpolated smoothly along glyph vertical extent)
+    # Build interior RGB fill from exemplar patch aligned to the tight rendered glyph bbox (cw, ch)
     if exemplar_patch is not None and exemplar_patch.size >= 12:
-        fill_full = cv2.resize(exemplar_patch, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-        fill_rgb = fill_full[y0:y1, x0:x1]
+        fill_rgb = cv2.resize(exemplar_patch, (cw, ch), interpolation=cv2.INTER_LINEAR).astype(np.float32)
         # Blend 65% exemplar texture + 35% canonical median foreground color to stabilize legibility
         fg_base = np.array(style.fg_color_rgba[:3], dtype=np.float32)[None, None, :]
         fill_rgb = 0.65 * fill_rgb + 0.35 * fg_base
@@ -1005,18 +1172,29 @@ def warp_diegetic_layer_perspective_or_spine(
         # Only apply TPS curve warp when spine exhibits genuine tilt or curvature
         curved = (vertical and np.max(np.abs(tx)) >= 0.06) or ((not vertical) and np.max(np.abs(ty)) >= 0.06)
         if curved:
+            alpha_nz = flat_rgba[:, :, 3] > 0
+            if np.any(alpha_nz):
+                ay, ax = np.nonzero(alpha_nz)
+                iy0 = max(0, int(ay.min()) - 2)
+                iy1 = min(fh, int(ay.max()) + 3)
+                ix0 = max(0, int(ax.min()) - 2)
+                ix1 = min(fw, int(ax.max()) + 3)
+                work_rgba = flat_rgba[iy0:iy1, ix0:ix1]
+            else:
+                work_rgba = flat_rgba
+            ah, aw = work_rgba.shape[:2]
             diffs = np.diff(spine, axis=0)
             arc = np.concatenate([[0.0], np.cumsum(np.hypot(diffs[:, 0], diffs[:, 1]))])
             total_len = max(float(arc[-1]), 4.0)
             nx, ny = (ty, -tx) if vertical else (-ty, tx)
-            half_t = 0.45 * float(tw if vertical else fh)
+            half_t = max(0.50 * float(aw if vertical else ah), 4.0)
 
-            # Inverse mapping: destination (tw, th) -> canonical flat (fw, fh)
+            # Inverse mapping: destination (tw, th) -> canonical tight ink crop (aw, ah)
             dst_ctrl = []
             src_ctrl = []
             for i in range(len(spine)):
-                u_along = (arc[i] / total_len) * float((fh - 1) if vertical else (fw - 1))
-                for sign_off, u_cross in [(-1.0, 0.0), (1.0, float((fw - 1) if vertical else (fh - 1)))]:
+                u_along = (arc[i] / total_len) * float(max(ah - 1, 1) if vertical else max(aw - 1, 1))
+                for sign_off, u_cross in [(-1.0, 0.0), (1.0, float(max(aw - 1, 1) if vertical else max(ah - 1, 1)))]:
                     qx = float(spine[i, 0]) + sign_off * half_t * float(nx[i])
                     qy = float(spine[i, 1]) + sign_off * half_t * float(ny[i])
                     dst_ctrl.append([qx, qy])
@@ -1026,7 +1204,7 @@ def warp_diegetic_layer_perspective_or_spine(
             xx, yy = np.meshgrid(np.arange(tw, dtype=np.float32), np.arange(th, dtype=np.float32))
             map_uv = evaluate_tps_grid(np.stack([xx, yy], axis=-1), np.array(dst_ctrl), W_tps, A_tps)
             return cv2.remap(
-                flat_rgba,
+                work_rgba,
                 map_uv[:, :, 0],
                 map_uv[:, :, 1],
                 interpolation=cv2.INTER_LINEAR,

@@ -85,6 +85,20 @@ func TestBuildAndEncodeLayeredPSD(t *testing.T) {
 	if doc.Layers[2].BlendMode != "mul " {
 		t.Fatalf("expected multiply blend key 'mul ', got %q", doc.Layers[2].BlendMode)
 	}
+	patches := &pdom.Nodes[0].Patches
+	patches.Z2OccluderMaskB64 = ""
+	patches.RenderedZ2ExtensionB64 = patchZ2
+	withExtension, err := BuildFromComicDOM(rawPNG, compPNG, pdom)
+	if err != nil {
+		t.Fatalf("BuildFromComicDOM with rendered Z2 extension: %v", err)
+	}
+	inROI := (12*64 + 10) * 4
+	if withExtension.Layers[3].RGBA[inROI+3] != 255 || withExtension.Layers[3].RGBA[3] != 0 {
+		t.Fatal("render-time occluder must be exported at its ROI and kept transparent elsewhere")
+	}
+	if withExtension.Layers[1].RGBA[inROI+3] != 255 {
+		t.Fatal("render-time occluder must not change clean-layer support")
+	}
 
 	psdBytes, err := Encode(doc)
 	if err != nil {

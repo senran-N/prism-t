@@ -73,7 +73,7 @@ def test_two_stage_detect_layout_and_restore_page_with_exclude_and_cache_miss(mo
 
     b64 = encode_png_b64(page)
     r_det = client.post(
-        "/v1/detect_layout",
+        "/v1/analyze?stage=layout",
         json={"image_png_b64": b64, "format_profile": "comic_ltr", "recognize_text": False},
     )
     assert r_det.status_code == 200
@@ -90,7 +90,7 @@ def test_two_stage_detect_layout_and_restore_page_with_exclude_and_cache_miss(mo
     ex, ey, ew, eh = excluded["bbox"]
 
     r_rest = client.post(
-        "/v1/restore_page",
+        "/v1/analyze?stage=restore",
         json={
             "layout_token": token,
             "format_profile": "comic_ltr",
@@ -111,7 +111,7 @@ def test_two_stage_detect_layout_and_restore_page_with_exclude_and_cache_miss(mo
 
     # Cache-miss fallback recomputes layout seamlessly with identical node IDs
     r_miss = client.post(
-        "/v1/restore_page",
+        "/v1/analyze?stage=restore",
         json={
             "layout_token": "expired_or_missing_token",
             "image_png_b64": b64,
@@ -125,7 +125,7 @@ def test_two_stage_detect_layout_and_restore_page_with_exclude_and_cache_miss(mo
 
     # Expired token without image_png_b64 returns structured HTTP 410 instead of 500
     r_gone = client.post(
-        "/v1/restore_page",
+        "/v1/analyze?stage=restore",
         json={"layout_token": "expired_or_missing_token", "image_png_b64": ""},
     )
     assert r_gone.status_code == 410

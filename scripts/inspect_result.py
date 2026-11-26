@@ -20,6 +20,22 @@ def image(data):
     return np.array(Image.open(io.BytesIO(data)).convert("RGB"))
 
 
+def resolve_patch_blobs(connection: sqlite3.Connection, dom: dict) -> None:
+    blobs: dict[str, str] = {}
+    for node in dom.get("nodes", []):
+        patches = node["patches"]
+        for key, value in patches.items():
+            if not isinstance(value, str) or not value.startswith("@blob:"):
+                continue
+            digest = value.removeprefix("@blob:")
+            if digest not in blobs:
+                row = connection.execute("SELECT data FROM patch_blobs WHERE hash = ?", (digest,)).fetchone()
+                if row is None:
+                    raise ValueError(f"{node['id']}: missing patch blob {digest} for {key}")
+                blobs[digest] = base64.b64encode(row[0]).decode("ascii")
+            patches[key] = blobs[digest]
+
+
 def export_node_ledger(directory: Path, raw: np.ndarray, composite: np.ndarray, node: dict) -> dict:
     directory.mkdir(parents=True,exist_ok=True)
     patches=node['patches']
@@ -84,10 +100,15 @@ def export_node_ledger(directory: Path, raw: np.ndarray, composite: np.ndarray, 
 def inspect(db_path: Path, output: Path, ledger: bool=False) -> None:
     output.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as connection:
-        rows = connection.execute("SELECT id,filename,dom_json,raw_png,composite_png,status FROM pages ORDER BY id").fetchall()
+        rows = []
+        for page_id, filename, payload, raw_data, composite_data, status in connection.execute(
+            "SELECT id,filename,dom_json,raw_png,composite_png,status FROM pages ORDER BY id"
+        ):
+            dom = json.loads(payload)
+            resolve_patch_blobs(connection, dom)
+            rows.append((page_id, filename, dom, raw_data, composite_data, status))
     summaries = []
-    for page_id, filename, payload, raw_data, composite_data, status in rows:
-        dom = json.loads(payload)
+    for page_id, filename, dom, raw_data, composite_data, status in rows:
         raw, composite = image(raw_data), image(composite_data)
         support = np.zeros(raw.shape[:2], bool)
         clean = raw.copy()
@@ -132,14 +153,17 @@ def inspect(db_path: Path, output: Path, ledger: bool=False) -> None:
             if patches["rendered_z1_png_b64"]:
                 rgba = np.array(Image.open(io.BytesIO(base64.b64decode(patches["rendered_z1_png_b64"]))).convert("RGBA"))
                 support[y:y+h, x:x+w] |= rgba[:, :, 3] > 0
-            nodes.append({key:node.get(key) for key in ["id","bbox","source_lines","source_quadrilaterals","source_readings","ocr_text","source_text","target_text","target_segments","char_budget_max","layout","restoration_path","style","uncertainty"]})
+            nodes.append({key:node.get(key) for key in ["id","bbox","source_lines","source_review_lines","source_review_readings","source_quadrilaterals","source_readings","source_trailing_mark_count","source_exclamation_count","protected_caption_ordinal","caption_ordinal","ocr_text","source_text","target_text","target_segments","char_budget_max","layout","restoration_path","style","uncertainty"]})
         delta = np.abs(raw.astype(np.int16) - composite.astype(np.int16))
         protected = ~support
+        protected_linf = int(np.max(delta[protected], initial=0))
+        if protected_linf != 0:
+            raise ValueError(f"page {page_id}: protected pixels changed (L_inf={protected_linf})")
         report = {
             "page_id":page_id,"filename":filename,"status":status,
             "render_complete":dom["metrics"].get("render_ms",0)>0,"metrics":dom["metrics"],
             "independent_protected_pixels":int(protected.sum()),
-            "independent_unmasked_linf":int(np.max(delta[protected], initial=0)),
+            "independent_unmasked_linf":protected_linf,
             "independent_changed_protected_pixels":int(np.count_nonzero(np.any(delta > 0, axis=2) & protected)),
             "nodes":nodes,"rejected_regions":dom.get("rejected_regions",[]),
             "node_ledger":node_ledgers if ledger else None,

@@ -38,6 +38,7 @@ export interface PatchLayers {
   stroke_alpha_png_b64: string;
   source_observed_ink_png_b64: string;
   source_domain_png_b64: string;
+  lettering_domain_png_b64?: string;
   refined_stroke_png_b64: string;
   inpaint_unknown_png_b64: string;
   inferred_background_png_b64: string;
@@ -72,13 +73,18 @@ export interface SourceReading {
 export interface TextNode {
   id: string;
   reading_order: number;
+  panel_index?: number | null;
   track: "primary" | "aside";
   bbox: number[];
   polygon: number[][];
   source_lines: number[][];
+  source_review_lines?: number[][];
   source_quadrilaterals: number[][][];
   detector_quadrilaterals: number[][][];
   source_readings: SourceReading[];
+  caption_group?: string;
+  source_trailing_mark_count?: number;
+  source_exclamation_count?: number;
   bubble_polygon: number[][];
   tail_tip?: number[] | null;
   tail_dir?: number[] | null;
@@ -268,8 +274,26 @@ export interface TestLLMResponse {
   error?: string;
 }
 
+export interface JobUnitState {
+  index: number;
+  filename: string;
+  page_id?: number;
+  stage: string;
+  updated_at: string;
+  error?: string;
+}
+
+export interface JobLogEntry {
+  at: string;
+  stage: string;
+  filename?: string;
+  level: "info" | "ok" | "warn" | "err";
+  message: string;
+}
+
 export interface TranslationJob {
   id: string;
+  version?: number;
   status: "running" | "completed" | "failed" | "canceled";
   source_kind?: string;
   work_title: string;
@@ -282,6 +306,10 @@ export interface TranslationJob {
   current_file: string;
   message: string;
   page_ids: number[];
+  units?: JobUnitState[];
+  logs?: JobLogEntry[];
+  avg_page_ms?: number;
+  eta_ms?: number;
   error: string;
   started_at: string;
   updated_at: string;

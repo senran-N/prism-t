@@ -34,6 +34,7 @@ RestorationPath = Literal[
     "structure_tensor_line",
     "narrow_slit_pde",
     "inverse_alpha_unmix",
+    "light_lettering_gradient",
     "cross_edition_fusion",
     "lama_masked",
 ]
@@ -85,6 +86,7 @@ class GlyphBox(BaseModel):
 
 class TypesetLayout(BaseModel):
     font_size: float = 20.0
+    reference_font_size_px: float = 0.0
     line_spacing: float = 1.18
     char_spacing: float = 0.04
     lines: NonNullList[str] = Field(default_factory=list)
@@ -99,6 +101,7 @@ class PatchLayers(BaseModel):
     stroke_alpha_png_b64: str = ""
     source_observed_ink_png_b64: str = ""
     source_domain_png_b64: str = ""
+    lettering_domain_png_b64: str = ""
     refined_stroke_png_b64: str = ""
     inpaint_unknown_png_b64: str = ""
     inferred_background_png_b64: str = ""
@@ -107,6 +110,7 @@ class PatchLayers(BaseModel):
     shading_map_png_b64: str = ""
     exemplar_patch_png_b64: str = ""
     rendered_z1_png_b64: str = ""
+    rendered_z2_extension_png_b64: str = ""
     render_fingerprint: str = ""
 
 
@@ -140,13 +144,21 @@ class SourceReading(BaseModel):
 class TextNode(BaseModel):
     id: str
     reading_order: int = 0
+    panel_index: int | None = None
     track: Literal["primary", "aside"] = "primary"
     bbox: list[int] = Field(default_factory=lambda: [0, 0, 0, 0])  # [x, y, w, h]
     polygon: NonNullList[list[float]] = Field(default_factory=list)
     source_lines: NonNullList[list[int]] = Field(default_factory=list)
+    source_review_lines: NonNullList[list[int]] = Field(default_factory=list)
+    source_review_readings: NonNullList[SourceReading] = Field(default_factory=list)
     source_quadrilaterals: NonNullList[list[list[float]]] = Field(default_factory=list)
     detector_quadrilaterals: NonNullList[list[list[float]]] = Field(default_factory=list)
     source_readings: NonNullList[SourceReading] = Field(default_factory=list)
+    caption_group: str = ""
+    protected_caption_ordinal: bool = False
+    caption_ordinal: str = ""
+    source_trailing_mark_count: int = Field(default=0, ge=0)
+    source_exclamation_count: int = Field(default=0, ge=0)
     bubble_polygon: NonNullList[list[float]] = Field(default_factory=list)
     tail_tip: list[float] | None = None
     tail_dir: list[float] | None = None
@@ -243,6 +255,12 @@ class RestoreRequest(BaseModel):
     seam_slices: NonNullList[SeamSlice] = Field(default_factory=list)
     is_spread: bool = False
     gutter_x: int | None = None
+    exclude_node_ids: NonNullList[str] = Field(default_factory=list)
+
+
+class AnalyzeOperationRequest(AnalyzeRequest):
+    image_png_b64: str = ""
+    layout_token: str = ""
     exclude_node_ids: NonNullList[str] = Field(default_factory=list)
 
 
