@@ -6,7 +6,7 @@
 
 ### 管理接口鉴权
 - 所有写入、翻译任务触发、页面重排、作品删除、人设/术语修改以及运行时配置读写接口均采取默认拒绝（Fail-Closed）策略，要求请求携带有效管理员令牌：
-  - `X-Prism-Admin-Token: <token>`，或
+  - `X-Prism-Token: <token>`，或
   - `Authorization: Bearer <token>`
 - 服务端使用常量时间比对（`crypto/subtle.ConstantTimeCompare`）校验令牌。
 - 若未通过环境变量 `PRISM_T_ADMIN_TOKEN` 显式指定，`prismtd serve` 启动时会在数据目录生成随机令牌并写入 `data/admin.key`（文件权限 `0600`）。
@@ -24,7 +24,7 @@
 
 ## 2. 部署建议
 
-1. 如需在局域网或公网访问 Web Studio，请将 `prismtd` 置于具备 TLS 终止与访问控制的反向代理（如 Caddy 或 Nginx）之后，并设置强随机 `PRISM_T_ADMIN_TOKEN`。
+1. 如需在局域网或公网通过远程 Desktop Studio 客户端或外部脚本访问 `prismtd` API，请将 `prismtd` 置于具备 TLS 终止与访问控制的反向代理（如 Caddy 或 Nginx）之后，并设置强随机 `PRISM_T_ADMIN_TOKEN`。
 2. 保持 `prism-t-engine` 仅监听 `127.0.0.1`。
 3. 如无需跨站调用 API，保持 `PRISM_T_CORS_ORIGINS` 为空。
 

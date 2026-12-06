@@ -6,7 +6,7 @@
 
 - **Go**：`1.24` 及以上（控制平面要求支持 `CGO_ENABLED=0` 零依赖静态构建）
 - **Python**：`3.11` 及以上，使用 [`uv`](https://docs.astral.sh/uv/) 管理虚拟环境与依赖锁文件
-- **Node.js**：`20` 及以上（用于构建 `web/` 前端静态资源）
+- **C++20 / CMake / Ninja**：CMake `3.24` 及以上、Ninja、Windows x64 Native Tools（`vcvars64.bat`）或 GCC/Clang，以及同级目录 `Etch` 与 `Inlay` 仓库（用于构建 `desktop/` 原生桌面客户端）
 
 ## 2. 本地测试与构建验证
 
@@ -30,10 +30,12 @@ go build -o prismtd.exe ./cmd/prismtd
 uv --directory engine run pytest -v
 ```
 
-### Web 前端类型检查与生产构建
-```bash
-npm --prefix web ci
-npm --prefix web run build
+### 原生桌面客户端构建与单元测试
+在 Windows x64 Native Tools（`vcvars64.bat`）环境下执行：
+```powershell
+cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build desktop/build
+ctest --test-dir desktop/build --output-on-failure
 ```
 
 ## 3. 核心工程约束

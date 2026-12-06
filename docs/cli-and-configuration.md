@@ -1,6 +1,6 @@
 # CLI 与配置参考
 
-`prismtd` 是 Prism-T 的统一单二进制入口，涵盖本地服务、批量翻译、断点续译、分层导出、术语管理与统计查询。
+`prismtd` 是 Prism-T 的控制平面与 CLI 单二进制入口，涵盖本地 HTTP JSON API 服务、批量翻译、断点续译、分层导出、术语管理与统计查询。交互式桌面工作台由 `desktop/build/prismt-desktop.exe` 与启动脚本 `start-studio.bat` / `scripts/start-studio.ps1` 提供。
 
 ## 1. 子命令总览
 
@@ -10,7 +10,7 @@ prismtd <command> [flags]
 
 | 子命令 | 说明 |
 | --- | --- |
-| `serve` | 启动 HTTP API、Web Studio 静态前端与本地 `prism-t-engine` 守护监督器 |
+| `serve` | 启动控制平面 HTTP JSON API 与本地 `prism-t-engine` 守护监督器 |
 | `translate` | 翻译单图、图片目录、条漫切片目录或 `.cbz` / `.zip` 归档 |
 | `retry` | 复用数据库中已保存的视觉分析与去字底图，重新翻译或重新排版渲染 |
 | `export` | 将数据库中的单页或整部作品导出为原生多图层 `.psd` 或 `.cbz` |
@@ -32,8 +32,8 @@ prismtd <command> [flags]
 | `--device` | `auto` | 计算设备（`auto`、`cpu`、`gpu`、`cuda`、`dml`） |
 | `--llm-url` | 环境变量 | OpenAI 兼容 LLM Base URL |
 | `--llm-model` | 环境变量 | LLM 模型标识 |
-| `--web-dist` | `web/dist` | 前端构建产物目录 |
-| `--open` | `false` | 监听就绪后自动在默认浏览器打开 Web Studio |
+
+`prismtd serve` 仅提供 HTTP JSON API、SSE 事件流与二进制图像/归档接口，不托管静态网页；访问 `GET /` 返回 `{"service":"Prism-T Control Plane","api":"/api/v1/health"}`。
 
 ### `prismtd translate`
 
@@ -78,7 +78,30 @@ prismtd <command> [flags]
 
 ---
 
-## 3. 环境变量参考
+## 3. 原生桌面工作台（`prismt-desktop` 与启动脚本）
+
+Windows 下可通过 `start-studio.bat` 或 `scripts/start-studio.ps1` 启动桌面工作台。脚本默认探测 `127.0.0.1:3090/api/v1/health`，必要时自动拉起 `prismtd.exe serve --listen 127.0.0.1:3090`，再启动 `desktop/build/prismt-desktop.exe`（支持 `-ListenAddr`、`-SkipDaemon` 并将剩余参数透传给桌面客户端）。
+
+`prismt-desktop.exe` 支持以下命令行标志：
+
+| 标志 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--server` | `http://127.0.0.1:3090` | 控制平面 URL |
+| `--token` | `PRISM_T_ADMIN_TOKEN` 或 `data/admin.key` | 管理员令牌覆盖 |
+| `--demo` | `false` | 启动合成光学演示工作区（不依赖后端） |
+| `--headless` | `""` | 离屏渲染输出 PNG 路径后退出 |
+| `--width` / `--height` | `1440` / `900` | 视口宽高（像素） |
+| `--dark` / `--light` | `--light` | 初始主题（默认 `--light` Sakuga Paper） |
+| `--view` | `final` | 舞台视图模式（`final`、`raw`、`split`、`diff`） |
+| `--tab` | `bubble` | 右侧检查器页签（`bubble`、`narrative`、`telemetry`） |
+| `--left-tab` | `works` | 左侧停靠栏页签（`works`、`pages`、`sources`） |
+| `--palette` / `--jobs` / `--burst` | `false` | 启动时打开命令面板、打开任务/SSE 抽屉或触发 Sakuga VFX 爆发帧 |
+| `--autostart` | `false` | 本地 `prismtd.exe` 未监听时由桌面客户端自动拉起 |
+| `--renderer` | 自动选择 | 强制 SDL3 GPU 后端（`vulkan`、`direct3d12`、`metal`） |
+
+---
+
+## 4. 环境变量参考
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |

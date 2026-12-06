@@ -1,12 +1,12 @@
 # HTTP API 参考
 
-`prismtd serve` 默认在 `http://127.0.0.1:3090` 提供 JSON API、无损图片/导出流以及 Web Studio 静态界面。
+`prismtd serve` 默认在 `http://127.0.0.1:3090` 提供 HTTP JSON API、SSE 实时任务事件流以及无损图片/导出流，供原生桌面工作台（`prismt-desktop`）与外部脚本调用。服务不托管静态 HTML，访问 `GET /` 返回 `{"service":"Prism-T Control Plane","api":"/api/v1/health"}`。
 
 ## 1. 鉴权规则
 
 - **只读浏览与导出接口**：默认可直接在本地访问。
 - **写入、翻译、重排、删除与配置接口**：采取 Fail-Closed 策略，必须在请求头携带管理员令牌：
-  - `X-Prism-Admin-Token: <token>`，或
+  - `X-Prism-Token: <token>`，或
   - `Authorization: Bearer <token>`
 - 令牌来自环境变量 `PRISM_T_ADMIN_TOKEN`，未设置时保存在 `data/admin.key`。
 
@@ -16,6 +16,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
+| `GET /` | 返回控制平面服务元信息 JSON：`{"service":"Prism-T Control Plane","api":"/api/v1/health"}` |
 | `GET /api/v1/health` | 控制平面、算子平面（含硬件设备与模型就绪状态）及 LLM 配置探针 |
 | `GET /api/v1/stats` | 已收录作品数、总页数、待复核页数、角色簇数与术语表规模 |
 | `GET /api/v1/works` | 作品书架列表（含页数、章节数、封面 `cover_page_id` 与待复核计数） |
@@ -28,6 +29,7 @@
 | `GET /api/v1/works/{id}/personas` | 获取作品角色人设簇、双向称谓关系图与术语表 |
 | `GET /api/v1/jobs` | 列出当前与近期异步翻译任务快照 |
 | `GET /api/v1/jobs/{id}` | 查询指定异步任务的实时进度（下载数、完成页数、阶段与错误信息） |
+| `GET /api/v1/events` | Server-Sent Events（`text/event-stream`）实时推送异步任务快照（`event: jobs`，20 秒心跳） |
 | `GET /api/v1/sources` | 列出已注册的远程漫画图源 |
 | `GET /api/v1/sources/cover` | 代理已注册图源的封面栅格图像 |
 

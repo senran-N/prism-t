@@ -2,7 +2,7 @@
 
 中文 | [English](README_EN.md)
 
-Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美漫的本地化翻译与嵌字工具链。系统以可逆的 `Comic DOM` 组织页面：独立保存 `Z0` 洁净底图、`Z1` 译文排版层与 `Z2` 前景穿字遮挡层，在掩膜外严格保持原图像素逐字节无损（`L_inf == 0`），并支持 Web Studio 交互改稿以及多图层 `.psd` / `.cbz` 导出。
+Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美漫的本地化翻译与嵌字工具链。系统以可逆的 `Comic DOM` 组织页面：独立保存 `Z0` 洁净底图、`Z1` 译文排版层与 `Z2` 前景穿字遮挡层，在掩膜外严格保持原图像素逐字节无损（`L_inf == 0`），配套原生 GPU 桌面工作台（Desktop Studio）以及多图层 `.psd` / `.cbz` 导出。
 
 ---
 
@@ -28,40 +28,40 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 - **上下文叙事编译器与大批量流式续译**
   - 支持视觉模式（整页缩略概览 + 原尺寸节点图集）与纯文本 OCR 模式，严格校验 JSON Schema 结构化输出、数字串与伏字符号守恒；
   - 内置跨章节角色人设状态机（64 维外观聚类、双向称谓关系图）、专有名词术语表、跨节点分句续接拓扑、可选轻量推理（`PRISM_T_LLM_REASONING_EFFORT`）与整页二审（`PRISM_T_LLM_VISION_AUDIT`）；
-  - 支持目录流式断点续译（`--stream --resume --continue-on-error`）与多路并发（`PRISM_T_CONCURRENCY`），逐页原子落盘并同步写入 Web Studio 数据库。
+  - 支持目录流式断点续译（`--stream --resume --continue-on-error`）与多路并发（`PRISM_T_CONCURRENCY`），逐页原子落盘并同步写入本地 SQLite 数据库。
 
-- **Web Studio 与原生多图层导出**
-  - 内置本地 Web Studio（书架管理、边译边看、画布交互调字/调框、局部重排无需重跑去字、流式图源与本地目录导入）；
+- **原生 GPU 桌面工作台（Desktop Studio）与多图层导出**
+  - `desktop/` 提供 C++20 原生 GPU 桌面客户端，基于同级仓库 `Etch`（SDL3 GPU D3D12/Vulkan/Metal、HarfBuzz、Slug 贝塞尔与自定义 HLSL 着色器）和 `Inlay`（`InlayDoc` Markdown/TeX/Mermaid、`InlaySurface` QuickJS-NG TSX、`InlayInbox` 与 `InlayImageLoader`），支持书架管理、边译边看、画布交互调字/调框、局部重排无需重跑去字、流式图源与本地目录导入；
   - 原生纯 Go 实现 Adobe Photoshop `.psd` v1 编码（PackBits RLE + UTF-16BE `8BIMluni` 图层名），固定分层为 `00_Original_Raw` → `01_Restored_Clean_Z0` → `02..N_Node_Z1` → `99_Foreground_Occluders_Z2`。
 
 ### 适用边界与非目标
 
 - **诚实翻译后端边界**：Prism-T 绝不内置硬编码词表或伪造离线假译文。端到端翻译需配置支持严格 JSON Schema（`response_format.type=json_schema`）的 OpenAI 兼容 Chat Completions 端点；未配置端点时请使用 `--analyze-only` 执行纯视觉解构、去字修复与分层 `.psd` 导出。
 - **单节点本地架构**：状态存储基于单机 SQLite WAL（`data/prism_t.db`），算子平面运行于本地回环 `127.0.0.1:18775`，面向单机工作站设计。
-- **自动化质量边界**：极细手写拟声词漏检、极端复杂遮挡与高度依赖上下文的语义润色仍可能需在 Web Studio 或导出的分层 `.psd` 中微调。
+- **自动化质量边界**：极细手写拟声词漏检、极端复杂遮挡与高度依赖上下文的语义润色仍可能需在 Desktop Studio 或导出的分层 `.psd` 中微调。
 
 ---
 
 ## 系统架构
 
 ```text
-[CLI / Web Studio] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> data/prism_t.db (SQLite WAL)
-                              |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
-                              |---> Native Multi-Layer PSD v1 & Seamless CBZ Exporter
-                              |
-                              v  HTTP loopback (127.0.0.1:18775, auto-supervised)
-                        prism-t-engine (Python, FastAPI / SciPy / OpenCV / ONNX / PyTorch)
-                              |---> Scale-Invariant Preprocessor & Webtoon Seam Stitcher
-                              |---> CTD + Closed-Form Matting + Outer-Rim Shell Recovery + TPS OCR
-                              |---> Multi-Path Z0 Clean-Plate Solver (Flow / Laplace / FFT / PDE / LaMa)
-                              +---> 4D Optical Unmixing (Alpha / Z2 / Shading) + SDF Knuth-Plass Typesetter
+[CLI / Desktop Studio] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> data/prism_t.db (SQLite WAL)
+  (desktop/, Etch+Inlay)       |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
+                               |---> Native Multi-Layer PSD v1 & Seamless CBZ Exporter
+                               |
+                               v  HTTP loopback (127.0.0.1:18775, auto-supervised)
+                         prism-t-engine (Python, FastAPI / SciPy / OpenCV / ONNX / PyTorch)
+                               |---> Scale-Invariant Preprocessor & Webtoon Seam Stitcher
+                               |---> CTD + Closed-Form Matting + Outer-Rim Shell Recovery + TPS OCR
+                               |---> Multi-Path Z0 Clean-Plate Solver (Flow / Laplace / FFT / PDE / LaMa)
+                               +---> 4D Optical Unmixing (Alpha / Z2 / Shading) + SDF Knuth-Plass Typesetter
 ```
 
 ---
 
 ## 快速开始
 
-环境要求：**Go 1.24+**、**Python 3.11+**（含 [`uv`](https://docs.astral.sh/uv/)）、**Node.js 20+**。支持 NVIDIA CUDA GPU 加速或纯 CPU 运行。
+环境要求：**Go 1.24+**、**Python 3.11+**（含 [`uv`](https://docs.astral.sh/uv/)）、**C++20 工具链**（CMake 3.24+、Ninja、Windows x64 Native Tools / `vcvars64.bat` 与同级仓库 `Etch` / `Inlay`）。支持 NVIDIA CUDA GPU 加速或纯 CPU 运行。
 
 ```powershell
 # 1. 安装 Python 视觉与数学算子依赖
@@ -70,16 +70,18 @@ uv --directory engine sync --extra dev
 # 2. 下载漫画文字分割、背景修复与日文源字识别权重（含 SHA-256 校验）
 uv --directory engine run python -m prism_t_engine.models
 
-# 3. 构建前端静态资源并编译纯 Go 零 CGO 单二进制
-npm --prefix web ci
-npm --prefix web run build
+# 3. 编译纯 Go 零 CGO 控制平面单二进制
 $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 
-# 4. 启动 Web Studio（自动拉起并监督本地 prism-t-engine 子进程）
-./prismtd.exe serve --listen 127.0.0.1:3090
+# 4. 构建原生 GPU 桌面工作台（在 Windows x64 Native Tools / vcvars64.bat 环境下执行）
+cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build desktop/build
+
+# 5. 一键启动桌面工作台（按需拉起 prismtd.exe serve --listen 127.0.0.1:3090 并启动 prismt-desktop.exe）
+.\start-studio.bat
 ```
 
-> Linux / macOS 下请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于 `data/admin.key`。
+> Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。也可在 PowerShell 中运行 `.\scripts\start-studio.ps1`，或直接运行 `desktop/build/prismt-desktop.exe`（支持 `--demo`、`--server`、`--token`、`--headless <png>`、`--dark`/`--light`、`--autostart`）。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于 `data/admin.key`。
 
 ### 常用命令行操作
 
@@ -94,7 +96,7 @@ $env:PRISM_T_LLM_MODEL="your-vision-model"
 $env:PRISM_T_LLM_VISION="true"
 ./prismtd.exe translate --in ./raw_chapter.cbz --out ./zh_cn.cbz --work "Sample Manga" --chapter "第01话" --lang zh-CN
 
-# 大批量图片目录流式并发断点续译（恒定内存、逐页原子落盘并同步写入 Web Studio）
+# 大批量图片目录流式并发断点续译（恒定内存、逐页原子落盘并同步写入本地数据库）
 $env:PRISM_T_CONCURRENCY="4"
 $env:PRISM_T_LLM_REASONING_EFFORT="low"
 $env:PRISM_T_LLM_VISION_AUDIT="true"
@@ -118,9 +120,9 @@ $env:PRISM_T_LLM_VISION_AUDIT="true"
 详细文档位于 [`docs/`](docs/) 目录：
 
 - **[快速开始与源码构建](docs/getting-started.md)**：环境准备、模型下载校验、CUDA/CPU 配置与首次运行
-- **[系统架构与技术原理](docs/architecture.md)**：双平面控制/算子职责、`Comic DOM` 分层、去字/修复与排版原理
+- **[系统架构与技术原理](docs/architecture.md)**：原生桌面/控制/算子分层职责、`Comic DOM` 分层、去字/修复与排版原理
 - **[CLI 与配置参考](docs/cli-and-configuration.md)**：全部子命令参数、流式断点续译与 `PRISM_T_*` 环境变量对照表
-- **[HTTP API 参考](docs/api-reference.md)**：Web Studio 接口、鉴权机制、异步任务与多格式导出协议
+- **[HTTP API 参考](docs/api-reference.md)**：控制平面与 Desktop Studio 接口、鉴权机制、异步任务、SSE 事件流与多格式导出协议
 
 ---
 
@@ -131,17 +133,18 @@ $env:PRISM_T_LLM_VISION_AUDIT="true"
 ├── cmd/prismtd/         # CLI 入口（serve, translate, retry, export, glossary, stats）
 ├── internal/
 │   ├── archive/         # 目录、.cbz/.zip 自然序读取（含 AVIF/WebP 支持）与条漫切片缝合
-│   ├── config/          # 环境变量、CLI 标志、Web Studio 运行时配置与管理员密钥
+│   ├── config/          # 环境变量、CLI 标志、运行时配置与管理员密钥
 │   ├── dom/             # Comic DOM 结构与渲染/识别进度契约
 │   ├── engine/          # prism-t-engine 客户端、子进程守护监督与流式并发编排器
 │   ├── narrative/       # 叙事编译器、分句拓扑、结构化 JSON Schema 校验与视觉打包
 │   ├── psd/             # 纯 Go 原生 Photoshop .psd v1 编码器（PackBits RLE + UTF-16BE）
-│   ├── server/          # HTTP API、鉴权、异步任务队列、流式图源与 Web Studio 静态托管
+│   ├── server/          # HTTP JSON API、鉴权、异步任务队列、SSE 事件流与远程图源代理
 │   ├── source/          # 远程漫画图源客户端
 │   └── store/           # SQLite WAL 存储（作品、页面、角色人设簇、称谓图与术语表）
 ├── engine/              # Python 视觉与数学算子服务（FastAPI / SciPy / OpenCV / ONNX / PyTorch）
-├── web/                 # React 19 + TypeScript + Vite 6 前端工作台源码
-├── scripts/             # 本地启动与结果/PSD 验收脚本
+├── desktop/             # C++20 原生 GPU 桌面工作台（Etch + Inlay + 自定义 HLSL 着色器）
+├── scripts/             # 工作台启动脚本（start-studio.ps1）与结果/PSD 验收脚本
+├── start-studio.bat     # Windows 桌面工作台一键启动入口
 └── docs/                # 开发者文档
 ```
 
@@ -156,8 +159,9 @@ CGO_ENABLED=0 go test -count=1 ./...
 # Python 算子平面数学不变量与接口测试
 uv --directory engine run pytest -v
 
-# Web 前端类型检查与生产构建
-npm --prefix web run build
+# 原生桌面客户端构建与单元测试
+cmake --build desktop/build
+ctest --test-dir desktop/build --output-on-failure
 ```
 
 ---

@@ -1,11 +1,18 @@
 # 系统架构与技术原理
 
-Prism-T 采用「Go 控制平面 + Python 算子平面」双进程本地架构，将业务编排、状态持久化、LLM 叙事编译与重型视觉/数值计算清晰解耦。
+Prism-T 采用「原生 GPU 桌面客户端 + Go 控制平面 + Python 算子平面」三层本地架构，将交互渲染、业务编排与状态持久化、LLM 叙事编译以及重型视觉/数值计算清晰解耦。
 
-## 1. 双平面职责边界
+## 1. 分层职责边界
 
 ```text
 +-------------------------------------------------------------------+
+| prismt-desktop (C++20, desktop/, Native GPU Studio)               |
+|  - Etch (SDL3 GPU D3D12/Vulkan/Metal, HarfBuzz, Slug, HLSL)       |
+|  - Inlay (InlayDoc Markdown/TeX/Mermaid, InlaySurface TSX, Inbox) |
++---------------------------------+---------------------------------+
+                                  | HTTP JSON API + SSE (127.0.0.1:3090)
+                                  v
++---------------------------------+---------------------------------+
 | prismtd (Go, CGO_ENABLED=0, :3090)                                |
 |  - Archive I/O (dir / .cbz / .zip / PNG / JPEG / WebP / AVIF)     |
 |  - SQLite WAL Store (works / pages / characters / glossary)       |
@@ -19,13 +26,13 @@ Prism-T 采用「Go 控制平面 + Python 算子平面」双进程本地架构�
 | prism-t-engine (Python, FastAPI, stateless)                       |
 |  - /health                                                        |
 |  - /v1/check_seam       (Webtoon boundary continuity test)        |
-|  - /v1/analyze         (layout detection and layer restoration)  |
+|  - /v1/analyze          (layout detection and layer restoration)  |
 |  - /v1/render           (SDF Knuth-Plass typeset + Z0/Z1/Z2 comp) |
 +-------------------------------------------------------------------+
 ```
 
 - **两阶段闭环流水线**：翻译单页时，`prismtd` 先调用 `/v1/analyze?stage=layout` 获取版面与节点框，随后并行发起 `/v1/analyze?stage=restore`（仅传 `layout_token` 复用缓存视觉状态，命中淘汰仅在 `410 Gone` 时回传原图重试）与远端 LLM 视觉翻译；若被叙事拒绝的非文字框与相邻保留节点发生空间重叠，自动触发带 `ExcludeNodeIDs` 的增量去污重修；排版阶段若字号退化超限（`< 0.72 * source_font_size_px`），触发锁定原文的闭环二次压缩重排并在渲染缓存未失效节点上复用既有 `Z1` 图层。
-- **毫秒级局部重排**：用户在 Web Studio 修改译文、字号或位置时，仅调用 `/v1/render` 复用缓存的 `clean_z0`、`z2_occluder_mask` 与 `shading_map`，不重复执行 OCR 与去字修复。
+- **毫秒级局部重排**：用户在 Desktop Studio 修改译文、字号或位置时，客户端通过 `prismtd` JSON API 调用 `/v1/render`，复用缓存的 `clean_z0`、`z2_occluder_mask` 与 `shading_map`，不重复执行 OCR 与去字修复。`prismtd` 不托管静态 HTML，`GET /` 仅返回服务元信息 JSON。
 
 ## 2. Comic DOM 与三层可逆合成
 

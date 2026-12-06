@@ -1,6 +1,6 @@
 # 快速开始与源码构建
 
-本指南说明如何在本地搭建 Prism-T 的 Go 控制平面、Python 视觉算子平面与 React Web Studio。
+本指南说明如何在本地搭建 Prism-T 的 Go 控制平面、Python 视觉算子平面与 C++20 原生 GPU 桌面工作台（Desktop Studio）。
 
 ## 1. 环境要求
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | **Go** | `1.24+` | 支持 `CGO_ENABLED=0` 静态构建 |
 | **Python** | `3.11+` | 推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理虚拟环境 |
-| **Node.js** | `20+` | 构建 `web/` 前端静态资源 |
+| **C++20 / CMake / Ninja** | CMake `3.24+` | 构建 `desktop/` 原生桌面客户端（依赖同级仓库 `Etch` 与 `Inlay`，Windows 下需 x64 Native Tools / `vcvars64.bat`） |
 | **GPU（可选）** | NVIDIA CUDA | 自动检测 CUDA 加速 LaMa 与 ONNX；无 GPU 时自动回退 CPU |
 
 ## 2. 安装 Python 算子依赖与模型权重
@@ -23,33 +23,48 @@ uv --directory engine run python -m prism_t_engine.models
 
 下载器会将模型保存至 `data/models/` 并记录 `*.provenance.json`（含下载 URL 与 SHA-256 哈希）。若缺少权重，引擎会显式报错而不静默降级。
 
-## 3. 构建前端与 Go 单二进制
+## 3. 构建控制平面与原生桌面客户端
+
+编译纯 Go 控制平面单二进制：
 
 Linux / macOS：
 ```bash
-npm --prefix web ci
-npm --prefix web run build
 CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd
 ```
 
 Windows PowerShell：
 ```powershell
-npm --prefix web ci
-npm --prefix web run build
 $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 ```
 
-## 4. 启动 Web Studio
-
-```bash
-./prismtd serve --listen 127.0.0.1:3090 --open
+构建 `desktop/` 原生 GPU 桌面客户端（在 Windows x64 Native Tools / `vcvars64.bat` 环境下执行，要求同级目录存在 `../Inlay` 与 `../Etch`）：
+```powershell
+cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build desktop/build
+ctest --test-dir desktop/build --output-on-failure
 ```
 
-Windows 下也可直接双击仓库根目录的 `start-web.bat` 或运行 `./scripts/start-web.ps1`。
+## 4. 启动桌面工作台（Desktop Studio）
 
-- `prismtd serve` 会自动拉起并监督 `127.0.0.1:18775` 上的 `prism-t-engine` 子进程。
+Windows 下可直接双击仓库根目录的 `start-studio.bat`，或在 PowerShell 中运行：
+```powershell
+.\scripts\start-studio.ps1
+```
+
+启动脚本会检查 `127.0.0.1:3090/api/v1/health`，按需拉起 `prismtd.exe serve --listen 127.0.0.1:3090`，随后启动 `desktop/build/prismt-desktop.exe`。也可分别手动启动：
+
+```powershell
+# 终端 1：启动控制平面（仅提供 HTTP JSON API 与 SSE，不托管静态网页）
+.\prismtd.exe serve --listen 127.0.0.1:3090
+
+# 终端 2：启动原生 GPU 桌面客户端
+.\desktop\build\prismt-desktop.exe --server http://127.0.0.1:3090
+```
+
+- `prismt-desktop.exe` 常用参数包括 `--demo`、`--server <url>`、`--token <tok>`、`--headless <png>`、`--dark`/`--light` 与 `--autostart`。
+- `prismtd serve` 会自动拉起并监督 `127.0.0.1:18775` 上的 `prism-t-engine` 子进程。访问 `GET /` 返回 `{"service":"Prism-T Control Plane","api":"/api/v1/health"}`。
 - 首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，程序会自动生成随机管理员密钥并保存至 `data/admin.key`。
-- 可在 Web Studio 的设置面板中配置 OpenAI 兼容 LLM 端点、模型、计算设备（`auto` / `cuda` / `cpu` / `dml`）并测试连通性。
+- 可在 Desktop Studio 的设置面板中配置 OpenAI 兼容 LLM 端点、模型、计算设备（`auto` / `cuda` / `cpu` / `dml`）并测试连通性。
 
 ## 5. 首次命令行测试
 
