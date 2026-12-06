@@ -81,7 +81,7 @@ func TestBookshelfDeleteRenameAndSourceStreamingTranslate(t *testing.T) {
 	engClient := engine.NewClient(engSrv.URL)
 	comp := narrative.NewCompilerWithBackend(cfg, testTranslationBackend{})
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
-	srv := New(cfg, st, engClient, orch, comp, "")
+	srv := New(cfg, st, engClient, orch, comp)
 	srv.srcClient = &source.Client{HTTP: imgSrv.Client()}
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

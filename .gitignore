@@ -32,10 +32,9 @@ engine/.pytest_cache/
 *.pyc
 **/.pytest_cache/
 
-# Frontend dependencies & build artifacts
-web/node_modules/
-web/dist/
-*.tsbuildinfo
+# Desktop client build artifacts
+desktop/build/
+desktop/.ci/
 
 # Local test/export outputs
 engine/.runtime_cpu*/

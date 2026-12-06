@@ -13,7 +13,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -162,7 +161,7 @@ func TestEndToEndRouterTranslateRerenderAndPSDExport(t *testing.T) {
 	engClient := engine.NewClient(cfg.EngineURL)
 	comp := narrative.NewCompilerWithBackend(cfg, testTranslationBackend{})
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
-	srv := New(cfg, st, engClient, orch, comp, "")
+	srv := New(cfg, st, engClient, orch, comp)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -241,12 +240,7 @@ func TestEndToEndRouterTranslateRerenderAndPSDExport(t *testing.T) {
 	}
 }
 
-func TestSettingsLoopbackBootstrapAndTestLLM(t *testing.T) {
-	webDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><html><head><title>Prism</title></head><body>ok</body></html>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
+func TestSettingsAuthAndTestLLM(t *testing.T) {
 	engSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/health" {
@@ -291,38 +285,41 @@ func TestSettingsLoopbackBootstrapAndTestLLM(t *testing.T) {
 	engClient := engine.NewClient(cfg.EngineURL)
 	comp := narrative.NewCompiler(cfg)
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
-	srv := New(cfg, st, engClient, orch, comp, webDir)
+	srv := New(cfg, st, engClient, orch, comp)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Loopback direct GET / injects meta token & no-store
-	resp, err := http.Get(ts.URL + "/")
+	// 1. Root serves service info JSON (no HTML) and unknown paths return 404
+	rootResp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	htmlRaw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if !strings.Contains(string(htmlRaw), `<meta name="prism-local-token" content="local-token-abcdef123456">`) {
-		t.Fatalf("expected loopback token meta tag in index.html, got: %s", string(htmlRaw))
+	rootRaw, _ := io.ReadAll(rootResp.Body)
+	rootResp.Body.Close()
+	if rootResp.StatusCode != http.StatusOK || !strings.HasPrefix(rootResp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("expected 200 application/json on GET /, got status=%d ct=%q body=%s", rootResp.StatusCode, rootResp.Header.Get("Content-Type"), string(rootRaw))
 	}
-	if resp.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("expected Cache-Control=no-store on index.html, got %q", resp.Header.Get("Cache-Control"))
+	var rootInfo map[string]string
+	if err := json.Unmarshal(rootRaw, &rootInfo); err != nil {
+		t.Fatalf("expected valid JSON on GET /, got err=%v body=%s", err, string(rootRaw))
+	}
+	if rootInfo["service"] != "Prism-T Control Plane" || rootInfo["api"] != "/api/v1/health" {
+		t.Fatalf("unexpected service info on GET /: %+v", rootInfo)
+	}
+	if strings.Contains(strings.ToLower(string(rootRaw)), "<html") {
+		t.Fatalf("GET / must not serve HTML, got: %s", string(rootRaw))
 	}
 
-	// 2. Proxied request must NOT receive meta token
-	fwdReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
-	fwdReq.Header.Set("X-Forwarded-For", "203.0.113.10")
-	fwdResp, err := http.DefaultClient.Do(fwdReq)
+	notFoundResp, err := http.Get(ts.URL + "/nonexistent")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fwdHTML, _ := io.ReadAll(fwdResp.Body)
-	fwdResp.Body.Close()
-	if strings.Contains(string(fwdHTML), "prism-local-token") {
-		t.Fatalf("forwarded request must never receive auto-login token")
+	notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on GET /nonexistent, got %d", notFoundResp.StatusCode)
 	}
 
-	// 3. Settings requires auth, masks secret, and tests LLM connectivity
+	// 2. Auth check and settings require valid token
 	unauthSettings, err := http.Get(ts.URL + "/api/v1/settings")
 	if err != nil {
 		t.Fatal(err)
@@ -332,6 +329,33 @@ func TestSettingsLoopbackBootstrapAndTestLLM(t *testing.T) {
 		t.Fatalf("expected 401 for GET /api/v1/settings without token, got %d", unauthSettings.StatusCode)
 	}
 
+	authReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/admin/auth", nil)
+	authReq.Header.Set("X-Prism-Token", cfg.AdminToken)
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authOut map[string]any
+	_ = json.NewDecoder(authResp.Body).Decode(&authOut)
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || authOut["authorized"] != true {
+		t.Fatalf("expected authorized=true on GET /api/v1/admin/auth, got status=%d body=%+v", authResp.StatusCode, authOut)
+	}
+
+	getSettingsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/settings", nil)
+	getSettingsReq.Header.Set("X-Prism-Token", cfg.AdminToken)
+	getSettingsResp, err := http.DefaultClient.Do(getSettingsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initialSettings map[string]any
+	_ = json.NewDecoder(getSettingsResp.Body).Decode(&initialSettings)
+	getSettingsResp.Body.Close()
+	if getSettingsResp.StatusCode != http.StatusOK || initialSettings["llm_api_key_set"] != false {
+		t.Fatalf("expected 200 and llm_api_key_set=false initially, got status=%d body=%+v", getSettingsResp.StatusCode, initialSettings)
+	}
+
+	// 3. Test LLM connectivity and persist settings
 	testPayload, _ := json.Marshal(map[string]any{
 		"device":               "cpu",
 		"max_concurrency":      2,
@@ -374,6 +398,19 @@ func TestSettingsLoopbackBootstrapAndTestLLM(t *testing.T) {
 	}
 	if !comp.HasBackend() || orch.Config().MaxConcurrency != 2 {
 		t.Fatalf("compiler/orchestrator did not update live")
+	}
+
+	readBackReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/settings", nil)
+	readBackReq.Header.Set("X-Prism-Token", cfg.AdminToken)
+	readBackResp, err := http.DefaultClient.Do(readBackReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readBackOut map[string]any
+	_ = json.NewDecoder(readBackResp.Body).Decode(&readBackOut)
+	readBackResp.Body.Close()
+	if readBackResp.StatusCode != http.StatusOK || readBackOut["llm_api_key_set"] != true || readBackOut["llm_api_key_masked"] != "****9876" {
+		t.Fatalf("expected persisted masked secret on GET /api/v1/settings, got status=%d body=%+v", readBackResp.StatusCode, readBackOut)
 	}
 
 	loaded, exists, err := config.LoadSettingsFile(config.SettingsPath(cfg.DataDir))
@@ -432,7 +469,7 @@ func TestAsyncJobTranslateDownloadAndRetranslate(t *testing.T) {
 	engClient := engine.NewClient(cfg.EngineURL)
 	comp := narrative.NewCompilerWithBackend(cfg, testTranslationBackend{})
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
-	srv := New(cfg, st, engClient, orch, comp, "")
+	srv := New(cfg, st, engClient, orch, comp)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -534,7 +571,7 @@ func TestEventsSSEAndCompositeRawFallback(t *testing.T) {
 	engClient := engine.NewClient("http://127.0.0.1:1")
 	comp := narrative.NewCompilerWithBackend(cfg, testTranslationBackend{})
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
-	srv := New(cfg, st, engClient, orch, comp, "")
+	srv := New(cfg, st, engClient, orch, comp)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

@@ -1,19 +1,15 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -40,10 +36,9 @@ type Server struct {
 	compiler  *narrative.Compiler
 	jobs      *jobManager
 	srcClient *source.Client
-	webDist   string
 }
 
-func New(cfg config.Config, st *store.Store, client *engine.Client, orch *engine.Orchestrator, comp *narrative.Compiler, webDist string) *Server {
+func New(cfg config.Config, st *store.Store, client *engine.Client, orch *engine.Orchestrator, comp *narrative.Compiler) *Server {
 	return &Server{
 		cfg:       cfg,
 		store:     st,
@@ -52,11 +47,10 @@ func New(cfg config.Config, st *store.Store, client *engine.Client, orch *engine
 		compiler:  comp,
 		jobs:      newJobManager(),
 		srcClient: source.NewClient(),
-		webDist:   webDist,
 	}
 }
 
-// SetSupervisor attaches the engine process supervisor so Web Studio can hot-restart the engine on device switches.
+// SetSupervisor attaches the engine process supervisor so Studio clients can hot-restart the engine on device switches.
 func (s *Server) SetSupervisor(sup *engine.Supervisor) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,7 +116,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.requireAuth(s.handleDeleteSource))
 	mux.HandleFunc("POST /api/v1/sources/probe", s.requireAuth(s.handleProbeSource))
 
-	mux.HandleFunc("/", s.handleStaticFrontend)
+	mux.HandleFunc("/", s.handleServiceInfo)
 	return s.withCORS(mux)
 }
 
@@ -924,75 +918,15 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 	})
 }
 
-func isLoopbackRequest(r *http.Request) bool {
-	if strings.TrimSpace(r.Header.Get("Origin")) != "" ||
-		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
-		strings.TrimSpace(r.Header.Get("Forwarded")) != "" {
-		return false
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	host = strings.Trim(strings.TrimSpace(host), "[]")
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func injectLocalTokenMeta(htmlBytes []byte, token string) []byte {
-	meta := []byte(`<meta name="prism-local-token" content="` + html.EscapeString(token) + `">`)
-	lower := bytes.ToLower(htmlBytes)
-	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
-		out := make([]byte, 0, len(htmlBytes)+len(meta)+1)
-		out = append(out, htmlBytes[:idx]...)
-		out = append(out, meta...)
-		out = append(out, '\n')
-		out = append(out, htmlBytes[idx:]...)
-		return out
-	}
-	return append(meta, htmlBytes...)
-}
-
-func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, indexFile string) {
-	data, err := os.ReadFile(indexFile)
-	if err != nil {
+func (s *Server) handleServiceInfo(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
-	cfg := s.currentConfig()
-	if cfg.AdminToken != "" && isLoopbackRequest(r) {
-		data = injectLocalTokenMeta(data, cfg.AdminToken)
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
-}
-
-func (s *Server) handleStaticFrontend(w http.ResponseWriter, r *http.Request) {
-	if s.webDist == "" {
-		writeJSON(w, http.StatusOK, map[string]string{
-			"service": "Prism-T Localization Factory",
-			"hint":    "Build `web/dist` via `npm --prefix web run build` to mount Web Studio UI.",
-		})
-		return
-	}
-	reqPath := filepath.FromSlash(strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/"))
-	if reqPath != "" && reqPath != "." && !strings.EqualFold(reqPath, "index.html") {
-		full := filepath.Join(s.webDist, reqPath)
-		rel, rErr := filepath.Rel(s.webDist, full)
-		if rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-			if info, err := os.Stat(full); err == nil && !info.IsDir() {
-				http.ServeFile(w, r, full)
-				return
-			}
-		}
-	}
-	indexFile := filepath.Join(s.webDist, "index.html")
-	if _, err := os.Stat(indexFile); err == nil {
-		s.serveIndexHTML(w, r, indexFile)
-		return
-	}
-	http.NotFound(w, r)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"service": "Prism-T Control Plane",
+		"api":     "/api/v1/health",
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

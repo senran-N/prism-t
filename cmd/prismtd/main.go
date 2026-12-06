@@ -10,10 +10,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -72,7 +70,7 @@ Usage:
   prismtd <command> [flags]
 
 Commands:
-  serve      Start HTTP API, Web Studio, and local prism-t-engine supervisor
+  serve      Start HTTP API and local prism-t-engine supervisor
   translate  Localize an image, directory, Webtoon strip folder, or .cbz/.zip
   retry      Translate a stored analysis and render its cached restoration layers
   export     Export stored Comic DOM pages to native layered .psd or .cbz
@@ -90,8 +88,6 @@ func runServe(args []string) error {
 	fs.StringVar(&cfg.Device, "device", cfg.Device, "Compute device (auto, cpu, gpu, cuda, dml)")
 	fs.StringVar(&cfg.LLMBaseURL, "llm-url", cfg.LLMBaseURL, "OpenAI-compatible LLM base URL")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "LLM model identifier")
-	webDist := fs.String("web-dist", filepath.Join("web", "dist"), "Path to built frontend static assets")
-	autoOpen := fs.Bool("open", false, "Open Web Studio in default browser once listening")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -149,7 +145,7 @@ func runServe(args []string) error {
 
 	comp := narrative.NewCompiler(cfg)
 	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
-	srv := server.New(cfg, st, engClient, orch, comp, *webDist)
+	srv := server.New(cfg, st, engClient, orch, comp)
 	srv.SetSupervisor(sup)
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
@@ -171,11 +167,6 @@ func runServe(args []string) error {
 			errCh <- sErr
 		}
 	}()
-	if *autoOpen {
-		if bErr := openBrowserURL(studioURL); bErr != nil {
-			log.Printf("[prismtd] unable to open browser automatically (%v); open %s manually", bErr, studioURL)
-		}
-	}
 
 	select {
 	case <-ctx.Done():
@@ -197,19 +188,6 @@ func browserHostPort(addr string) string {
 		host = "127.0.0.1"
 	}
 	return net.JoinHostPort(host, port)
-}
-
-func openBrowserURL(targetURL string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", targetURL)
-	case "darwin":
-		cmd = exec.Command("open", targetURL)
-	default:
-		cmd = exec.Command("xdg-open", targetURL)
-	}
-	return cmd.Start()
 }
 
 func runTranslate(args []string) error {
