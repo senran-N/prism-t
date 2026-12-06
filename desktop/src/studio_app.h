@@ -48,6 +48,39 @@ public:
     void close_modal() noexcept;
     void set_view_mode(StageViewMode mode, bool trigger_fx = true) noexcept;
     void toggle_theme() noexcept;
+    void set_language(UiLang lang, bool trigger_fx = true) noexcept;
+    void toggle_language() noexcept;
+
+    struct BilingualCommandMeta {
+        uint32_t id = 0u;
+        const char* name = "";
+        const char* title_zh = "";
+        const char* category_zh = "";
+        const char* title_en = "";
+        const char* category_en = "";
+        uint16_t shortcut_mods = 0u;
+        uint32_t shortcut_keycode = 0u;
+        bool allow_when_typing = false;
+        bool palette_hidden = false;
+    };
+
+    struct PaletteEntry {
+        uint32_t kind = 0u; // 0 = command, 1 = work, 2 = page
+        uint32_t cmd_id = 0u;
+        int64_t entity_id = 0;
+        std::string title;
+        std::string category;
+        std::string title_zh;
+        std::string category_zh;
+        std::string title_en;
+        std::string category_en;
+        std::string shortcut;
+        uint16_t icon_id = etch::kInvalidIcon;
+        int32_t score = 0;
+    };
+
+    static const std::vector<BilingualCommandMeta>& command_catalog();
+    std::vector<PaletteEntry> query_palette(std::string_view query) const;
 
 private:
     // Lifecycle & event polling
@@ -110,16 +143,6 @@ private:
     void render_settings_modal_(float opacity);
 
     // Command palette dispatch helper
-    struct PaletteEntry {
-        uint32_t kind = 0u; // 0 = command, 1 = work, 2 = page
-        uint32_t cmd_id = 0u;
-        int64_t entity_id = 0;
-        std::string title;
-        std::string category;
-        std::string shortcut;
-        uint16_t icon_id = etch::kInvalidIcon;
-        int32_t score = 0;
-    };
     void execute_command_id_(uint32_t cmd_id);
     std::string format_shortcut_hint_(uint16_t mods, uint32_t keycode) const;
 

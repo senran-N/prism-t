@@ -574,11 +574,11 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n0.id = "node_001";
     n0.reading_order = 1;
     n0.panel_index = 0;
-    n0.track = "dialogue";
+    n0.track = "primary";
     n0.bbox = {508, 62, 194, 152};
     n0.bubble_kind = "speech_oval";
-    n0.fusion_mode = "standard";
-    n0.restoration_path = "flat_fill";
+    n0.fusion_mode = "clean_interior";
+    n0.restoration_path = "solid_fill";
     n0.speaker_cluster_id = "spk_0";
     n0.source_text = "今夜、この境界を斬る！";
     n0.target_text = "今夜，斩断这道边界！";
@@ -589,11 +589,11 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n1.id = "node_002";
     n1.reading_order = 2;
     n1.panel_index = 1;
-    n1.track = "dialogue";
+    n1.track = "primary";
     n1.bbox = {58, 404, 188, 134};
-    n1.bubble_kind = "shout_burst";
-    n1.fusion_mode = "standard";
-    n1.restoration_path = "halftone_fft";
+    n1.bubble_kind = "shout_spiky";
+    n1.fusion_mode = "halftone_backed";
+    n1.restoration_path = "fft_halftone_lattice";
     n1.speaker_cluster_id = "spk_1";
     n1.source_text = "気をつけて、先輩っ！";
     n1.target_text = "小心啊，前辈！";
@@ -607,11 +607,11 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n2.id = "node_003";
     n2.reading_order = 3;
     n2.panel_index = 2;
-    n2.track = "narration";
+    n2.track = "aside";
     n2.bbox = {554, 406, 156, 186};
     n2.bubble_kind = "narration_box";
-    n2.fusion_mode = "standard";
-    n2.restoration_path = "flat_fill";
+    n2.fusion_mode = "speedline_backed";
+    n2.restoration_path = "structure_tensor_line";
     n2.source_text = "原画の網点は一画素も損なわれない。";
     n2.target_text = "原画网点，逐像素零损保留。";
     n2.has_clean_z0 = true;
@@ -621,11 +621,11 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n3.id = "node_004";
     n3.reading_order = 4;
     n3.panel_index = 3;
-    n3.track = "sfx";
+    n3.track = "primary";
     n3.bbox = {168, 796, 432, 176};
-    n3.bubble_kind = "free_sfx";
-    n3.fusion_mode = "deep_fusion";
-    n3.restoration_path = "halftone_fft";
+    n3.bubble_kind = "floating_sfx";
+    n3.fusion_mode = "occluded_z2";
+    n3.restoration_path = "fft_halftone_lattice";
     n3.source_text = "ドゴォォン!!";
     n3.target_text = "轰隆隆!!";
     n3.has_clean_z0 = true;
@@ -716,7 +716,8 @@ MangaCanvasInteraction MangaCanvas::render(
     const StudioFonts& fonts,
     const StudioIcons& icons,
     SakugaFxEngine* fx,
-    float dt) noexcept
+    float dt,
+    UiLang ui_lang) noexcept
 {
     MangaCanvasInteraction out;
     out.selected_node_index = selected_node_idx;
@@ -814,7 +815,7 @@ MangaCanvasInteraction MangaCanvas::render(
             });
         }
         etch::draw_text({
-            .text = etch::str_lit("NO PAGE LOADED"),
+            .text = tr(ui_lang, "尚未加载页面", "NO PAGE LOADED"),
             .pos = {cx, cy + 8.0f},
             .font_id = fonts.bold,
             .size = 13.0f,
@@ -823,7 +824,7 @@ MangaCanvasInteraction MangaCanvas::render(
             .align_y = etch::AlignY::Center,
         });
         etch::draw_text({
-            .text = etch::str_lit("Select a work page or launch --demo"),
+            .text = tr(ui_lang, "请在左侧选择漫画页，或启动 --demo 体验", "Select a work page or launch --demo"),
             .pos = {cx, cy + 30.0f},
             .font_id = fonts.sans,
             .size = 11.5f,
@@ -1226,8 +1227,8 @@ MangaCanvasInteraction MangaCanvas::render(
             etch::draw_text({
                 .text = label,
                 .pos = {px + pw * 0.5f, pill_y + ph * 0.5f},
-                .font_id = fonts.mono,
-                .size = 10.5f,
+                .font_id = (ui_lang == UiLang::Zh) ? fonts.bold : fonts.mono,
+                .size = (ui_lang == UiLang::Zh) ? 11.0f : 10.5f,
                 .color = etch::Color::white(),
                 .align_x = etch::AlignX::Center,
                 .align_y = etch::AlignY::Center,
@@ -1236,10 +1237,10 @@ MangaCanvasInteraction MangaCanvas::render(
         };
 
         if (split_pos_ > 0.14f) {
-            draw_split_pill(page_rect.x + 12.0f, etch::str_lit("RAW"), palette.cyan);
+            draw_split_pill(page_rect.x + 12.0f, tr(ui_lang, "原图", "RAW"), palette.cyan);
         }
         if (split_pos_ < 0.86f) {
-            draw_split_pill(page_rect.x + page_rect.w - 68.0f, etch::str_lit("FINAL"), palette.impact);
+            draw_split_pill(page_rect.x + page_rect.w - 68.0f, tr(ui_lang, "成图", "FINAL"), palette.impact);
         }
 
         // Centered Sakuga blade handle grip on the cut line.
@@ -1431,7 +1432,7 @@ MangaCanvasInteraction MangaCanvas::render(
             });
             char num_buf[16] = {};
             const int n = std::snprintf(num_buf, sizeof(num_buf), "%d",
-                                        node.reading_order > 0 ? node.reading_order : static_cast<int>(i + 1u));
+                                        display_reading_order(*dom, i));
             if (n > 0) {
                 etch::draw_text({
                     .text = etch::Str{num_buf, static_cast<uint32_t>(n), false},

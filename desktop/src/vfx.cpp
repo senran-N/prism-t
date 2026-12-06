@@ -1235,7 +1235,7 @@ void comic_badge(
         .axis = etch::Axis::Row,
         .width = etch::Sizing::fit(),
         .height = etch::Sizing::fixed(20.0f),
-        .padding = etch::Padding::xy(7.0f, 0.0f),
+        .padding = etch::Padding::xy(8.0f, 2.0f),
         .gap = 4.0f,
         .align_x = etch::AlignX::Center,
         .align_y = etch::AlignY::Center,

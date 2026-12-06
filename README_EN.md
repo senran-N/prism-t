@@ -81,7 +81,7 @@ cmake --build desktop/build
 .\start-studio.bat
 ```
 
-> On Linux or macOS, build the control plane with `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`. On Windows PowerShell, you can also run `.\scripts\start-studio.ps1` or start `desktop/build/prismt-desktop.exe` directly with flags such as `--demo`, `--server`, `--token`, `--headless <png>`, `--dark`/`--light`, or `--autostart`. If `PRISM_T_ADMIN_TOKEN` is unset on first launch, `prismtd` writes a random admin token to `data/admin.key`.
+> On Linux or macOS, build the control plane with `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`. On Windows PowerShell, you can also run `.\scripts\start-studio.ps1` or start `desktop/build/prismt-desktop.exe` directly with flags such as `--lang zh|en` (defaults to Chinese, live-switchable via the title-bar `中/EN` pill or `Ctrl+Shift+G`), `--demo`, `--server`, `--token`, `--headless <png>`, `--dark`/`--light`, or `--autostart`. If `PRISM_T_ADMIN_TOKEN` is unset on first launch, `prismtd` writes a random admin token to `data/admin.key`.
 
 ### Common CLI Commands
 

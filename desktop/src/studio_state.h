@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain.h"
+#include "i18n.h"
 #include "manga_canvas.h"
 
 #include <etch/etch.h>
@@ -62,6 +63,7 @@ struct LaunchOptions {
     uint32_t width = 1440u;
     uint32_t height = 900u;
     bool dark_mode = false;
+    UiLang ui_lang = UiLang::Zh;
     StageViewMode initial_view = StageViewMode::Split;
     RightDockTab initial_right_tab = RightDockTab::Bubble;
     LeftDockTab initial_left_tab = LeftDockTab::Works;
@@ -82,24 +84,25 @@ struct StudioToast {
 };
 
 struct ColorSwatch {
-    const char* name;
+    const char* name_zh;
+    const char* name_en;
     std::array<int, 4> rgba;
 };
 
 inline constexpr std::array<ColorSwatch, 6> kFgColorPresets = {{
-    {"Ink Black",      {15,  14,  28,  255}},
-    {"Deep Indigo",    {29,  26,  74,  255}},
-    {"Pure White",     {255, 255, 255, 255}},
-    {"Sakuga Magenta", {229, 46,  125, 255}},
-    {"Electric Blue",  {52,  92,  235, 255}},
-    {"Crimson",        {214, 40,  57,  255}},
+    {"墨黑",   "Ink Black",      {15,  14,  28,  255}},
+    {"深靛蓝", "Deep Indigo",    {29,  26,  74,  255}},
+    {"纯白",   "Pure White",     {255, 255, 255, 255}},
+    {"樱粉红", "Sakuga Magenta", {229, 46,  125, 255}},
+    {"电光蓝", "Electric Blue",  {52,  92,  235, 255}},
+    {"绯红",   "Crimson",        {214, 40,  57,  255}},
 }};
 
 inline constexpr std::array<ColorSwatch, 4> kOutlineColorPresets = {{
-    {"White Halo",  {255, 255, 255, 255}},
-    {"Ink Stroke",  {15,  14,  28,  255}},
-    {"Paper Lilac", {242, 240, 250, 255}},
-    {"None",        {0,   0,   0,   0}},
+    {"白光晕", "White Halo",  {255, 255, 255, 255}},
+    {"墨描边", "Ink Stroke",  {15,  14,  28,  255}},
+    {"淡紫纸", "Paper Lilac", {242, 240, 250, 255}},
+    {"无",     "None",        {0,   0,   0,   0}},
 }};
 
 inline constexpr std::array<const char*, 5> kFontCategories = {
@@ -114,8 +117,8 @@ inline constexpr std::array<const char*, 2> kOrientations = {
     "vertical", "horizontal",
 };
 
-inline constexpr std::array<const char*, 3> kNodeTracks = {
-    "dialogue", "aside", "sfx",
+inline constexpr std::array<const char*, 2> kTracks = {
+    "primary", "aside",
 };
 
 inline constexpr std::array<const char*, 4> kFormatProfiles = {
@@ -213,7 +216,7 @@ struct NodeDraft {
         copy_str_to_buf(node.speaker_cluster_id, speaker, sizeof(speaker));
         font_category_idx = find_cstr_index(kFontCategories.data(), kFontCategories.size(), node.style.font_category, 0);
         orientation_idx = find_cstr_index(kOrientations.data(), kOrientations.size(), node.style.orientation, 0);
-        track_idx = find_cstr_index(kNodeTracks.data(), kNodeTracks.size(), node.track, 0);
+        track_idx = (node.track == "aside") ? 1 : 0; // maps "primary" and legacy "dialogue" to 0
         outline_width = static_cast<float>(std::clamp(node.style.outline_width_px, 0.0, 12.0));
         blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.05, 1.0));
         fg_color_preset = match_color_preset(node.style.fg_color_rgba, kFgColorPresets.data(), kFgColorPresets.size());
@@ -228,7 +231,7 @@ struct NodeDraft {
         node.speaker_cluster_id = speaker;
         node.style.font_category = kFontCategories[static_cast<size_t>(std::clamp(font_category_idx, 0, static_cast<int>(kFontCategories.size()) - 1))];
         node.style.orientation = kOrientations[static_cast<size_t>(std::clamp(orientation_idx, 0, static_cast<int>(kOrientations.size()) - 1))];
-        node.track = kNodeTracks[static_cast<size_t>(std::clamp(track_idx, 0, static_cast<int>(kNodeTracks.size()) - 1))];
+        node.track = kTracks[static_cast<size_t>(std::clamp(track_idx, 0, static_cast<int>(kTracks.size()) - 1))];
         node.style.outline_width_px = static_cast<double>(outline_width);
         node.style.blend_alpha = static_cast<double>(blend_alpha);
         node.style.fg_color_rgba = kFgColorPresets[static_cast<size_t>(std::clamp(fg_color_preset, 0, static_cast<int>(kFgColorPresets.size()) - 1))].rgba;
@@ -356,9 +359,10 @@ struct WorkRenameState {
 };
 
 struct StudioState {
-    // Theme, motion & layout state
+    // Theme, language, motion & layout state
     bool dark_mode = false;
     float theme_blend = 0.0f;
+    UiLang ui_lang = UiLang::Zh;
     bool vfx_enabled = true;
     bool reduced_motion = false;
     bool headless_mode = false;

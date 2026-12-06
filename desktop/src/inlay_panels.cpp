@@ -115,6 +115,7 @@ function MetricTile({ id, label, value, accent, cardBg, borderCol, inkCol, muted
 
 function render(s) {
   const dark = !!s.dark;
+  const zh = (s.lang !== 'en');
   const pageBg     = dark ? '#100E24' : '#F8F7FC';
   const cardBg     = dark ? '#171432' : '#FFFFFF';
   const chromeBg   = dark ? '#1E1A40' : '#F2F0FA';
@@ -142,10 +143,19 @@ function render(s) {
 
   const engineOk = !!s.engine_connected;
   const llmOk = !!s.llm_configured;
-  const gpuLabel = s.gpu_name || s.active_device || 'CPU / Auto';
-  const llmLabel = s.llm_model || 'Unconfigured';
+  const gpuLabel = s.gpu_name || s.active_device || (zh ? 'CPU / 自动' : 'CPU / Auto');
+  const llmLabel = s.llm_model || (zh ? '未配置' : 'Unconfigured');
   const linfVariant = (linf === 0) ? 'success' : 'danger';
-  const linfLabel = (linf === 0) ? 'L_inf == 0 SEALED' : ('L_inf = ' + String(linf));
+  const linfLabel = (linf === 0)
+    ? (zh ? 'L_inf == 0 零损' : 'L_inf == 0 SEALED')
+    : ('L_inf = ' + String(linf));
+
+  const worksVal = zh
+    ? (String(s.store_works || 0) + ' 部 / ' + String(s.store_pages || 0) + ' 页')
+    : (String(s.store_works || 0) + ' / ' + String(s.store_pages || 0) + 'p');
+  const lexiconVal = zh
+    ? (String(s.store_characters || 0) + ' 人 · ' + String(s.store_glossary || 0) + ' 词')
+    : (String(s.store_characters || 0) + 'ch · ' + String(s.store_glossary || 0) + 't');
 
   return (
     <Col id="telemetry_root" width={-1} gap={10} padding={10} bg={pageBg}>
@@ -162,9 +172,11 @@ function render(s) {
       >
         <Row id="seal_hdr" width={-1} justify="between" alignItems="center" gap={6}>
           <Col gap={2}>
-            <Text fontSize={12} bold color={inkCol}>OPTICAL INVARIANT SEAL</Text>
+            <Text fontSize={12} bold color={inkCol}>
+              {zh ? '光学不变量封装' : 'OPTICAL INVARIANT SEAL'}
+            </Text>
             <Text fontSize={10.5} mono color={mutedCol}>
-              {s.page_filename || 'No page selected'} · {s.format_profile || 'manga_rtl'}
+              {(s.page_filename || (zh ? '未选择页面' : 'No page selected')) + ' · ' + (s.format_profile || 'manga_rtl')}
             </Text>
           </Col>
           <Badge id="linf_badge" variant={linfVariant} dot>{linfLabel}</Badge>
@@ -185,10 +197,14 @@ function render(s) {
           <Col width={-1} gap={5}>
             <Math id="linf_tex" tex="L_\infty = 0, \quad \rho_{\text{exact}}" fontSize={13} />
             <Text fontSize={11} mono color={mutedCol}>
-              Protected: {protectedStr} · Halftone: {s.halftone_nodes || 0} · Fusion: {s.deep_fusion_nodes || 0}
+              {zh
+                ? ('受保护 ' + protectedStr + ' · 网点 ' + (s.halftone_nodes || 0) + ' · 融合 ' + (s.deep_fusion_nodes || 0))
+                : ('Protected: ' + protectedStr + ' · Halftone: ' + (s.halftone_nodes || 0) + ' · Fusion: ' + (s.deep_fusion_nodes || 0))}
             </Text>
             <Row width={-1} gap={6} alignItems="center">
-              <Text fontSize={10.5} mono color={mutedCol}>Review Clear</Text>
+              <Text fontSize={10.5} mono color={mutedCol}>
+                {zh ? '复核通过率' : 'Review Clear'}
+              </Text>
               <Spacer />
               <Text fontSize={10.5} bold mono color={reviewNodes > 0 ? amberCol : emeraldCol}>
                 {totalNodes - reviewNodes}/{totalNodes} ({reviewedPct}%)
@@ -202,7 +218,7 @@ function render(s) {
       <Box id="metrics_grid" width={-1} gridCols={2} gap={8}>
         <MetricTile
           id="m_analyze"
-          label="ANALYZE PASS"
+          label={zh ? '分析耗时' : 'ANALYZE PASS'}
           value={(s.analyze_ms || 0).toFixed(1) + ' ms'}
           accent={primaryCol}
           cardBg={cardBg}
@@ -212,7 +228,7 @@ function render(s) {
         />
         <MetricTile
           id="m_render"
-          label="TYPESET RENDER"
+          label={zh ? '排版渲染' : 'TYPESET RENDER'}
           value={(s.render_ms || 0).toFixed(1) + ' ms'}
           accent={impactCol}
           cardBg={cardBg}
@@ -222,8 +238,8 @@ function render(s) {
         />
         <MetricTile
           id="m_works"
-          label="ARCHIVE WORKS"
-          value={String(s.store_works || 0) + ' / ' + String(s.store_pages || 0) + 'p'}
+          label={zh ? '作品库' : 'ARCHIVE WORKS'}
+          value={worksVal}
           accent={cyanCol}
           cardBg={cardBg}
           borderCol={borderCol}
@@ -232,8 +248,8 @@ function render(s) {
         />
         <MetricTile
           id="m_lexicon"
-          label="PERSONAS / TERMS"
-          value={String(s.store_characters || 0) + 'ch · ' + String(s.store_glossary || 0) + 't'}
+          label={zh ? '角色 / 术语' : 'PERSONAS / TERMS'}
+          value={lexiconVal}
           accent={emeraldCol}
           cardBg={cardBg}
           borderCol={borderCol}
@@ -266,22 +282,24 @@ function render(s) {
         borderWidth={1}
         radius={8}
       >
-        <Text fontSize={11} bold color={inkCol}>RUNTIME PLANES</Text>
+        <Text fontSize={11} bold color={inkCol}>
+          {zh ? '运行平面' : 'RUNTIME PLANES'}
+        </Text>
         <Row width={-1} gap={6} alignItems="center">
           <Badge variant={engineOk ? 'success' : 'warning'} dot>
-            {engineOk ? 'ENGINE ONLINE' : 'DEMO / OFFLINE'}
+            {engineOk ? (zh ? '算子在线' : 'ENGINE ONLINE') : (zh ? '演示 / 离线' : 'DEMO / OFFLINE')}
           </Badge>
           <Badge variant={llmOk ? 'info' : 'outline'}>
-            {llmOk ? 'LLM READY' : 'NO LLM'}
+            {llmOk ? (zh ? 'LLM 就绪' : 'LLM READY') : (zh ? '未配 LLM' : 'NO LLM')}
           </Badge>
         </Row>
         <Divider />
         <Row width={-1} justify="between">
-          <Text fontSize={10.5} mono color={mutedCol}>Device</Text>
+          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '计算设备' : 'Device'}</Text>
           <Text fontSize={10.5} mono color={inkCol}>{gpuLabel}</Text>
         </Row>
         <Row width={-1} justify="between">
-          <Text fontSize={10.5} mono color={mutedCol}>Model</Text>
+          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '当前模型' : 'Model'}</Text>
           <Text fontSize={10.5} mono color={inkCol}>{llmLabel}</Text>
         </Row>
       </Card>
@@ -361,27 +379,41 @@ void StudioInlayPanels::shutdown() noexcept {
 void StudioInlayPanels::sync_narrative_doc(
     const Work* work,
     const PageDomModel* page,
-    const WorkPersonas* personas)
+    const WorkPersonas* personas,
+    UiLang lang)
 {
     if (!narrative_doc_) return;
 
+    const bool zh = (lang == UiLang::Zh);
     std::ostringstream md;
-    const std::string work_title = (work && !work->title.empty()) ? work->title : "Prism-T Optical Dossier";
+    const std::string work_title = (work && !work->title.empty())
+        ? work->title
+        : (zh ? std::string("Prism-T 光学档案") : std::string("Prism-T Optical Dossier"));
     md << "# " << work_title << "\n\n";
 
     if (page) {
         const std::string fname = !page->summary.filename.empty() ? page->summary.filename : "active_page.png";
         const std::string profile = !page->format_profile.empty() ? page->format_profile : "manga_rtl";
         const std::string tlang = !page->target_lang.empty() ? page->target_lang : "zh-CN";
-        const std::string status = !page->summary.status.empty() ? page->summary.status : "ready";
-        md << "**Page** `" << fname << "` · `" << page->width << "x" << page->height
-           << "` · Profile `" << profile << "` · Target `" << tlang
-           << "` · Status `" << status << "`\n\n";
+        const std::string status(tr_page_status(lang, page->summary.status));
+        if (zh) {
+            md << "**页面** `" << fname << "` · `" << page->width << "x" << page->height
+               << "` · 版式 `" << profile << "` · 目标 `" << tlang
+               << "` · 状态 `" << status << "`\n\n";
+            md << "## 光学不变量\n\n";
+            md << "非掩膜原画逐像素零损约束 $L_\\infty = " << page->metrics.unmasked_linf
+               << "$，精确保留率 $\\rho_{\\text{exact}} = " << format_fixed(page->metrics.bit_exact_unmasked_ratio * 100.0, 2)
+               << "\\%$，共保护 `" << page->metrics.protected_pixels << "` 个原画像素。\n\n";
+        } else {
+            md << "**Page** `" << fname << "` · `" << page->width << "x" << page->height
+               << "` · Profile `" << profile << "` · Target `" << tlang
+               << "` · Status `" << status << "`\n\n";
+            md << "## Optical Invariants\n\n";
+            md << "Bit-exact non-masked preservation enforces $L_\\infty = " << page->metrics.unmasked_linf
+               << "$ with ratio $\\rho_{\\text{exact}} = " << format_fixed(page->metrics.bit_exact_unmasked_ratio * 100.0, 2)
+               << "\\%$ across `" << page->metrics.protected_pixels << "` protected artwork pixels.\n\n";
+        }
 
-        md << "## Optical Invariants\n\n";
-        md << "Bit-exact non-masked preservation enforces $L_\\infty = " << page->metrics.unmasked_linf
-           << "$ with ratio $\\rho_{\\text{exact}} = " << format_fixed(page->metrics.bit_exact_unmasked_ratio * 100.0, 2)
-           << "\\%$ across `" << page->metrics.protected_pixels << "` protected artwork pixels.\n\n";
         md << "$$\n";
         md << "L_\\infty = \\max_{p \\notin M} |I_{\\text{out}}(p) - I_{\\text{raw}}(p)| = "
            << page->metrics.unmasked_linf << ", \\quad \\rho_{\\text{exact}} = "
@@ -389,12 +421,21 @@ void StudioInlayPanels::sync_narrative_doc(
         md << "$$\n\n";
 
         md << "> [!NOTE]\n";
-        md << "> **Restoration Breakdown:** Total `" << page->nodes.size()
-           << "` nodes · Halftone FFT `" << page->metrics.halftone_restored_nodes
-           << "` · Deep Fusion `" << page->metrics.deep_fusion_nodes
-           << "` · Needs Review `" << page->metrics.needs_review_nodes
-           << "` · Analyze `" << format_fixed(page->metrics.analyze_ms, 1)
-           << " ms` · Render `" << format_fixed(page->metrics.render_ms, 1) << " ms`\n\n";
+        if (zh) {
+            md << "> **修复与耗时统计：** 共 `" << page->nodes.size()
+               << "` 节点 · 网点 FFT `" << page->metrics.halftone_restored_nodes
+               << "` · 深度融合 `" << page->metrics.deep_fusion_nodes
+               << "` · 待复核 `" << page->metrics.needs_review_nodes
+               << "` · 分析 `" << format_fixed(page->metrics.analyze_ms, 1)
+               << " ms` · 渲染 `" << format_fixed(page->metrics.render_ms, 1) << " ms`\n\n";
+        } else {
+            md << "> **Restoration Breakdown:** Total `" << page->nodes.size()
+               << "` nodes · Halftone FFT `" << page->metrics.halftone_restored_nodes
+               << "` · Deep Fusion `" << page->metrics.deep_fusion_nodes
+               << "` · Needs Review `" << page->metrics.needs_review_nodes
+               << "` · Analyze `" << format_fixed(page->metrics.analyze_ms, 1)
+               << " ms` · Render `" << format_fixed(page->metrics.render_ms, 1) << " ms`\n\n";
+        }
 
         // Live Mermaid flowchart LR of page reading-order DAG.
         if (!page->nodes.empty()) {
@@ -404,22 +445,19 @@ void StudioInlayPanels::sync_narrative_doc(
                 return page->nodes[a].reading_order < page->nodes[b].reading_order;
             });
 
-            auto compact_kind = [](const TextNodeView& n) -> std::string {
-                if (n.bubble_kind == "speech_oval") return "speech";
-                if (n.bubble_kind == "shout_burst") return "shout";
-                if (n.bubble_kind == "narration_box") return "narr";
-                if (n.bubble_kind == "free_sfx" || n.track == "sfx") return "sfx";
-                if (n.bubble_kind == "thought_cloud") return "think";
-                return !n.bubble_kind.empty() ? sanitize_mermaid_label(n.bubble_kind, 10u)
-                                              : sanitize_mermaid_label(n.track, 10u);
+            auto compact_kind = [&](const TextNodeView& n) -> std::string {
+                if (!n.bubble_kind.empty()) {
+                    return sanitize_mermaid_label(std::string(tr_bubble_kind_compact(lang, n.bubble_kind)), 12u);
+                }
+                return sanitize_mermaid_label(std::string(tr_track(lang, n.track)), 12u);
             };
 
-            md << "## Reading-Order DAG\n\n";
+            md << (zh ? "## 阅读顺序 DAG\n\n" : "## Reading-Order DAG\n\n");
             md << "```mermaid\nflowchart LR\n";
             const size_t max_dag_nodes = std::min<size_t>(order.size(), 12u);
             for (size_t k = 0u; k < max_dag_nodes; ++k) {
                 const TextNodeView& n = page->nodes[order[k]];
-                const int ord = (n.reading_order > 0) ? n.reading_order : static_cast<int>(k + 1u);
+                const int ord = display_reading_order(*page, order[k]);
                 md << "N" << (k + 1u) << "[\"#" << ord << " " << compact_kind(n) << "\"]\n";
             }
             for (size_t k = 0u; k + 1u < max_dag_nodes; ++k) {
@@ -436,15 +474,16 @@ void StudioInlayPanels::sync_narrative_doc(
                                         : (!ch.name_raw.empty() ? ch.name_raw : ch.cluster_key);
                 char_names[ch.id] = sanitize_mermaid_label(label, 18u);
             }
-            md << "## Character Relation Graph\n\n";
+            md << (zh ? "## 角色称谓关系图\n\n" : "## Character Relation Graph\n\n");
             md << "```mermaid\nflowchart LR\n";
             const size_t max_rels = std::min<size_t>(personas->relations.size(), 12u);
             for (size_t r = 0u; r < max_rels; ++r) {
                 const CharacterRelation& rel = personas->relations[r];
                 const auto it_from = char_names.find(rel.from_char_id);
                 const auto it_to = char_names.find(rel.to_char_id);
-                const std::string from_lbl = (it_from != char_names.end()) ? it_from->second : ("Char " + std::to_string(rel.from_char_id));
-                const std::string to_lbl = (it_to != char_names.end()) ? it_to->second : ("Char " + std::to_string(rel.to_char_id));
+                const std::string prefix = zh ? "角色 " : "Char ";
+                const std::string from_lbl = (it_from != char_names.end()) ? it_from->second : (prefix + std::to_string(rel.from_char_id));
+                const std::string to_lbl = (it_to != char_names.end()) ? it_to->second : (prefix + std::to_string(rel.to_char_id));
                 const std::string edge_lbl = sanitize_mermaid_label(
                     !rel.honorific_target.empty() ? rel.honorific_target : rel.register_note, 14u);
                 md << "C" << rel.from_char_id << "[\"" << from_lbl << "\"]"
@@ -455,27 +494,39 @@ void StudioInlayPanels::sync_narrative_doc(
         }
 
         // Structured Markdown table of active page nodes & review flags.
-        md << "## Active Page Nodes\n\n";
+        md << (zh ? "## 当前页文本节点\n\n" : "## Active Page Nodes\n\n");
         if (page->nodes.empty()) {
-            md << "_No detected text nodes on this page._\n";
+            md << (zh ? "_当前页面暂无已检测文本节点。_\n" : "_No detected text nodes on this page._\n");
         } else {
-            md << "| # | Track | Restore | Review | Target |\n";
+            if (zh) {
+                md << "| # | 轨道 | 修复 | 复核 | 译文 |\n";
+            } else {
+                md << "| # | Track | Restore | Rev | Target |\n";
+            }
             md << "| --- | --- | --- | --- | --- |\n";
             for (size_t i = 0u; i < page->nodes.size(); ++i) {
                 const TextNodeView& n = page->nodes[i];
-                const int ord = (n.reading_order > 0) ? n.reading_order : static_cast<int>(i + 1u);
-                const std::string rest = !n.restoration_path.empty() ? n.restoration_path : n.fusion_mode;
-                const std::string rev = n.uncertainty.needs_review ? "REVIEW" : "OK";
+                const int ord = display_reading_order(*page, i);
+                const std::string raw_rest = !n.restoration_path.empty() ? n.restoration_path : n.fusion_mode;
+                const std::string rest(short_restoration_label(raw_rest));
+                const std::string trk(tr_track(lang, n.track));
+                const char* rev = n.uncertainty.needs_review
+                    ? (zh ? "待审" : "REV")
+                    : (zh ? "通过" : "OK");
                 const std::string text_preview = !n.target_text.empty() ? n.target_text : n.source_text;
                 md << "| " << ord
-                   << " | `" << escape_md_cell(n.track, 14u) << "`"
-                   << " | `" << escape_md_cell(rest, 14u) << "`"
+                   << " | " << escape_md_cell(trk, 10u)
+                   << " | " << escape_md_cell(rest, 14u)
                    << " | **" << rev << "**"
-                   << " | " << escape_md_cell(text_preview, 28u) << " |\n";
+                   << " | " << escape_md_cell(text_preview, 15u) << " |\n";
             }
         }
     } else {
-        md << "No active page loaded. Select a manga page or run `--demo` to inspect optical invariants ($L_\\infty = 0$) and reading-order DAGs.\n";
+        if (zh) {
+            md << "尚未加载页面。请在左侧选择漫画页面，或运行 `--demo` 查看光学不变量（$L_\\infty = 0$）与阅读顺序图谱。\n";
+        } else {
+            md << "No active page loaded. Select a manga page or run `--demo` to inspect optical invariants ($L_\\infty = 0$) and reading-order DAGs.\n";
+        }
     }
 
     const std::string next_md = md.str();
@@ -537,8 +588,8 @@ InlayDocResult StudioInlayPanels::render_narrative_doc(
     vd.font_size_px = 12.5f;
     vd.block_padding_px = 6.0f;
     vd.block_gap_px = 6.0f;
-    vd.table_cell_padding_x = 8.0f;
-    vd.table_cell_padding_y = 4.5f;
+    vd.table_cell_padding_x = 4.5f;
+    vd.table_cell_padding_y = 4.0f;
     vd.table_radius_px = 8.0f;
     vd.hide_code_copy_button = true;
     vd.style = &st;
@@ -555,13 +606,15 @@ void StudioInlayPanels::sync_telemetry_state(
     const HealthInfo& health,
     const StoreStats& stats,
     const MangaPalette& palette,
-    const etch::FrameStats& frame_stats)
+    const etch::FrameStats& frame_stats,
+    UiLang lang)
 {
     // Always update zero-copy native slot snapshot (0 JS ticks!).
     slot_snapshot_.draw_calls = frame_stats.draw_call_count;
     slot_snapshot_.prim_count = frame_stats.prim_count;
     slot_snapshot_.arena_kb = static_cast<float>(frame_stats.arena_used_bytes) / 1024.0f;
     slot_snapshot_.frame_ms = static_cast<float>(frame_stats.layout_ms + frame_stats.gpu_submit_ms);
+    slot_snapshot_.ui_lang = lang;
     slot_snapshot_.palette = palette;
     if (page) {
         slot_snapshot_.unmasked_linf = page->metrics.unmasked_linf;
@@ -581,6 +634,7 @@ void StudioInlayPanels::sync_telemetry_state(
     // and execute STRICTLY ZERO QuickJS-NG ticks!
     JsonValue j = JsonValue::object();
     j.set("dark", palette.dark);
+    j.set("lang", ui_lang_code(lang));
     if (page) {
         j.set("page_filename", page->summary.filename);
         j.set("format_profile", page->format_profile);
@@ -648,8 +702,9 @@ void StudioInlayPanels::render_gpu_bars_slot_(
     });
 
     // Header row: native Etch GPU telemetry + bit-exact shield indicator.
+    const UiLang lang = snap.ui_lang;
     etch::draw_text({
-        .text = etch::str_lit("ETCH GPU SLOT · ZERO-COPY"),
+        .text = tr(lang, "零拷贝 GPU 插槽", "ETCH GPU SLOT · ZERO-COPY"),
         .pos = {0.0f, 7.0f},
         .font_id = f.bold,
         .size = 10.5f,
@@ -660,17 +715,21 @@ void StudioInlayPanels::render_gpu_bars_slot_(
 
     const bool sealed = (snap.unmasked_linf == 0);
     const etch::Color seal_col = sealed ? p.emerald : p.danger;
-    const etch::Str seal_txt = sealed ? etch::str_lit("L_inf == 0 OK") : etch::str_lit("L_inf VIOLATION");
+    const etch::Str seal_txt = sealed
+        ? tr(lang, "L_inf == 0 通过", "L_inf == 0 OK")
+        : tr(lang, "L_inf 越界", "L_inf VIOLATION");
+    const etch::Vec2 seal_sz = etch::measure_text(seal_txt, f.mono, 9.5f);
+    const float seal_w = std::clamp(seal_sz.x + 16.0f, 92.0f, std::max(96.0f, w * 0.56f));
     etch::draw_rect({
-        .rect = {w - 92.0f, 0.0f, 92.0f, 16.0f},
+        .rect = {w - seal_w, 0.0f, seal_w, 17.0f},
         .fill = with_alpha(seal_col, p.dark ? 48u : 32u),
-        .radius = etch::Corners::all(8.0f),
+        .radius = etch::Corners::all(8.5f),
         .border_color = seal_col,
         .border_width = 1.0f,
     });
     etch::draw_text({
         .text = seal_txt,
-        .pos = {w - 46.0f, 8.0f},
+        .pos = {w - seal_w * 0.5f, 8.5f},
         .font_id = f.mono,
         .size = 9.5f,
         .color = seal_col,
@@ -678,11 +737,12 @@ void StudioInlayPanels::render_gpu_bars_slot_(
         .align_y = etch::AlignY::Center,
     });
 
-    auto draw_bar = [&](float y, const char* label, const char* val, float frac, etch::Color fill_col) noexcept {
+    const uint16_t label_font = (lang == UiLang::Zh) ? f.sans : f.mono;
+    auto draw_bar = [&](float y, etch::Str label, const char* val, float frac, etch::Color fill_col) noexcept {
         etch::draw_text({
-            .text = etch::str_cstr(label),
+            .text = label,
             .pos = {0.0f, y},
-            .font_id = f.mono,
+            .font_id = label_font,
             .size = 10.0f,
             .color = p.ink_muted,
             .align_x = etch::AlignX::Left,
@@ -714,17 +774,25 @@ void StudioInlayPanels::render_gpu_bars_slot_(
         });
     };
 
-    char dc_buf[48] = {};
-    std::snprintf(dc_buf, sizeof(dc_buf), "%u DC · %u prims", snap.draw_calls, snap.prim_count);
-    draw_bar(22.0f, "DRAW BATCH", dc_buf, static_cast<float>(snap.prim_count) / 1024.0f, p.primary);
+    char dc_buf[64] = {};
+    if (lang == UiLang::Zh) {
+        std::snprintf(dc_buf, sizeof(dc_buf), "%u 批次 · %u 图元", snap.draw_calls, snap.prim_count);
+    } else {
+        std::snprintf(dc_buf, sizeof(dc_buf), "%u DC · %u prims", snap.draw_calls, snap.prim_count);
+    }
+    draw_bar(22.0f, tr(lang, "绘制批次", "DRAW BATCH"), dc_buf, static_cast<float>(snap.prim_count) / 1024.0f, p.primary);
 
     char arena_buf[48] = {};
     std::snprintf(arena_buf, sizeof(arena_buf), "%.1f KB", snap.arena_kb);
-    draw_bar(46.0f, "FRAME ARENA", arena_buf, snap.arena_kb / 256.0f, p.cyan);
+    draw_bar(46.0f, tr(lang, "帧内存池", "FRAME ARENA"), arena_buf, snap.arena_kb / 256.0f, p.cyan);
 
-    char ms_buf[48] = {};
-    std::snprintf(ms_buf, sizeof(ms_buf), "%.2f ms UI · %.1f ms Z1", snap.frame_ms, snap.render_ms);
-    draw_bar(70.0f, "LATENCY", ms_buf, snap.frame_ms / 16.67f, p.impact);
+    char ms_buf[64] = {};
+    if (lang == UiLang::Zh) {
+        std::snprintf(ms_buf, sizeof(ms_buf), "%.2f ms 界面 · %.1f ms Z1", snap.frame_ms, snap.render_ms);
+    } else {
+        std::snprintf(ms_buf, sizeof(ms_buf), "%.2f ms UI · %.1f ms Z1", snap.frame_ms, snap.render_ms);
+    }
+    draw_bar(70.0f, tr(lang, "帧延迟", "LATENCY"), ms_buf, snap.frame_ms / 16.67f, p.impact);
 
     etch::end_box();
 }

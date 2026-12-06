@@ -91,8 +91,9 @@ Windows 下可通过 `start-studio.bat` 或 `scripts/start-studio.ps1` 启动桌
 | `--demo` | `false` | 启动合成光学演示工作区（不依赖后端） |
 | `--headless` | `""` | 离屏渲染输出 PNG 路径后退出 |
 | `--width` / `--height` | `1440` / `900` | 视口宽高（像素） |
+| `--lang` | `zh` | 桌面工作台界面语言（`zh` 简体中文 / `en` 英文，界面内可点击标题栏 `中/EN` 按钮或按 `Ctrl+Shift+G` 实时切换） |
 | `--dark` / `--light` | `--light` | 初始主题（默认 `--light` Sakuga Paper） |
-| `--view` | `final` | 舞台视图模式（`final`、`raw`、`split`、`diff`） |
+| `--view` | `split` | 舞台视图模式（`final`、`raw`、`split`、`diff`） |
 | `--tab` | `bubble` | 右侧检查器页签（`bubble`、`narrative`、`telemetry`） |
 | `--left-tab` | `works` | 左侧停靠栏页签（`works`、`pages`、`sources`） |
 | `--palette` / `--jobs` / `--burst` | `false` | 启动时打开命令面板、打开任务/SSE 抽屉或触发 Sakuga VFX 爆发帧 |

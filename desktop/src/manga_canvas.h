@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain.h"
+#include "i18n.h"
 #include "theme.h"
 #include "vfx.h"
 
@@ -89,7 +90,8 @@ public:
         const StudioFonts& fonts,
         const StudioIcons& icons,
         SakugaFxEngine* fx,
-        float dt) noexcept;
+        float dt,
+        UiLang ui_lang = UiLang::Zh) noexcept;
 
 private:
     enum class DragKind : uint8_t {

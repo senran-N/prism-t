@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain.h"
+#include "i18n.h"
 #include "theme.h"
 
 #include <inlay/inlay.h>
@@ -28,7 +29,8 @@ public:
     void sync_narrative_doc(
         const Work* work,
         const PageDomModel* page,
-        const WorkPersonas* personas);
+        const WorkPersonas* personas,
+        UiLang lang = UiLang::Zh);
 
     // Renders the narrative InlayDoc with comic-ink styling matched to `palette`.
     // Pass avail_height == 0 for auto-height layout, or > 0 for fixed scrollable viewport.
@@ -44,7 +46,8 @@ public:
         const HealthInfo& health,
         const StoreStats& stats,
         const MangaPalette& palette,
-        const etch::FrameStats& frame_stats);
+        const etch::FrameStats& frame_stats,
+        UiLang lang = UiLang::Zh);
 
     // Renders the QuickJS-NG TSX Telemetry & Optical Invariants dashboard (including the
     // bound native C++ `<Slot name="gpu-bars" />`) and optional F12 inspector overlay.
@@ -92,6 +95,7 @@ private:
         double bit_exact_ratio = 1.0;
         double analyze_ms = 0.0;
         double render_ms = 0.0;
+        UiLang ui_lang = UiLang::Zh;
         MangaPalette palette = sakuga_paper_palette();
         StudioFonts fonts = {};
     };

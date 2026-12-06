@@ -1,6 +1,7 @@
 #include "daemon_bridge.h"
 #include "domain.h"
 #include "http_client.h"
+#include "i18n.h"
 #include "inlay_panels.h"
 #include "json.h"
 #include "manga_canvas.h"
@@ -328,6 +329,81 @@ void test_page_dom_lossless_mutation() {
     CHECK(rerender.at("dom").at("nodes").size() == 2);
     const std::string dumped = rerender.dump();
     CHECK(dumped.find("[124,242,186,315]") != std::string::npos); // exact ints for Go json.Unmarshal
+
+    // Schema parity: track defaults to "primary" and NodeDraft maps legacy "dialogue" -> "primary" / "aside" -> "aside".
+    {
+        TextNodeView def_node;
+        CHECK(def_node.track == "primary");
+
+        const auto parsed_no_track = parse_json(R"({"id":"n_def","bbox":[0,0,10,10]})");
+        CHECK(parsed_no_track.ok);
+        CHECK(parse_text_node(parsed_no_track.value).track == "primary");
+
+        PageDomModel track_dom;
+        track_dom.raw_dom.set("nodes", JsonValue::array());
+        TextNodeView m1;
+        m1.id = "m_primary";
+        m1.track.clear(); // must default to "primary"
+        track_dom.add_manual_node(m1);
+        CHECK(track_dom.nodes[0].track == "primary");
+        CHECK(track_dom.raw_dom.at("nodes").at(0).get_string("track") == "primary");
+
+        TextNodeView legacy_dlg;
+        legacy_dlg.track = "dialogue";
+        NodeDraft draft;
+        draft.sync_from(1, 0, legacy_dlg);
+        CHECK(draft.track_idx == 0);
+        draft.apply_to(legacy_dlg);
+        CHECK(legacy_dlg.track == "primary");
+
+        TextNodeView aside_node;
+        aside_node.track = "aside";
+        draft.sync_from(1, 0, aside_node);
+        CHECK(draft.track_idx == 1);
+        draft.apply_to(aside_node);
+        CHECK(aside_node.track == "aside");
+
+        CHECK(track_dom.apply_node_edit(0, aside_node));
+        CHECK(track_dom.raw_dom.at("nodes").at(0).get_string("track") == "aside");
+        draft.track_idx = 0;
+        draft.apply_to(aside_node);
+        CHECK(track_dom.apply_node_edit(0, aside_node));
+        CHECK(track_dom.raw_dom.at("nodes").at(0).get_string("track") == "primary");
+    }
+
+    // 0-based and 1-based reading_order display deduplication.
+    {
+        PageDomModel zero_based;
+        for (int k = 0; k < 6; ++k) {
+            TextNodeView n;
+            n.id = "z_" + std::to_string(k);
+            n.reading_order = k;
+            zero_based.nodes.push_back(n);
+        }
+        for (size_t k = 0; k < 6u; ++k) {
+            CHECK(display_reading_order(zero_based, k) == static_cast<int>(k + 1u));
+        }
+
+        PageDomModel one_based;
+        for (int k = 1; k <= 4; ++k) {
+            TextNodeView n;
+            n.id = "o_" + std::to_string(k);
+            n.reading_order = k;
+            one_based.nodes.push_back(n);
+        }
+        for (size_t k = 0; k < 4u; ++k) {
+            CHECK(display_reading_order(one_based, k) == static_cast<int>(k + 1u));
+        }
+
+        // Compact restoration labels for narrow 356px Narrative tables.
+        CHECK(short_restoration_label("structure_tensor_line") == "tensor_line");
+        CHECK(short_restoration_label("fft_halftone_lattice") == "fft_halftone");
+        CHECK(short_restoration_label("light_lettering_gradient") == "light_grad");
+        CHECK(short_restoration_label("cross_edition_fusion") == "cross_fusion");
+        CHECK(short_restoration_label("inverse_alpha_unmix") == "alpha_unmix");
+        CHECK(short_restoration_label("narrow_slit_pde") == "slit_pde");
+        CHECK(short_restoration_label("lama_masked") == "lama");
+    }
 }
 
 // ============================================================================
@@ -1277,10 +1353,13 @@ void test_studio_app_end_to_end() {
     app.init(ctx, nullptr, opts);
 
     CHECK(app.state().demo_mode);
+    CHECK(app.state().ui_lang == UiLang::Zh); // Default UI language is Chinese!
     CHECK(app.state().works.size() == 3u);
     CHECK(app.state().pages.size() == 4u);
     CHECK(app.state().active_dom.has_value());
     CHECK(app.state().active_dom->nodes.size() == 4u);
+    CHECK(app.state().active_dom->nodes[0].track == "primary");
+    CHECK(app.state().active_dom->nodes[2].track == "aside");
     CHECK(app.state().active_dom->metrics.unmasked_linf == 0);
     CHECK(app.inlay_panels().telemetry_error().empty());
 
@@ -1328,13 +1407,51 @@ void test_studio_app_end_to_end() {
     step_frame();
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Dialog, .label_contains = etch::str_lit("Command Palette")}));
 
-    // Verify fuzzy matching against registered command titles & demo works
-    CHECK(etch::fuzzy_match(etch::str_lit("psd"), etch::str_lit("Export Export Layered Photoshop (.psd)")).matched);
-    CHECK(etch::fuzzy_match(etch::str_lit("prism"), etch::str_lit("Work プリズム戦線 · Prism Frontline")).matched);
+    // Verify bilingual Command Palette search matches BOTH Chinese and English queries
+    {
+        auto has_cmd = [](const std::vector<StudioApp::PaletteEntry>& list, uint32_t cid) {
+            for (const auto& e : list) {
+                if (e.kind == 0u && e.cmd_id == cid) return true;
+            }
+            return false;
+        };
+        const auto zh_set = app.query_palette("设置");
+        const auto en_set = app.query_palette("settings");
+        CHECK(!zh_set.empty() && has_cmd(zh_set, etch::id("prismt.cmd.settings")));
+        CHECK(!en_set.empty() && has_cmd(en_set, etch::id("prismt.cmd.settings")));
+        CHECK(zh_set[0].title == zh_set[0].title_zh); // Zh active -> displays Chinese title
+
+        const auto zh_exp = app.query_palette("导");
+        const auto en_psd = app.query_palette("psd");
+        CHECK(has_cmd(zh_exp, etch::id("prismt.cmd.export_psd")));
+        CHECK(has_cmd(en_psd, etch::id("prismt.cmd.export_psd")));
+
+        const auto zh_lang = app.query_palette("语言");
+        const auto en_lang = app.query_palette("lang");
+        CHECK(has_cmd(zh_lang, etch::id("prismt.cmd.toggle_lang")));
+        CHECK(has_cmd(en_lang, etch::id("prismt.cmd.toggle_lang")));
+    }
 
     // Escape closes Command Palette cleanly
     step_frame(etch::Mod_None, SDLK_ESCAPE);
     CHECK(app.state().active_modal == ActiveModal::None);
+
+    // Ctrl+Shift+G toggles UI language live (Zh -> En -> Zh) and rebuilds InlayDoc & TSX telemetry cleanly
+    const uint32_t rev_zh = app.inlay_panels().narrative_revision();
+    step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_G);
+    CHECK(app.state().ui_lang == UiLang::En);
+    step_frame();
+    CHECK(app.inlay_panels().narrative_revision() != rev_zh);
+    CHECK(app.inlay_panels().telemetry_error().empty());
+    {
+        const auto en_set = app.query_palette("设置"); // Chinese query still works while in En UI!
+        CHECK(!en_set.empty());
+        CHECK(en_set[0].title == en_set[0].title_en); // En active -> displays English title
+    }
+    step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_G);
+    CHECK(app.state().ui_lang == UiLang::Zh);
+    step_frame();
+    CHECK(app.inlay_panels().telemetry_error().empty());
 
     // Ctrl+Shift+L toggles Midnight Ink dark theme and crossfades palette via Oklab
     const uint32_t light_canvas_rgba = app.palette().canvas.pack_rgba8();

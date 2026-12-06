@@ -128,7 +128,7 @@ struct TextNodeView {
     std::string id;
     int reading_order = 0;
     std::optional<int> panel_index;
-    std::string track = "dialogue";
+    std::string track = "primary";
     std::array<int, 4> bbox = {0, 0, 0, 0};
     std::string bubble_kind = "speech_oval";
     std::string fusion_mode = "standard";
@@ -363,6 +363,10 @@ struct TranslateBoxResult {
     std::string target_text;
     std::vector<std::string> target_segments;
 };
+
+// Returns a unique 1-based reading-order display number for node `idx`,
+// automatically offsetting 0-based engine DOMs (0,1,2,...) to 1,2,3,...
+int display_reading_order(const PageDomModel& dom, size_t idx) noexcept;
 
 // Pure boundary parsing functions (external JSON -> typed internal domain models).
 HealthInfo parse_health(const JsonValue& j);

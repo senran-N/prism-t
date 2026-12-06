@@ -25,6 +25,7 @@ void print_usage() {
         "  --headless <png>      Render headless PNG screenshot and exit\n"
         "  --width <px>          Viewport width (default: 1440)\n"
         "  --height <px>         Viewport height (default: 900)\n"
+        "  --lang <zh|en>        UI language: zh | en (default: zh)\n"
         "  --dark / --light      Initial theme (default: --light Sakuga Paper)\n"
         "  --view <mode>         Stage view mode: final | raw | split | diff\n"
         "  --tab <name>          Right inspector tab: bubble | narrative | telemetry\n"
@@ -100,6 +101,18 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             opts.dark_mode = true;
         } else if (arg == "--light") {
             opts.dark_mode = false;
+        } else if (arg == "--lang") {
+            const char* v = next_val("--lang");
+            if (!v) return false;
+            const std::string_view sv(v);
+            if (sv == "zh" || sv == "zh-CN" || sv == "zh-cn" || sv == "cn") {
+                opts.ui_lang = prismt::UiLang::Zh;
+            } else if (sv == "en" || sv == "en-US" || sv == "en-us") {
+                opts.ui_lang = prismt::UiLang::En;
+            } else {
+                std::fprintf(stderr, "Unknown --lang '%s' (expected zh|en)\n", v);
+                return false;
+            }
         } else if (arg == "--view") {
             const char* v = next_val("--view");
             if (!v) return false;

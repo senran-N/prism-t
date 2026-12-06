@@ -296,7 +296,7 @@ TextNodeView parse_text_node(const JsonValue& j) {
     if (const JsonValue* pi = j.find("panel_index"); pi && pi->is_number()) {
         n.panel_index = pi->as_int();
     }
-    n.track = j.get_string("track", "dialogue");
+    n.track = j.get_string("track", "primary");
     n.bbox = parse_int4(j.at("bbox"), {0, 0, 0, 0});
     n.bubble_kind = j.get_string("bubble_kind");
     n.fusion_mode = j.get_string("fusion_mode");
@@ -473,7 +473,7 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
     if (added.reading_order <= 0) {
         added.reading_order = static_cast<int>(nodes.size());
     }
-    if (added.track.empty()) added.track = "dialogue";
+    if (added.track.empty()) added.track = "primary";
     if (added.bubble_kind.empty()) added.bubble_kind = "speech_oval";
     if (added.fusion_mode.empty()) added.fusion_mode = "standard";
 
@@ -554,6 +554,25 @@ JsonValue PageDomModel::build_rerender_payload(const std::string& target_lang_ov
     payload.set("target_lang", lang);
     payload.set("mark_reviewed", mark_reviewed);
     return payload;
+}
+
+int display_reading_order(const PageDomModel& dom, size_t idx) noexcept {
+    if (idx >= dom.nodes.size()) {
+        return static_cast<int>(idx + 1u);
+    }
+    bool has_zero = false;
+    for (const auto& n : dom.nodes) {
+        if (n.reading_order == 0) {
+            has_zero = true;
+            break;
+        }
+    }
+    if (has_zero) {
+        return dom.nodes[idx].reading_order + 1;
+    }
+    return dom.nodes[idx].reading_order > 0
+        ? dom.nodes[idx].reading_order
+        : static_cast<int>(idx + 1u);
 }
 
 WorkPersonas parse_personas(const JsonValue& j) {

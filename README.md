@@ -81,7 +81,7 @@ cmake --build desktop/build
 .\start-studio.bat
 ```
 
-> Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。也可在 PowerShell 中运行 `.\scripts\start-studio.ps1`，或直接运行 `desktop/build/prismt-desktop.exe`（支持 `--demo`、`--server`、`--token`、`--headless <png>`、`--dark`/`--light`、`--autostart`）。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于 `data/admin.key`。
+> Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。也可在 PowerShell 中运行 `.\scripts\start-studio.ps1`，或直接运行 `desktop/build/prismt-desktop.exe`（默认中文界面，支持 `--lang zh|en`、`--demo`、`--server`、`--token`、`--headless <png>`、`--dark`/`--light`、`--autostart`，运行中可点击 `中/EN` 或按 `Ctrl+Shift+G` 实时切换中英界面）。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于 `data/admin.key`。
 
 ### 常用命令行操作
 
