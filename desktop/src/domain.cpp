@@ -173,7 +173,19 @@ SourcePageAsset parse_source_page_asset(const JsonValue& j) {
     return p;
 }
 
-} // namespace
+void invalidate_stale_target_segments(JsonValue& node_json, TextNodeView& target) {
+    target.target_segments.clear();
+    node_json.set("target_segments", JsonValue::array());
+}
+
+bool has_zero_reading_order(const std::vector<TextNodeView>& nodes) noexcept {
+    for (const auto& n : nodes) {
+        if (n.reading_order == 0) return true;
+    }
+    return false;
+}
+
+}
 
 HealthInfo parse_health(const JsonValue& j) {
     HealthInfo h;
@@ -296,7 +308,7 @@ TextNodeView parse_text_node(const JsonValue& j) {
     if (const JsonValue* pi = j.find("panel_index"); pi && pi->is_number()) {
         n.panel_index = pi->as_int();
     }
-    n.track = j.get_string("track", "primary");
+    n.track = parse_text_track(j.get_string("track", "primary"));
     n.bbox = parse_int4(j.at("bbox"), {0, 0, 0, 0});
     n.bubble_kind = j.get_string("bubble_kind");
     n.fusion_mode = j.get_string("fusion_mode");
@@ -347,6 +359,9 @@ PageDomModel PageDomModel::parse_from_page_dom_response(const JsonValue& resp) {
         model.nodes.reserve(nodes_arr.size());
         for (const auto& item : nodes_arr.as_array()) {
             model.nodes.push_back(parse_text_node(item));
+            if (model.nodes.back().reading_order == 0) {
+                model.zero_based_reading_order = true;
+            }
         }
     }
     if (model.metrics.total_nodes == 0 && !model.nodes.empty()) {
@@ -376,7 +391,7 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
             nj.erase("panel_index");
         }
     }
-    if (next.track != prev.track) nj.set("track", next.track);
+    if (next.track != prev.track) nj.set("track", text_track_wire_name(next.track));
     if (next.bbox != prev.bbox) nj.set("bbox", make_int4(next.bbox));
     if (next.bubble_kind != prev.bubble_kind) nj.set("bubble_kind", next.bubble_kind);
     if (next.fusion_mode != prev.fusion_mode) nj.set("fusion_mode", next.fusion_mode);
@@ -388,12 +403,11 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
     if (next.target_text != prev.target_text) {
         nj.set("target_text", next.target_text);
         if (next.target_segments == prev.target_segments) {
-            // Clear stale line segments so the typesetter re-wraps the newly edited target_text.
-            next.target_segments.clear();
-            nj.set("target_segments", JsonValue::array());
+            invalidate_stale_target_segments(nj, next);
+        } else {
+            nj.set("target_segments", make_string_list(next.target_segments));
         }
-    }
-    if (next.target_segments != prev.target_segments) {
+    } else if (next.target_segments != prev.target_segments) {
         nj.set("target_segments", make_string_list(next.target_segments));
     }
     if (next.ruby_pairs != prev.ruby_pairs) {
@@ -451,11 +465,14 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
         uj->set("needs_review", next.uncertainty.needs_review);
     }
 
-    // Preserve cached patch presence flags from raw_dom untouched.
     next.has_clean_z0 = prev.has_clean_z0;
     next.has_z2_mask = prev.has_z2_mask;
     next.has_rendered_z1 = prev.has_rendered_z1;
+    const bool reading_order_changed = (next.reading_order != prev.reading_order);
     nodes[idx] = std::move(next);
+    if (reading_order_changed) {
+        zero_based_reading_order = has_zero_reading_order(nodes);
+    }
 
     int review_cnt = 0;
     for (const auto& item : nodes) {
@@ -473,7 +490,6 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
     if (added.reading_order <= 0) {
         added.reading_order = static_cast<int>(nodes.size());
     }
-    if (added.track.empty()) added.track = "primary";
     if (added.bubble_kind.empty()) added.bubble_kind = "speech_oval";
     if (added.fusion_mode.empty()) added.fusion_mode = "standard";
 
@@ -483,7 +499,7 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
     }
     nj.set("id", added.id);
     nj.set("reading_order", added.reading_order);
-    nj.set("track", added.track);
+    nj.set("track", text_track_wire_name(added.track));
     nj.set("bbox", make_int4(added.bbox));
     nj.set("bubble_kind", added.bubble_kind);
     nj.set("fusion_mode", added.fusion_mode);
@@ -521,6 +537,9 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
     }
     arr->push_back(std::move(nj));
     nodes.push_back(std::move(added));
+    if (nodes.back().reading_order == 0) {
+        zero_based_reading_order = true;
+    }
     metrics.total_nodes = static_cast<int>(nodes.size());
     if (nodes.back().uncertainty.needs_review) {
         ++metrics.needs_review_nodes;
@@ -535,6 +554,7 @@ bool PageDomModel::delete_node(size_t idx) {
     }
     arr->as_array().erase(arr->as_array().begin() + static_cast<std::ptrdiff_t>(idx));
     nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(idx));
+    zero_based_reading_order = has_zero_reading_order(nodes);
 
     metrics.total_nodes = static_cast<int>(nodes.size());
     int review_cnt = 0;
@@ -560,14 +580,7 @@ int display_reading_order(const PageDomModel& dom, size_t idx) noexcept {
     if (idx >= dom.nodes.size()) {
         return static_cast<int>(idx + 1u);
     }
-    bool has_zero = false;
-    for (const auto& n : dom.nodes) {
-        if (n.reading_order == 0) {
-            has_zero = true;
-            break;
-        }
-    }
-    if (has_zero) {
+    if (dom.zero_based_reading_order) {
         return dom.nodes[idx].reading_order + 1;
     }
     return dom.nodes[idx].reading_order > 0
@@ -666,7 +679,7 @@ void parse_sources_response(const JsonValue& j,
 SourceBrowseResult parse_source_browse_result(const JsonValue& j) {
     SourceBrowseResult r;
     if (!j.is_object()) return r;
-    r.kind = j.get_string("kind");
+    r.kind = parse_source_browse_kind(j.get_string("kind"));
     r.title = j.get_string("title");
     r.source_kind = j.get_string("source_kind");
     r.archive_url = j.get_string("archive_url");
@@ -927,4 +940,4 @@ JsonValue serialize_comic_source(const ComicSource& src) {
     return j;
 }
 
-} // namespace prismt
+}

@@ -151,11 +151,7 @@ etch::TextInputDesc styled_input_desc(
     return d;
 }
 
-} // namespace
-
-// ============================================================================
-// Left Dock (Works / Pages / Sources)
-// ============================================================================
+}
 
 void StudioApp::render_left_dock_() {
     const uint32_t kLeftDockId = etch::id("prismt_left_dock");
@@ -175,7 +171,6 @@ void StudioApp::render_left_dock_() {
         .has_label = true,
     });
 
-    // Top gliding pill tab bar
     const UiLang lang = state_.ui_lang;
     etch::begin_box({
         .axis = etch::Axis::Row,
@@ -214,7 +209,6 @@ void StudioApp::render_left_dock_() {
 
 void StudioApp::render_works_tab_() {
     const UiLang lang = state_.ui_lang;
-    // Filter + Import action header
     etch::begin_box({
         .axis = etch::Axis::Col,
         .width = etch::Sizing::grow(),
@@ -251,7 +245,6 @@ void StudioApp::render_works_tab_() {
     etch::end_box();
     etch::end_box();
 
-    // Scrollable work cards
     etch::begin_box({
         .id = etch::id("prismt_works_scroll"),
         .axis = etch::Axis::Col,
@@ -295,7 +288,6 @@ void StudioApp::render_works_tab_() {
         }
         etch::begin_box(card);
 
-        // Sakuga magenta left stripe on active work card
         etch::box({
             .width = etch::Sizing::fixed(3.5f),
             .height = etch::Sizing::fixed(36.0f),
@@ -310,7 +302,6 @@ void StudioApp::render_works_tab_() {
             .shrink_width = true,
         });
 
-        // Inline rename input OR bold work title
         if (state_.work_rename.work_id == w.id) {
             const uint32_t ren_id = etch::id("prismt_work_rename_input");
             if (state_.work_rename.focus_next) {
@@ -343,7 +334,6 @@ void StudioApp::render_works_tab_() {
             });
         }
 
-        // Metadata badges row (pages, chapters, review count)
         etch::begin_box({
             .axis = etch::Axis::Row,
             .width = etch::Sizing::grow(),
@@ -382,7 +372,6 @@ void StudioApp::render_works_tab_() {
         etch::end_box();
         etch::end_box();
 
-        // Quick Rename / Delete buttons on hover or active
         if (hov || active) {
             etch::begin_box({.axis = etch::Axis::Col, .gap = 2.0f});
             if (mini_icon_btn(etch::id_index(etch::id("prismt_wk_ren"), static_cast<uint32_t>(w.id)),
@@ -407,7 +396,7 @@ void StudioApp::render_works_tab_() {
         etch::end_box();
 
         if (etch::clicked(card_id) && state_.work_rename.work_id != w.id) {
-            select_work_(w.id, /*auto_load_first_page=*/true);
+            select_work_(w.id, true);
             state_.left_tab = LeftDockTab::Pages;
         }
     }
@@ -434,7 +423,6 @@ void StudioApp::render_works_tab_() {
 
 void StudioApp::render_pages_tab_() {
     const UiLang lang = state_.ui_lang;
-    // Filter header: All / Review chips
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -479,7 +467,6 @@ void StudioApp::render_pages_tab_() {
     });
     etch::end_box();
 
-    // Scrollable page list
     etch::begin_box({
         .id = etch::id("prismt_pages_scroll"),
         .axis = etch::Axis::Col,
@@ -523,7 +510,6 @@ void StudioApp::render_pages_tab_() {
         }
         etch::begin_box(card);
 
-        // Inked thumbnail (InlayImageLoader GPU texture if cached, else crisp manga page sheet)
         InlayImageResult thumb = {};
         const bool has_thumb = inlay_panels_.resolve_thumb("page:" + std::to_string(pg.id), &thumb) && thumb.texture != nullptr;
         etch::begin_box({
@@ -559,7 +545,6 @@ void StudioApp::render_pages_tab_() {
         }
         etch::end_box();
 
-        // Page filename, chapter, status & L_inf == 0 seal
         etch::begin_box({
             .axis = etch::Axis::Col,
             .width = etch::Sizing::grow(),
@@ -655,7 +640,6 @@ void StudioApp::render_sources_tab_() {
         .scroll_y = true,
     });
 
-    // Quick-probe source selector card
     etch::BoxDesc probe_card = {};
     probe_card.axis = etch::Axis::Col;
     probe_card.width = etch::Sizing::grow();
@@ -722,7 +706,6 @@ void StudioApp::render_sources_tab_() {
     etch::end_box();
     etch::end_box();
 
-    // Probe results: Comics or Chapters
     if (!sd.result.comics.empty()) {
         zed_section_header(tr(lang, "搜索结果", "SEARCH RESULTS"),
                            tr(lang, "点击查看章节", "CLICK FOR CHAPTERS"), palette_, fonts_, palette_.cyan);
@@ -810,7 +793,6 @@ void StudioApp::render_sources_tab_() {
         }
     }
 
-    // Saved Sources section
     zed_section_header(tr(lang, "已保存图源", "SAVED SOURCES"), to_etch_str(std::to_string(state_.sources.size())), palette_, fonts_, palette_.primary);
     for (const ComicSource& cs : state_.sources) {
         etch::begin_box({
@@ -847,7 +829,6 @@ void StudioApp::render_sources_tab_() {
         etch::end_box();
     }
 
-    // Add Source inline form
     if (compact_chip(etch::id("prismt_src_add_toggle"),
                      sd.show_add_source ? tr(lang, "收起添加表单", "Hide Add Source") : tr(lang, "添加图源", "Add Saved Source"),
                      icons_.plus, sd.show_add_source, palette_.primary, palette_, fonts_)) {
@@ -893,10 +874,6 @@ void StudioApp::render_sources_tab_() {
     etch::end_box();
 }
 
-// ============================================================================
-// Stage Toolbar (38px) & Welcome Stage
-// ============================================================================
-
 void StudioApp::render_stage_toolbar_() {
     const UiLang lang = state_.ui_lang;
     const uint32_t kBarId = etch::id("prismt_stage_toolbar");
@@ -928,7 +905,6 @@ void StudioApp::render_stage_toolbar_() {
         .has_label = true,
     });
 
-    // View mode gliding pill tabs
     const uint32_t kModeHero = etch::id("prismt_stage_mode_hero");
     if (comic_pill_tab(etch::id("prismt_vm_final"), kModeHero, tr(lang, "成图", "Final"), etch::kInvalidIcon,
                        state_.view_mode == StageViewMode::Final, palette_, fonts_)) {
@@ -957,7 +933,6 @@ void StudioApp::render_stage_toolbar_() {
 
     etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
 
-    // Overlay toggle chips (compact icon + optional label when wide)
     if (compact_chip(etch::id("prismt_ov_boxes"), wide ? tr(lang, "气泡框", "Boxes") : etch::Str{}, icons_.layout_grid,
                      state_.show_boxes, palette_.primary, palette_, fonts_, 24.0f,
                      tr_cstr(lang, "显示/隐藏气泡框 (B)", "Toggle Bubble Boxes (B)"))) {
@@ -981,7 +956,6 @@ void StudioApp::render_stage_toolbar_() {
 
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
 
-    // Zoom controls
     if (mini_icon_btn(etch::id("prismt_zm_out"), icons_.minus, palette_.ink, palette_, tr_cstr(lang, "缩小", "Zoom out"))) {
         canvas_.zoom_by(0.84f);
     }
@@ -997,7 +971,6 @@ void StudioApp::render_stage_toolbar_() {
 
     etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
 
-    // Page Stepper (< 1 / N >)
     if (mini_icon_btn(etch::id("prismt_pg_prev"), icons_.chevron_left, palette_.ink, palette_, tr_cstr(lang, "上一页 ([)", "Previous page ([)"))) {
         step_page_(-1);
     }
@@ -1023,7 +996,6 @@ void StudioApp::render_stage_toolbar_() {
 
     etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
 
-    // Stage quick actions: Retranslate, PSD, CBZ
     if (compact_chip(etch::id("prismt_act_retrans"), wide ? tr(lang, "重译本页", "Retranslate") : etch::Str{}, icons_.sparkles,
                      state_.busy_retranslate, palette_.impact, palette_, fonts_, 24.0f,
                      tr_cstr(lang, "使用 LLM 重新翻译当前页", "Retranslate active page with LLM"))) {
@@ -1117,10 +1089,6 @@ void StudioApp::render_welcome_stage_() {
     etch::end_box();
 }
 
-// ============================================================================
-// Right Inspector Dock (Bubble / Narrative / Telemetry)
-// ============================================================================
-
 void StudioApp::render_right_dock_() {
     const uint32_t kRightDockId = etch::id("prismt_right_dock");
     etch::begin_box({
@@ -1139,7 +1107,6 @@ void StudioApp::render_right_dock_() {
         .has_label = true,
     });
 
-    // Top gliding pill tab bar
     const UiLang lang = state_.ui_lang;
     etch::begin_box({
         .axis = etch::Axis::Row,
@@ -1214,7 +1181,6 @@ void StudioApp::render_bubble_tab_() {
         return;
     }
 
-    // Reading-order node selector chips
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true, .row_gap = 5.0f});
     for (size_t i = 0u; i < state_.active_dom->nodes.size(); ++i) {
         const TextNodeView& n = state_.active_dom->nodes[i];
@@ -1236,7 +1202,6 @@ void StudioApp::render_bubble_tab_() {
         return;
     }
 
-    // Node classification & restoration badges card
     etch::BoxDesc meta_card = {};
     meta_card.axis = etch::Axis::Col;
     meta_card.width = etch::Sizing::grow();
@@ -1275,7 +1240,6 @@ void StudioApp::render_bubble_tab_() {
         });
     }
 
-    // Source OCR box
     etch::text(tr(lang, "源文 OCR", "SOURCE OCR"), {
         .color = palette_.ink_muted,
         .font_size_px = 10.0f,
@@ -1303,7 +1267,6 @@ void StudioApp::render_bubble_tab_() {
     });
     etch::end_box();
 
-    // Target Translation Editor + SDF Budget Bar
     const int cur_chars = count_utf8_codepoints(state_.node_draft.target_text);
     const int budget_max = node->char_budget_max > 0 ? node->char_budget_max : 24;
     const float budget_frac = std::clamp(static_cast<float>(cur_chars) / static_cast<float>(budget_max), 0.0f, 1.0f);
@@ -1357,7 +1320,6 @@ void StudioApp::render_bubble_tab_() {
     });
     etch::end_box();
 
-    // Typography & Optical Styling Card
     etch::BoxDesc style_card = {};
     style_card.axis = etch::Axis::Col;
     style_card.width = etch::Sizing::grow();
@@ -1376,7 +1338,6 @@ void StudioApp::render_bubble_tab_() {
         .letter_spacing = 0.5f,
     });
 
-    // Orientation + Track row (strictly schema-aligned primary / aside)
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true});
     if (compact_chip(etch::id("prismt_ori_v"), tr(lang, "竖排", "Vertical"), etch::kInvalidIcon,
                      state_.node_draft.orientation_idx == 0, palette_.primary, palette_, fonts_)) {
@@ -1390,18 +1351,17 @@ void StudioApp::render_bubble_tab_() {
     }
     etch::box({.width = etch::Sizing::fixed(6.0f), .height = etch::Sizing::fixed(1.0f)});
     if (compact_chip(etch::id("prismt_trk_dlg"), tr(lang, "主轨", "Primary"), etch::kInvalidIcon,
-                     state_.node_draft.track_idx == 0, palette_.impact, palette_, fonts_)) {
-        state_.node_draft.track_idx = 0;
+                     state_.node_draft.track == TextTrack::Primary, palette_.impact, palette_, fonts_)) {
+        state_.node_draft.track = TextTrack::Primary;
         state_.node_draft.dirty = true;
     }
     if (compact_chip(etch::id("prismt_trk_asd"), tr(lang, "旁注", "Aside"), etch::kInvalidIcon,
-                     state_.node_draft.track_idx == 1, palette_.impact, palette_, fonts_)) {
-        state_.node_draft.track_idx = 1;
+                     state_.node_draft.track == TextTrack::Aside, palette_.impact, palette_, fonts_)) {
+        state_.node_draft.track = TextTrack::Aside;
         state_.node_draft.dirty = true;
     }
     etch::end_box();
 
-    // Font category chips
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true, .row_gap = 5.0f});
     for (size_t f = 0u; f < kFontCategories.size(); ++f) {
         if (compact_chip(etch::id_index(etch::id("prismt_fcat"), static_cast<uint32_t>(f)),
@@ -1413,7 +1373,6 @@ void StudioApp::render_bubble_tab_() {
     }
     etch::end_box();
 
-    // Outline width & blend alpha sliders
     if (etch::slider({
             .id = etch::id("prismt_sl_outline"),
             .label = tr(lang, "描边光晕", "Outline Halo"),
@@ -1447,7 +1406,6 @@ void StudioApp::render_bubble_tab_() {
         state_.node_draft.dirty = true;
     }
 
-    // Ink & Outline color preset swatches
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
     etch::text(tr(lang, "墨色", "Ink"), {.color = palette_.ink_muted, .font_size_px = 10.5f, .font_id = fonts_.mono});
     for (size_t c = 0u; c < kFgColorPresets.size(); ++c) {
@@ -1481,7 +1439,6 @@ void StudioApp::render_bubble_tab_() {
     etch::end_box();
     etch::end_box();
 
-    // Primary Commit & Action Buttons
     if (comic_button(etch::id("prismt_btn_commit_z1"),
                      state_.busy_rerender ? tr(lang, "正在重渲 Z1...", "Rendering Z1...") : tr(lang, "提交并重渲", "Commit & Re-Render"),
                      icons_.spark_vfx, ComicBtnStyle::Primary, palette_, fonts_, &fx_, state_.viewport,
@@ -1524,7 +1481,6 @@ void StudioApp::render_narrative_tab_() {
         .clip_children = true,
     });
 
-    // Quick-add controls bar for Glossary & Personas
     etch::begin_box({
         .axis = etch::Axis::Col,
         .width = etch::Sizing::grow(),
@@ -1623,7 +1579,6 @@ void StudioApp::render_narrative_tab_() {
         etch::end_box();
     }
 
-    // Compact glossary chip strip when terms exist
     if (!state_.personas.glossary.empty()) {
         etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 4.0f, .wrap = true, .row_gap = 4.0f});
         const size_t max_chips = std::min<size_t>(state_.personas.glossary.size(), 6u);
@@ -1636,7 +1591,6 @@ void StudioApp::render_narrative_tab_() {
     }
     etch::end_box();
 
-    // Rich scrollable InlayDoc Narrative Dossier (TeX Math + Mermaid Reading-Order DAG + Node Table)
     const uint32_t kDocHostId = etch::id("prismt_narrative_doc_host");
     const etch::Rect host_b = etch::element_bounds(kDocHostId);
     const float doc_w = (host_b.w > 100.0f) ? host_b.w : std::max(260.0f, state_.right_dock_width - 2.0f);
@@ -1667,7 +1621,6 @@ void StudioApp::render_telemetry_tab_() {
         .clip_children = true,
     });
 
-    // Header bar with F12 Inspector toggle
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -1696,7 +1649,6 @@ void StudioApp::render_telemetry_tab_() {
     }
     etch::end_box();
 
-    // QuickJS-NG TSX InlaySurface + Zero-Copy Native `<Slot name="gpu-bars" />`
     const uint32_t kTelHostId = etch::id("prismt_telemetry_surface_host");
     const etch::Rect host_b = etch::element_bounds(kTelHostId);
     const float sw = (host_b.w > 100.0f) ? host_b.w : std::max(260.0f, state_.right_dock_width - 2.0f);
@@ -1717,10 +1669,6 @@ void StudioApp::render_telemetry_tab_() {
     etch::end_box();
 }
 
-// ============================================================================
-// Collapsible Bottom Job Monitor & Live SSE Drawer
-// ============================================================================
-
 void StudioApp::render_jobs_drawer_() {
     const UiLang lang = state_.ui_lang;
     const uint32_t kDrawerId = etch::id("prismt_jobs_drawer");
@@ -1740,7 +1688,6 @@ void StudioApp::render_jobs_drawer_() {
         .has_label = true,
     });
 
-    // Drawer header strip (30px)
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -1810,7 +1757,6 @@ void StudioApp::render_jobs_drawer_() {
     }
     etch::end_box();
 
-    // Active progress bar + per-page stage pills strip
     if (shown_job) {
         etch::begin_box({
             .axis = etch::Axis::Col,
@@ -1854,7 +1800,6 @@ void StudioApp::render_jobs_drawer_() {
         etch::end_box();
     }
 
-    // Bottom split: Left recent jobs summary + Right scrollable SSE log feed
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -1862,7 +1807,6 @@ void StudioApp::render_jobs_drawer_() {
         .clip_children = true,
     });
 
-    // Recent jobs column
     etch::begin_box({
         .id = etch::id("prismt_recent_jobs_list"),
         .axis = etch::Axis::Col,
@@ -1920,7 +1864,6 @@ void StudioApp::render_jobs_drawer_() {
     }
     etch::end_box();
 
-    // Live color-coded SSE Log Feed
     etch::begin_box({
         .id = etch::id("prismt_sse_log_feed"),
         .axis = etch::Axis::Col,
@@ -1987,4 +1930,4 @@ void StudioApp::render_jobs_drawer_() {
     etch::end_box();
 }
 
-} // namespace prismt
+}

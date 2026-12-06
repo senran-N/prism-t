@@ -56,7 +56,6 @@ struct StudioFonts {
 StudioFonts init_studio_fonts(etch::Context* ctx) noexcept;
 
 struct StudioIcons {
-    // Custom Prism-T Sakuga vector icons
     uint16_t prism_logo = etch::kInvalidIcon;
     uint16_t manga_page = etch::kInvalidIcon;
     uint16_t slash_split = etch::kInvalidIcon;
@@ -66,7 +65,6 @@ struct StudioIcons {
     uint16_t layers_z = etch::kInvalidIcon;
     uint16_t flow_dag = etch::kInvalidIcon;
 
-    // Built-in Etch Lucide icons
     uint16_t search = etch::kInvalidIcon;
     uint16_t plus = etch::kInvalidIcon;
     uint16_t minus = etch::kInvalidIcon;
@@ -113,8 +111,7 @@ struct StudioIcons {
 
 StudioIcons init_studio_icons(etch::Context* ctx) noexcept;
 
-// Precompiled HLSL ShaderSurface descriptors (DXIL + SPIR-V, plus MSL on Apple).
 etch::ShaderSurfaceCreateDesc sakuga_stage_shader_desc(bool continuous_time = false, float max_fps = 60.0f) noexcept;
 etch::ShaderSurfaceCreateDesc sakuga_fx_shader_desc(bool continuous_time = false, float max_fps = 60.0f) noexcept;
 
-} // namespace prismt
+}

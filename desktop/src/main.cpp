@@ -167,61 +167,98 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
     return true;
 }
 
+struct ContextGuard {
+    etch::Context* ctx = nullptr;
+    SDL_Window* window = nullptr;
+    bool quit_sdl = false;
+
+    ContextGuard() = default;
+    ~ContextGuard() noexcept {
+        if (ctx) {
+            if (window) {
+                etch::release_window(ctx, window);
+            }
+            etch::destroy_context(ctx);
+            etch::set_current_context(nullptr);
+        }
+        if (window) {
+            SDL_DestroyWindow(window);
+        }
+        if (quit_sdl) {
+            SDL_Quit();
+        }
+    }
+
+    ContextGuard(const ContextGuard&) = delete;
+    ContextGuard& operator=(const ContextGuard&) = delete;
+};
+
+struct RefreshCallbackGuard {
+    etch::Context* ctx = nullptr;
+
+    explicit RefreshCallbackGuard(etch::Context* c) noexcept : ctx(c) {}
+    ~RefreshCallbackGuard() noexcept {
+        if (ctx) {
+            etch::set_window_refresh_callback(ctx, nullptr, nullptr);
+        }
+    }
+
+    RefreshCallbackGuard(const RefreshCallbackGuard&) = delete;
+    RefreshCallbackGuard& operator=(const RefreshCallbackGuard&) = delete;
+};
+
 int run_headless_mode(const prismt::LaunchOptions& opts) {
-    etch::Context* ctx = etch::create_context({
+    ContextGuard guard;
+    guard.ctx = etch::create_context({
         .max_prims_per_frame = 4096u,
         .headless = true,
         .gpu_driver = opts.gpu_driver.empty() ? nullptr : opts.gpu_driver.c_str(),
         .respect_reduced_motion = false,
     });
-    if (!ctx) {
+    if (!guard.ctx) {
         std::fprintf(stderr, "Failed to create headless Etch GPU context.\n");
         return 1;
     }
 
     prismt::StudioApp app;
-    app.init(ctx, nullptr, opts);
+    app.init(guard.ctx, nullptr, opts);
 
     const float dt = 1.0f / 60.0f;
     const etch::Vec2 vp{static_cast<float>(opts.width), static_cast<float>(opts.height)};
 
-    // When connected to a live server without --demo, briefly pump events so bootstrap & first page land.
     if (!opts.demo_mode) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
         while (std::chrono::steady_clock::now() < deadline && !app.state().active_dom.has_value()) {
-            etch::begin_frame(ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
+            etch::begin_frame(guard.ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
             app.tick_and_render(dt, vp);
-            etch::end_frame(ctx);
+            etch::end_frame(guard.ctx);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
 
-    // Settle layout bounds, split dimensions, hero pill tabs, and modal presence springs.
     for (int f = 0; f < 24; ++f) {
-        etch::begin_frame(ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
+        etch::begin_frame(guard.ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
         app.tick_and_render(dt, vp);
-        etch::end_frame(ctx);
+        etch::end_frame(guard.ctx);
     }
 
-    // Optional peak Sakuga anime impact burst frame capture!
     if (opts.trigger_burst) {
         app.trigger_demo_burst("ドン!");
         for (int f = 0; f < 8; ++f) {
-            etch::begin_frame(ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
+            etch::begin_frame(guard.ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
             app.tick_and_render(dt, vp);
-            etch::end_frame(ctx);
+            etch::end_frame(guard.ctx);
         }
     }
 
-    // Ensure parent directory exists for output PNG.
     std::error_code ec;
     const std::filesystem::path out_p(opts.headless_png);
     if (out_p.has_parent_path()) {
         std::filesystem::create_directories(out_p.parent_path(), ec);
     }
 
-    const bool ok = etch::render_headless_png(ctx, opts.width, opts.height, opts.headless_png.c_str(), app.palette().canvas);
-    const etch::FrameStats st = etch::frame_stats(ctx);
+    const bool ok = etch::render_headless_png(guard.ctx, opts.width, opts.height, opts.headless_png.c_str(), app.palette().canvas);
+    const etch::FrameStats st = etch::frame_stats(guard.ctx);
     if (ok) {
         std::printf("Headless PNG saved: %s (%ux%u, %u DC, %u prims)\n",
                     opts.headless_png.c_str(), opts.width, opts.height, st.draw_call_count, st.prim_count);
@@ -229,10 +266,6 @@ int run_headless_mode(const prismt::LaunchOptions& opts) {
         std::fprintf(stderr, "Failed to render headless PNG: %s\n", opts.headless_png.c_str());
     }
 
-    // Mandatory shutdown order: destroy Inlay panels & bridge BEFORE destroying Etch context!
-    app.shutdown();
-    etch::destroy_context(ctx);
-    etch::set_current_context(nullptr);
     return ok ? 0 : 1;
 }
 
@@ -262,41 +295,40 @@ void render_one_window_frame(WindowRunner* r, float dt) noexcept {
     r->rendering = false;
 }
 
-void on_window_refresh(etch::Context* /*ctx*/, SDL_Window* win, float dt_seconds, void* userdata) noexcept {
+void on_window_refresh(etch::Context*, SDL_Window* win, float dt_seconds, void* userdata) noexcept {
     auto* r = static_cast<WindowRunner*>(userdata);
     if (!r || win != r->window) return;
     render_one_window_frame(r, dt_seconds);
 }
 
 int run_windowed_mode(const prismt::LaunchOptions& opts) {
+    ContextGuard guard;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    guard.quit_sdl = true;
 
     const Uint64 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    SDL_Window* window = etch::create_desktop_window(
+    guard.window = etch::create_desktop_window(
         "Prism-T Studio",
         static_cast<float>(opts.width),
         static_cast<float>(opts.height),
         win_flags);
-    if (!window) {
+    if (!guard.window) {
         std::fprintf(stderr, "Failed to create desktop window: %s\n", SDL_GetError());
-        SDL_Quit();
         return 1;
     }
-    etch::set_desktop_window_min_size(window, 1024.0f, 640.0f);
+    etch::set_desktop_window_min_size(guard.window, 1024.0f, 640.0f);
 
-    etch::Context* ctx = etch::create_context({
-        .window = window,
+    guard.ctx = etch::create_context({
+        .window = guard.window,
         .max_prims_per_frame = 4096u,
         .gpu_driver = opts.gpu_driver.empty() ? nullptr : opts.gpu_driver.c_str(),
         .respect_reduced_motion = true,
     });
-    if (!ctx) {
+    if (!guard.ctx) {
         std::fprintf(stderr, "Failed to create Etch GPU context.\n");
-        SDL_DestroyWindow(window);
-        SDL_Quit();
         return 1;
     }
 
@@ -305,19 +337,19 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
         .resizable = true,
         .border_thickness = 6.0f,
         .corner_size = 12.0f,
-    }, window);
+    }, guard.window);
 
     prismt::StudioApp app;
-    app.init(ctx, window, opts);
+    app.init(guard.ctx, guard.window, opts);
 
     if (opts.trigger_burst) {
         app.trigger_demo_burst("起動!");
     }
 
-    WindowRunner runner{ctx, window, &app, false};
-    etch::set_window_refresh_callback(ctx, &on_window_refresh, &runner);
+    WindowRunner runner{guard.ctx, guard.window, &app, false};
+    RefreshCallbackGuard refresh_guard{guard.ctx};
+    etch::set_window_refresh_callback(guard.ctx, &on_window_refresh, &runner);
 
-    // Initial paint
     render_one_window_frame(&runner, 0.0f);
 
     Uint64 prev_ns = SDL_GetTicksNS();
@@ -325,9 +357,9 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
     while (running && !app.should_quit()) {
         SDL_Event ev;
         const int32_t wait_ms = app.next_wait_timeout_ms();
-        if (etch::wait_events(ctx, &ev, wait_ms)) {
+        if (etch::wait_events(guard.ctx, &ev, wait_ms)) {
             do {
-                etch::process_event(ctx, ev);
+                etch::process_event(guard.ctx, ev);
                 if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                     running = false;
                 }
@@ -343,18 +375,10 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
         render_one_window_frame(&runner, dt);
     }
 
-    // Strict shutdown order: unbind/destroy Inlay panels & bridge BEFORE destroying Etch context!
-    etch::set_window_refresh_callback(ctx, nullptr, nullptr);
-    app.shutdown();
-    etch::release_window(ctx, window);
-    etch::destroy_context(ctx);
-    etch::set_current_context(nullptr);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
     return 0;
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
     prismt::LaunchOptions opts;

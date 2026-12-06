@@ -99,4 +99,4 @@ struct JsonParseResult {
 
 JsonParseResult parse_json(std::string_view input);
 
-} // namespace prismt
+}

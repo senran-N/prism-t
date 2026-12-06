@@ -39,10 +39,6 @@ uint32_t clamp_surface_dim(float logical_px, uint32_t min_px, uint32_t max_px) n
     return std::clamp(px, min_px, max_px);
 }
 
-// ============================================================================
-// Procedural Manga Page Rasterizer (Zero External Assets, Bit-Exact L_inf==0)
-// ============================================================================
-
 struct CanvasBuffer {
     uint32_t w = 0u;
     uint32_t h = 0u;
@@ -158,7 +154,6 @@ struct CanvasBuffer {
         }
     }
 
-    // Stylized vertical brush-stroke columns (for Raw original Japanese bubble lettering).
     void draw_raw_vertical_script(int bx, int by, int bw, int bh, int cols, uint32_t seed) noexcept {
         uint32_t s = seed;
         auto rnd = [&]() noexcept -> float {
@@ -173,7 +168,6 @@ struct CanvasBuffer {
                 const float gy = static_cast<float>(by + 20 + g * 21);
                 if (gy + 12.0f > static_cast<float>(by + bh - 12)) break;
                 const float gw = 7.0f + rnd() * 5.0f;
-                // Distinct crisp Japanese-style compound glyph strokes (horizontal + vertical + hook).
                 draw_thick_line(cx - gw * 0.5f, gy - 4.0f, cx + gw * 0.5f, gy - 3.0f, 1.6f, 24, 21, 56);
                 draw_thick_line(cx + (rnd() - 0.5f) * 3.0f, gy - 7.0f, cx - (rnd() - 0.5f) * 3.0f, gy + 7.0f, 1.8f, 24, 21, 56);
                 if (rnd() > 0.35f) {
@@ -186,7 +180,6 @@ struct CanvasBuffer {
         }
     }
 
-    // Crisp clean localized typeset rows (for Composite localized bubble lettering).
     void draw_localized_typeset(int bx, int by, int bw, int bh, int rows, uint8_t r, uint8_t g, uint8_t b, uint32_t seed) noexcept {
         uint32_t s = seed;
         auto rnd = [&]() noexcept -> float {
@@ -201,7 +194,6 @@ struct CanvasBuffer {
             const float sx = static_cast<float>(bx) + (static_cast<float>(bw) - total_w) * 0.5f;
             for (int ch = 0; ch < chars; ++ch) {
                 const float gx = sx + static_cast<float>(ch) * 14.0f + 7.0f;
-                // Crisp square-grid CJK typeset glyph strokes.
                 draw_thick_line(gx - 4.5f, cy - 4.5f, gx + 4.5f, cy - 4.5f, 1.4f, r, g, b);
                 draw_thick_line(gx - 4.0f, cy + 4.0f, gx + 4.0f, cy + 4.0f, 1.3f, r, g, b);
                 draw_thick_line(gx, cy - 5.0f, gx, cy + 5.0f, 1.5f, r, g, b);
@@ -222,7 +214,6 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
     raw.w = kW; raw.h = kH;
     raw.rgba.assign(static_cast<size_t>(kW) * kH * 4u, 255u);
 
-    // 1. Crisp off-white manga paper stock (#FAF9FD)
     for (uint32_t y = 0u; y < kH; ++y) {
         for (uint32_t x = 0u; x < kW; ++x) {
             const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
@@ -234,19 +225,15 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
         }
     }
 
-    // Corner comic crop marks in page margin.
     raw.fill_rect(14, 24, 16, 2, 140, 134, 185);
     raw.fill_rect(24, 14, 2, 16, 140, 134, 185);
     raw.fill_rect(kW - 30, 24, 16, 2, 140, 134, 185);
     raw.fill_rect(kW - 26, 14, 2, 16, 140, 134, 185);
 
-    // 2. Panel 1: Wide dramatic skyline establishing panel (38, 38, 692, 326)
     raw.fill_rect(38, 38, 692, 326, 243, 241, 252);
     raw.fill_screentone_rect(42, 42, 684, 210, 8.0f, 0.78f, 0.14f, 42, 37, 94, 0.85f);
-    // Crescent moon + glow
     raw.fill_ellipse(164.0f, 128.0f, 42.0f, 42.0f, 255, 254, 255, 2.5f, 29, 26, 74);
     raw.fill_ellipse(180.0f, 118.0f, 34.0f, 34.0f, 68, 62, 126, 0.0f, 0, 0, 0);
-    // City skyline silhouette along bottom of Panel 1
     const int bldgs[][3] = {
         {42, 236, 56}, {102, 214, 48}, {154, 252, 62}, {220, 198, 52},
         {276, 232, 74}, {354, 184, 44}, {404, 224, 68}, {476, 248, 80},
@@ -254,7 +241,6 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
     };
     for (const auto& b : bldgs) {
         raw.fill_rect(b[0], b[1], b[2], 362 - b[1], 29, 26, 74);
-        // Lit windows
         for (int wy = b[1] + 12; wy < 350; wy += 16) {
             for (int wx = b[0] + 8; wx < b[0] + b[2] - 10; wx += 14) {
                 if (((wx + wy) % 3) != 0) {
@@ -265,9 +251,7 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
     }
     raw.stroke_rect(38, 38, 692, 326, 4, 29, 26, 74);
 
-    // 3. Panel 2: Middle-left high-energy action slash panel (38, 382, 336, 336)
     raw.fill_rect(38, 382, 336, 336, 252, 251, 255);
-    // Radial action speedlines (shuchusen) around center (226, 562)
     for (int k = 0; k < 44; ++k) {
         const float ang = static_cast<float>(k) * (6.2831853f / 44.0f);
         const float r0 = 76.0f + static_cast<float>((k * 17) % 38);
@@ -278,26 +262,21 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
         const float ey = clampf(562.0f + std::sin(ang) * r1, 386.0f, 714.0f);
         raw.draw_thick_line(sx, sy, ex, ey, (k % 3 == 0) ? 1.8f : 0.9f, 29, 26, 74, 0.85f);
     }
-    // Dynamic dark silhouette + katana energy arc
     raw.fill_ellipse(246.0f, 622.0f, 66.0f, 84.0f, 29, 26, 74, 0.0f, 0, 0, 0);
     raw.draw_thick_line(72.0f, 684.0f, 352.0f, 452.0f, 7.5f, 29, 26, 74, 0.95f);
     raw.draw_thick_line(78.0f, 680.0f, 348.0f, 456.0f, 3.2f, 255, 255, 255, 0.95f);
     raw.stroke_rect(38, 382, 336, 336, 4, 29, 26, 74);
 
-    // 4. Panel 3: Middle-right character close-up panel (392, 382, 338, 336)
     raw.fill_rect(392, 382, 338, 336, 245, 243, 253);
     raw.fill_screentone_rect(396, 386, 330, 328, 10.0f, 0.25f, 0.52f, 60, 54, 120, 0.55f);
-    // Stylized anime profile & flowing scarf silhouette
     raw.fill_ellipse(506.0f, 588.0f, 74.0f, 118.0f, 29, 26, 74, 2.5f, 255, 255, 255);
     raw.fill_ellipse(498.0f, 548.0f, 46.0f, 56.0f, 248, 246, 254, 2.5f, 29, 26, 74);
-    // Expressive sharp anime eyes
     raw.fill_rect(472, 544, 18, 6, 29, 26, 74);
     raw.fill_rect(504, 544, 18, 6, 29, 26, 74);
     raw.fill_rect(478, 546, 5, 4, 0, 180, 216);
     raw.fill_rect(510, 546, 5, 4, 0, 180, 216);
     raw.stroke_rect(392, 382, 338, 336, 4, 29, 26, 74);
 
-    // 5. Panel 4: Bottom climactic wide panel (38, 736, 692, 306)
     raw.fill_rect(38, 736, 692, 306, 242, 240, 252);
     raw.fill_screentone_rect(42, 740, 684, 298, 7.0f, 0.62f, 0.22f, 45, 40, 98, 0.72f);
     for (int k = 0; k < 28; ++k) {
@@ -307,14 +286,10 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
     }
     raw.stroke_rect(38, 736, 692, 306, 4, 29, 26, 74);
 
-    // 6. Clean Speech Bubble Containers (shared bit-exact shells across Raw & Comp!)
-    // Node 0: Speech Oval in Panel 1 -> bbox [508, 62, 194, 152]
     raw.fill_ellipse(605.0f, 138.0f, 92.0f, 70.0f, 255, 255, 255, 3.5f, 29, 26, 74);
-    // Bubble tail
     raw.draw_thick_line(534.0f, 188.0f, 502.0f, 222.0f, 2.8f, 29, 26, 74);
     raw.draw_thick_line(554.0f, 198.0f, 504.0f, 222.0f, 2.8f, 29, 26, 74);
 
-    // Node 1: Spiky Shout Bubble in Panel 2 -> bbox [58, 404, 188, 134]
     raw.fill_ellipse(152.0f, 471.0f, 86.0f, 58.0f, 255, 255, 255, 3.8f, 29, 26, 74);
     for (int s = 0; s < 12; ++s) {
         const float a = static_cast<float>(s) * (6.2831853f / 12.0f);
@@ -324,20 +299,15 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
             2.0f, 29, 26, 74);
     }
 
-    // Node 2: Vertical Narration Box in Panel 3 -> bbox [554, 406, 156, 186]
     raw.fill_rect(554, 406, 156, 186, 255, 255, 255);
     raw.stroke_rect(554, 406, 156, 186, 3, 29, 26, 74);
     raw.stroke_rect(560, 412, 144, 174, 1, 140, 134, 196);
 
-    // Snapshot clean Z0 page into `comp` BEFORE drawing raw vs localized text!
-    // Every single non-text pixel outside the 4 text regions is now guaranteed bit-exact (L_inf == 0)!
     comp = raw;
 
-    // 7. Draw Raw original Japanese-style vertical text & diagonal katakana SFX onto `raw`
     raw.draw_raw_vertical_script(526, 78, 158, 120, 4, 0x11A4u);
     raw.draw_raw_vertical_script(80, 420, 144, 102, 3, 0x22B8u);
     raw.draw_raw_vertical_script(570, 422, 124, 154, 3, 0x33C2u);
-    // Node 3 (Free SFX over Panel 4 screentone): bold diagonal dark strokes with white halo -> bbox [168, 796, 432, 176]
     for (int i = 0; i < 4; ++i) {
         const float gx = 216.0f + static_cast<float>(i) * 96.0f;
         const float gy = 884.0f + ((i % 2 == 0) ? -12.0f : 12.0f);
@@ -348,15 +318,12 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
         raw.draw_thick_line(gx - 8.0f, gy + 2.0f, gx + 36.0f, gy + 26.0f, 6.2f, 24, 21, 56);
     }
 
-    // 8. Draw Localized Composite typeset text & Sakuga SFX onto `comp`
     comp.draw_localized_typeset(526, 80, 158, 116, 4, 29, 26, 74, 0xA101u);
     comp.draw_localized_typeset(78, 422, 148, 98, 3, 91, 80, 240, 0xB202u);
     comp.draw_localized_typeset(568, 424, 128, 150, 5, 29, 26, 74, 0xC303u);
-    // Node 3 Localized SFX: clean Z0 screentone restored beneath vivid indigo + magenta outlined SFX!
     for (int i = 0; i < 3; ++i) {
         const float gx = 256.0f + static_cast<float>(i) * 124.0f;
         const float gy = 884.0f;
-        // White & Sakuga magenta comic double-outline SFX
         comp.draw_thick_line(gx - 38.0f, gy - 34.0f, gx + 38.0f, gy - 34.0f, 13.0f, 255, 255, 255);
         comp.draw_thick_line(gx, gy - 46.0f, gx, gy + 46.0f, 13.0f, 255, 255, 255);
         comp.draw_thick_line(gx - 34.0f, gy + 28.0f, gx + 34.0f, gy + 28.0f, 12.0f, 255, 255, 255);
@@ -376,16 +343,12 @@ void draw_crop_brackets(etch::Rect r, etch::Color color, float len, float thick,
     const float y0 = r.y - offset;
     const float x1 = r.x + r.w + offset;
     const float y1 = r.y + r.h + offset;
-    // Top-left
     etch::draw_line({.from = {x0, y0}, .to = {x0 + len, y0}, .color = color, .thickness = thick, .foreground = true});
     etch::draw_line({.from = {x0, y0}, .to = {x0, y0 + len}, .color = color, .thickness = thick, .foreground = true});
-    // Top-right
     etch::draw_line({.from = {x1, y0}, .to = {x1 - len, y0}, .color = color, .thickness = thick, .foreground = true});
     etch::draw_line({.from = {x1, y0}, .to = {x1, y0 + len}, .color = color, .thickness = thick, .foreground = true});
-    // Bottom-left
     etch::draw_line({.from = {x0, y1}, .to = {x0 + len, y1}, .color = color, .thickness = thick, .foreground = true});
     etch::draw_line({.from = {x0, y1}, .to = {x0, y1 - len}, .color = color, .thickness = thick, .foreground = true});
-    // Bottom-right
     etch::draw_line({.from = {x1, y1}, .to = {x1 - len, y1}, .color = color, .thickness = thick, .foreground = true});
     etch::draw_line({.from = {x1, y1}, .to = {x1, y1 - len}, .color = color, .thickness = thick, .foreground = true});
 }
@@ -406,11 +369,7 @@ etch::Vec2 eval_quad_tangent(etch::Vec2 p0, etch::Vec2 p1, etch::Vec2 p2, float 
     };
 }
 
-} // namespace
-
-// ============================================================================
-// MangaCanvas Lifecycle & Image Management
-// ============================================================================
+}
 
 void MangaCanvas::init(etch::Context* ctx) noexcept {
     if (!ctx) return;
@@ -574,7 +533,7 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n0.id = "node_001";
     n0.reading_order = 1;
     n0.panel_index = 0;
-    n0.track = "primary";
+    n0.track = TextTrack::Primary;
     n0.bbox = {508, 62, 194, 152};
     n0.bubble_kind = "speech_oval";
     n0.fusion_mode = "clean_interior";
@@ -589,7 +548,7 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n1.id = "node_002";
     n1.reading_order = 2;
     n1.panel_index = 1;
-    n1.track = "primary";
+    n1.track = TextTrack::Primary;
     n1.bbox = {58, 404, 188, 134};
     n1.bubble_kind = "shout_spiky";
     n1.fusion_mode = "halftone_backed";
@@ -607,7 +566,7 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n2.id = "node_003";
     n2.reading_order = 3;
     n2.panel_index = 2;
-    n2.track = "aside";
+    n2.track = TextTrack::Aside;
     n2.bbox = {554, 406, 156, 186};
     n2.bubble_kind = "narration_box";
     n2.fusion_mode = "speedline_backed";
@@ -621,7 +580,7 @@ PageDomModel MangaCanvas::make_demo_dom() {
     n3.id = "node_004";
     n3.reading_order = 4;
     n3.panel_index = 3;
-    n3.track = "primary";
+    n3.track = TextTrack::Primary;
     n3.bbox = {168, 796, 432, 176};
     n3.bubble_kind = "floating_sfx";
     n3.fusion_mode = "occluded_z2";
@@ -696,29 +655,26 @@ void MangaCanvas::compute_fit_camera_(etch::Rect canvas_bounds) noexcept {
     fit_pending_ = false;
 }
 
-// ============================================================================
-// MangaCanvas Render & Interactive Loop
-// ============================================================================
-
-MangaCanvasInteraction MangaCanvas::render(
-    etch::Context* ctx,
-    etch::Rect viewport_hint,
-    const PageDomModel* dom,
-    int selected_node_idx,
-    StageViewMode view_mode,
-    bool slash_diagonal,
-    CanvasTool tool,
-    bool show_boxes,
-    bool show_flow_dag,
-    bool loupe_enabled,
-    bool job_busy,
-    const MangaPalette& palette,
-    const StudioFonts& fonts,
-    const StudioIcons& icons,
-    SakugaFxEngine* fx,
-    float dt,
-    UiLang ui_lang) noexcept
+MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) noexcept
 {
+    etch::Context* const ctx = desc.ctx;
+    const etch::Rect viewport_hint = desc.viewport_hint;
+    const PageDomModel* const dom = desc.dom;
+    const int selected_node_idx = desc.selected_node_idx;
+    const StageViewMode view_mode = desc.view_mode;
+    const bool slash_diagonal = desc.slash_diagonal;
+    const CanvasTool tool = desc.tool;
+    const bool show_boxes = desc.show_boxes;
+    const bool show_flow_dag = desc.show_flow_dag;
+    const bool loupe_enabled = desc.loupe_enabled;
+    const bool job_busy = desc.job_busy;
+    const MangaPalette& palette = desc.palette;
+    const StudioFonts& fonts = desc.fonts;
+    const StudioIcons& icons = desc.icons;
+    SakugaFxEngine* const fx = desc.fx;
+    const float dt = desc.dt;
+    const UiLang ui_lang = desc.ui_lang;
+
     MangaCanvasInteraction out;
     out.selected_node_index = selected_node_idx;
     if (!ctx) return out;
@@ -726,7 +682,6 @@ MangaCanvasInteraction MangaCanvas::render(
     const float safe_dt = (std::isfinite(dt) && dt > 0.0f) ? std::min(dt, 0.1f) : 0.0f;
     bool anim_active = false;
 
-    // Advance scan wave & impact flash.
     if (job_busy) {
         scan_progress_ += safe_dt * 0.72f;
         if (scan_progress_ > 1.15f) scan_progress_ = 0.005f;
@@ -752,7 +707,6 @@ MangaCanvasInteraction MangaCanvas::render(
     if (has_fx_motion && (anim_active || job_busy)) {
         pulse_time_ += safe_dt;
     } else if (has_fx_motion && safe_dt > 0.0f && (show_flow_dag || view_mode == StageViewMode::Split || view_mode == StageViewMode::OpticalDiff)) {
-        // Advance subtle shimmer/pulse smoothly on frames that already redraw without forcing busy-wait idle loops.
         pulse_time_ += safe_dt;
     }
 
@@ -773,7 +727,6 @@ MangaCanvasInteraction MangaCanvas::render(
         compute_fit_camera_(bounds);
     }
 
-    // Damped spring camera (snaps immediately on page load / first frame for crisp framing).
     if (snap_camera_next_) {
         etch::spring_handoff(kZoomSpringId, target_zoom_, 0.0f);
         etch::spring_vec2_handoff(kPanSpringId, target_pan_, {0.0f, 0.0f});
@@ -785,12 +738,10 @@ MangaCanvasInteraction MangaCanvas::render(
     const etch::Vec2 smooth_pan = etch::spring_vec2(kPanSpringId, target_pan_, etch::SpringSpec::snappy());
     out.current_zoom = smooth_zoom;
 
-    // 1. Drafting-board 45-degree comic halftone backdrop via SakugaFxEngine.
     if (fx) {
         fx->render_paper_halftone(ctx, {0.0f, 0.0f, bounds.w, bounds.h}, smooth_pan, smooth_zoom, palette.dark);
     }
 
-    // Empty state when no page is loaded yet.
     if (!has_images() || page_w_ == 0u || page_h_ == 0u) {
         const float cx = bounds.w * 0.5f;
         const float cy = bounds.h * 0.5f;
@@ -836,7 +787,6 @@ MangaCanvasInteraction MangaCanvas::render(
         return out;
     }
 
-    // Compute on-screen page sheet rect in box-local coordinates.
     const etch::Vec2 shake = fx ? fx->shake_offset() : etch::Vec2{};
     const float draw_w = static_cast<float>(page_w_) * smooth_zoom;
     const float draw_h = static_cast<float>(page_h_) * smooth_zoom;
@@ -868,7 +818,6 @@ MangaCanvasInteraction MangaCanvas::render(
         };
     };
 
-    // 2. Pointer & Camera Interactions (wheel zoom, pan, split drag, node move/resize, draw box).
     const bool canvas_hovered = etch::hovered(kCanvasBoxId);
     const etch::Vec2 ptr_screen = etch::pointer_pos();
     const bool ptr_valid = std::isfinite(ptr_screen.x) && std::isfinite(ptr_screen.y);
@@ -888,7 +837,6 @@ MangaCanvasInteraction MangaCanvas::render(
     const bool pan_btn_just_pressed = pan_btn_down && !prev_pan_btn_down_;
     const bool pan_btn_just_released = !pan_btn_down && prev_pan_btn_down_;
 
-    // Cursor-anchored smooth wheel zoom when hovering canvas.
     if (canvas_hovered && ptr_valid) {
         const etch::Vec2 wheel = etch::scroll_delta();
         if (std::fabs(wheel.y) > 0.001f) {
@@ -920,7 +868,6 @@ MangaCanvasInteraction MangaCanvas::render(
         return (std::fabs(lp.x - cut_x) <= 13.0f) || ((dx_grip * dx_grip + dy_grip * dy_grip) <= 22.0f * 22.0f);
     };
 
-    // Hit-test text nodes (and selected resize handle) when boxes are visible.
     int hovered_node_idx = -1;
     bool hover_resize_handle = false;
     if (show_boxes && dom && ptr_valid && canvas_hovered) {
@@ -942,7 +889,6 @@ MangaCanvasInteraction MangaCanvas::render(
         }
     }
 
-    // Begin drags cleanly via explicit state machine.
     if (drag_kind_ == DragKind::None && canvas_hovered && ptr_valid) {
         if (pan_btn_just_pressed) {
             drag_kind_ = DragKind::Pan;
@@ -993,7 +939,6 @@ MangaCanvasInteraction MangaCanvas::render(
         }
     }
 
-    // Update active drag.
     switch (drag_kind_) {
         case DragKind::Pan: {
             etch::set_cursor(etch::Cursor::Move);
@@ -1118,14 +1063,12 @@ MangaCanvasInteraction MangaCanvas::render(
     prev_left_down_ = left_down;
     prev_pan_btn_down_ = pan_btn_down;
 
-    // 3. Comic Ink Drop Shadow & Page Frame Sheet behind GPU stage surface.
     etch::draw_rect({
         .rect = {page_rect.x + 5.0f, page_rect.y + 5.0f, page_rect.w, page_rect.h},
         .fill = palette.offset_shadow,
         .radius = etch::Corners::all(4.0f),
     });
 
-    // 4. Evaluate GPU Sakuga Stage HLSL ShaderSurface (Final / Raw / Split / OpticalDiff + Scan + Loupe).
     if (needs_upload_flush_) {
         etch::flush_texture_uploads(ctx);
         needs_upload_flush_ = false;
@@ -1192,7 +1135,6 @@ MangaCanvasInteraction MangaCanvas::render(
         }
     }
 
-    // Crisp outer inked comic border around the page sheet.
     etch::draw_rect({
         .rect = page_rect,
         .fill = etch::Color::transparent(),
@@ -1202,7 +1144,6 @@ MangaCanvasInteraction MangaCanvas::render(
         .foreground = true,
     });
 
-    // 5. Split Curtain Interactive Grip Handle + Floating RAW / FINAL Comic Pills.
     if (view_mode == StageViewMode::Split) {
         const bool grip_hot = (drag_kind_ == DragKind::SplitCurtain) || near_split_blade(ptr_local);
         const float pill_y = page_rect.y + 12.0f;
@@ -1243,7 +1184,6 @@ MangaCanvasInteraction MangaCanvas::render(
             draw_split_pill(page_rect.x + page_rect.w - 68.0f, tr(ui_lang, "成图", "FINAL"), palette.impact);
         }
 
-        // Centered Sakuga blade handle grip on the cut line.
         const float gx = split_grip_local.x;
         const float gy = split_grip_local.y;
         const float gw = grip_hot ? 30.0f : 26.0f;
@@ -1263,14 +1203,12 @@ MangaCanvasInteraction MangaCanvas::render(
             .foreground = true,
         });
         const etch::Color chev_col = grip_hot ? etch::Color::white() : palette.ink;
-        // Left & right chevron ticks inside grip handle.
         etch::draw_line({.from = {gx - 4.0f, gy - 5.0f}, .to = {gx - 8.5f, gy}, .color = chev_col, .thickness = 1.8f, .foreground = true});
         etch::draw_line({.from = {gx - 8.5f, gy}, .to = {gx - 4.0f, gy + 5.0f}, .color = chev_col, .thickness = 1.8f, .foreground = true});
         etch::draw_line({.from = {gx + 4.0f, gy - 5.0f}, .to = {gx + 8.5f, gy}, .color = chev_col, .thickness = 1.8f, .foreground = true});
         etch::draw_line({.from = {gx + 8.5f, gy}, .to = {gx + 4.0f, gy + 5.0f}, .color = chev_col, .thickness = 1.8f, .foreground = true});
     }
 
-    // 6. Animated Reading-Order Flow DAG Bezier Arcs + Travelling Pulse Dots + Arrowheads.
     if (show_flow_dag && dom && dom->nodes.size() >= 2u) {
         std::vector<size_t> order(dom->nodes.size());
         std::iota(order.begin(), order.end(), 0u);
@@ -1294,7 +1232,6 @@ MangaCanvasInteraction MangaCanvas::render(
             const float dist = std::hypot(d.x, d.y);
             if (dist < 4.0f) continue;
 
-            // Graceful perpendicular curve bow proportional to segment length.
             const float bow = std::clamp(dist * 0.16f, 16.0f, 64.0f);
             const etch::Vec2 perp = {-d.y / dist, d.x / dist};
             const etch::Vec2 p1 = {
@@ -1315,7 +1252,6 @@ MangaCanvasInteraction MangaCanvas::render(
                 .foreground = true,
             });
 
-            // Animated travelling energy pulse dot along curve!
             const float pulse_t = std::fmod(pulse_time_ * 0.55f + static_cast<float>(e) * 0.29f + 0.35f, 1.0f);
             const etch::Vec2 dot = eval_quad_bezier(p0, p1, p2, pulse_t);
             etch::draw_ring({
@@ -1336,7 +1272,6 @@ MangaCanvasInteraction MangaCanvas::render(
                 .foreground = true,
             });
 
-            // Crisp arrowhead strokes near target end (t = 0.86).
             const etch::Vec2 tip = eval_quad_bezier(p0, p1, p2, 0.86f);
             const etch::Vec2 tan = eval_quad_tangent(p0, p1, p2, 0.86f);
             const float tlen = std::max(std::hypot(tan.x, tan.y), 1e-4f);
@@ -1350,7 +1285,6 @@ MangaCanvasInteraction MangaCanvas::render(
         }
     }
 
-    // 7. Interactive Bubble Bounding Boxes + Order Badges + Selected Crop Marks & BorderBeam!
     if (show_boxes && dom) {
         const int active_sel = out.selected_node_index;
         for (size_t i = 0u; i < dom->nodes.size(); ++i) {
@@ -1380,10 +1314,8 @@ MangaCanvasInteraction MangaCanvas::render(
             });
 
             if (is_selected) {
-                // Crisp L-shaped manga crop-mark brackets around selected bubble!
                 draw_crop_brackets(nr, palette.dark ? etch::Color::white() : palette.ink, 11.0f, 2.0f, 5.0f);
 
-                // Animated Sakuga energy BorderBeam around selected bubble!
                 etch::draw_border_beam({
                     .rect = {nr.x - 1.5f, nr.y - 1.5f, nr.w + 3.0f, nr.h + 3.0f},
                     .radius = etch::Corners::all(5.0f),
@@ -1401,7 +1333,6 @@ MangaCanvasInteraction MangaCanvas::render(
                     .foreground = true,
                 });
 
-                // Bottom-right draggable resize handle.
                 const etch::Rect handle = {nr.x + nr.w - 5.5f, nr.y + nr.h - 5.5f, 11.0f, 11.0f};
                 etch::draw_rect({
                     .rect = handle,
@@ -1413,7 +1344,6 @@ MangaCanvasInteraction MangaCanvas::render(
                 });
             }
 
-            // Top-left circular comic ink order badge (`1`, `2`, ...).
             const float badge_d = 21.0f;
             const etch::Rect badge_r = {nr.x - 9.0f, nr.y - 9.0f, badge_d, badge_d};
             etch::draw_rect({
@@ -1448,7 +1378,6 @@ MangaCanvasInteraction MangaCanvas::render(
         }
     }
 
-    // 8. Vivid Sakuga DrawBox Tool Marquee with Live Pixel Dimensions Pill!
     if (drag_kind_ == DragKind::DrawNewBox) {
         const int x0 = static_cast<int>(std::lround(std::min(draw_start_page_.x, draw_curr_page_.x)));
         const int y0 = static_cast<int>(std::lround(std::min(draw_start_page_.y, draw_curr_page_.y)));
@@ -1502,4 +1431,4 @@ MangaCanvasInteraction MangaCanvas::render(
     return out;
 }
 
-} // namespace prismt
+}

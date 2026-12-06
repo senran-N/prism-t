@@ -2,11 +2,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace prismt {
@@ -24,8 +26,7 @@ struct MultipartFile {
     std::string field_name = "files";
     std::string filename;
     std::string content_type;
-    std::string file_path;        // Optional disk path; read when `bytes` is empty.
-    std::vector<uint8_t> bytes;   // Optional in-memory content.
+    std::variant<std::filesystem::path, std::vector<uint8_t>> source;
 };
 
 struct SseFrame {
@@ -59,17 +60,17 @@ public:
         const std::vector<MultipartFile>& files,
         int receive_timeout_ms = 180000);
 
-    // Long-lived SSE consumer with exponential reconnect backoff. Returns once stop_flag becomes true.
     void stream_sse(
         std::string_view path,
         const std::atomic<bool>& stop_flag,
         const std::function<void(const SseFrame&)>& on_event,
         const std::function<void(bool connected, const std::string& status_msg)>& on_state = {});
 
-    // Aborts any in-flight SSE read immediately so stream_sse() exits promptly during shutdown.
     void cancel_sse();
+    void reconnect_sse();
 
 private:
+    using NativeHandle = uintptr_t;
     HttpResponse send_request(
         std::string_view method,
         std::string_view path,
@@ -86,17 +87,15 @@ private:
     int send_timeout_ms_ = 30000;
     int receive_timeout_ms_ = 30000;
 
-    std::mutex sse_mu_;
-    void* active_sse_req_ = nullptr; // HINTERNET on Win32
+    std::atomic<NativeHandle> active_sse_req_{0u};
+    std::atomic<uint64_t> sse_epoch_{0u};
 };
 
-// Discovers the local prismtd admin token from PRISM_T_ADMIN_TOKEN or data/admin.key.
 std::string discover_local_admin_token(const std::string& hint_dir = {});
 
-// Launches local `prismtd.exe serve --listen <listen_addr>` detached via CreateProcessW.
 bool launch_local_prismtd(
     const std::string& repo_root,
     const std::string& listen_addr = "127.0.0.1:3090",
     std::string* out_error = nullptr);
 
-} // namespace prismt
+}

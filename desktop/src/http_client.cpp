@@ -18,6 +18,11 @@ namespace prismt {
 
 namespace {
 
+constexpr int kSseResolveTimeoutMs = 5000;
+constexpr int kSseConnectTimeoutMs = 5000;
+constexpr int kSseSendTimeoutMs = 10000;
+constexpr int kSseHeartbeatReceiveTimeoutMs = 35000;
+
 std::string trim_ascii(std::string_view s) {
     size_t start = 0;
     while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
@@ -188,43 +193,50 @@ std::string query_header_utf8(HINTERNET req, DWORD info_level) {
     return wide_to_utf8(buf);
 }
 
-#endif // _WIN32
-
-bool read_file_bytes(const std::string& utf8_path, std::vector<uint8_t>& out, std::string& err) {
-#ifdef _WIN32
-    const std::filesystem::path p(utf8_to_wide(utf8_path));
-#else
-    const std::filesystem::path p(utf8_path);
 #endif
-    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+
+bool read_file_bytes(const std::filesystem::path& path, std::vector<uint8_t>& out, std::string& err) {
+#ifdef _WIN32
+    const std::string display_path = wide_to_utf8(path.wstring());
+#else
+    const std::string display_path = path.string();
+#endif
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
-        err = "cannot open file: " + utf8_path;
+        err = "cannot open file: " + display_path;
         return false;
     }
     const std::streamoff sz = ifs.tellg();
     if (sz < 0) {
-        err = "cannot determine file size: " + utf8_path;
+        err = "cannot determine file size: " + display_path;
         return false;
     }
     ifs.seekg(0, std::ios::beg);
     out.resize(static_cast<size_t>(sz));
     if (sz > 0 && !ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
-        err = "failed reading file: " + utf8_path;
+        err = "failed reading file: " + display_path;
         return false;
     }
     return true;
 }
 
-void sleep_interruptible(int total_ms, const std::atomic<bool>& stop_flag) {
+void sleep_interruptible(
+    int total_ms,
+    const std::atomic<bool>& stop_flag,
+    const std::atomic<uint64_t>& epoch_flag,
+    uint64_t expected_epoch)
+{
     int slept = 0;
-    while (slept < total_ms && !stop_flag.load(std::memory_order_acquire)) {
+    while (slept < total_ms &&
+           !stop_flag.load(std::memory_order_acquire) &&
+           epoch_flag.load(std::memory_order_acquire) == expected_epoch) {
         const int step = std::min(50, total_ms - slept);
         std::this_thread::sleep_for(std::chrono::milliseconds(step));
         slept += step;
     }
 }
 
-} // namespace
+}
 
 HttpClient::HttpClient(std::string base_url, std::string admin_token)
     : base_url_(normalize_base_url(std::move(base_url))),
@@ -300,25 +312,31 @@ HttpResponse HttpClient::post_multipart(
 
     for (const auto& f : files) {
         std::vector<uint8_t> loaded;
-        const uint8_t* ptr = f.bytes.data();
-        size_t len = f.bytes.size();
-        if (f.bytes.empty() && !f.file_path.empty()) {
-            std::string read_err;
-            if (!read_file_bytes(f.file_path, loaded, read_err)) {
-                HttpResponse r;
-                r.error = std::move(read_err);
-                return r;
-            }
-            ptr = loaded.data();
-            len = loaded.size();
-        }
+        const uint8_t* ptr = nullptr;
+        size_t len = 0u;
         std::string fname = f.filename;
-        if (fname.empty() && !f.file_path.empty()) {
+
+        if (const auto* bytes = std::get_if<std::vector<uint8_t>>(&f.source)) {
+            ptr = bytes->data();
+            len = bytes->size();
+        } else if (const auto* fpath = std::get_if<std::filesystem::path>(&f.source)) {
+            if (!fpath->empty()) {
+                std::string read_err;
+                if (!read_file_bytes(*fpath, loaded, read_err)) {
+                    HttpResponse r;
+                    r.error = std::move(read_err);
+                    return r;
+                }
+                ptr = loaded.data();
+                len = loaded.size();
+                if (fname.empty()) {
 #ifdef _WIN32
-            fname = wide_to_utf8(std::filesystem::path(utf8_to_wide(f.file_path)).filename().wstring());
+                    fname = wide_to_utf8(fpath->filename().wstring());
 #else
-            fname = std::filesystem::path(f.file_path).filename().string();
+                    fname = fpath->filename().string();
 #endif
+                }
+            }
         }
         if (fname.empty()) fname = "upload.bin";
         const std::string ctype = !f.content_type.empty() ? f.content_type : guess_content_type(fname);
@@ -516,16 +534,16 @@ HttpResponse HttpClient::send_request(
 
 void HttpClient::cancel_sse() {
 #ifdef _WIN32
-    HINTERNET to_close = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(sse_mu_);
-        to_close = static_cast<HINTERNET>(active_sse_req_);
-        active_sse_req_ = nullptr;
-    }
-    if (to_close) {
-        WinHttpCloseHandle(to_close);
+    const NativeHandle handle = active_sse_req_.exchange(0u, std::memory_order_seq_cst);
+    if (handle != 0u) {
+        WinHttpCloseHandle(reinterpret_cast<HINTERNET>(handle));
     }
 #endif
+}
+
+void HttpClient::reconnect_sse() {
+    sse_epoch_.fetch_add(1u, std::memory_order_seq_cst);
+    cancel_sse();
 }
 
 void HttpClient::stream_sse(
@@ -542,6 +560,7 @@ void HttpClient::stream_sse(
 #else
     int backoff_ms = 500;
     while (!stop_flag.load(std::memory_order_acquire)) {
+        const uint64_t epoch = sse_epoch_.load(std::memory_order_acquire);
         std::string base;
         std::string token;
         {
@@ -553,7 +572,7 @@ void HttpClient::stream_sse(
         const ParsedUrl url = parse_full_url(base, path);
         if (!url.valid) {
             if (on_state) on_state(false, "invalid SSE URL");
-            sleep_interruptible(backoff_ms, stop_flag);
+            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
@@ -569,17 +588,21 @@ void HttpClient::stream_sse(
             0));
         if (!session) {
             if (on_state) on_state(false, "SSE session failed");
-            sleep_interruptible(backoff_ms, stop_flag);
+            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
-        // prismtd sends keepalive comments every 20s; 35s receive timeout detects dead sockets cleanly.
-        WinHttpSetTimeouts(session.h, 5000, 5000, 10000, 35000);
+        WinHttpSetTimeouts(
+            session.h,
+            kSseResolveTimeoutMs,
+            kSseConnectTimeoutMs,
+            kSseSendTimeoutMs,
+            kSseHeartbeatReceiveTimeoutMs);
 
         ScopedWinHttpHandle conn(WinHttpConnect(session.h, url.host.c_str(), url.port, 0));
         if (!conn) {
             if (on_state) on_state(false, "SSE connect failed");
-            sleep_interruptible(backoff_ms, stop_flag);
+            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
@@ -595,7 +618,7 @@ void HttpClient::stream_sse(
             req_flags);
         if (!raw_req) {
             if (on_state) on_state(false, "SSE request open failed");
-            sleep_interruptible(backoff_ms, stop_flag);
+            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
@@ -610,28 +633,20 @@ void HttpClient::stream_sse(
             static_cast<DWORD>(hdrs.size()),
             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
 
-        {
-            std::lock_guard<std::mutex> lock(sse_mu_);
-            if (stop_flag.load(std::memory_order_acquire)) {
-                WinHttpCloseHandle(raw_req);
-                break;
-            }
-            active_sse_req_ = raw_req;
-        }
+        const NativeHandle req_handle = reinterpret_cast<NativeHandle>(raw_req);
+        active_sse_req_.store(req_handle, std::memory_order_seq_cst);
 
-        auto release_req = [this, raw_req]() {
-            HINTERNET to_close = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(sse_mu_);
-                if (active_sse_req_ == raw_req) {
-                    active_sse_req_ = nullptr;
-                    to_close = raw_req;
-                }
-            }
-            if (to_close) {
-                WinHttpCloseHandle(to_close);
+        auto release_req = [this, req_handle, raw_req]() {
+            NativeHandle expected = req_handle;
+            if (active_sse_req_.compare_exchange_strong(expected, 0u, std::memory_order_seq_cst)) {
+                WinHttpCloseHandle(raw_req);
             }
         };
+
+        if (stop_flag.load(std::memory_order_seq_cst)) {
+            release_req();
+            break;
+        }
 
         bool connected = false;
         if (WinHttpSendRequest(raw_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
@@ -695,8 +710,6 @@ void HttpClient::stream_sse(
 
                         if (line.empty()) {
                             dispatch_if_ready();
-                        } else if (line.front() == ':') {
-                            // SSE comment / keepalive frame.
                         } else if (line.starts_with("event:")) {
                             std::string_view val = line.substr(6);
                             if (!val.empty() && val.front() == ' ') val.remove_prefix(1);
@@ -719,10 +732,14 @@ void HttpClient::stream_sse(
         if (stop_flag.load(std::memory_order_acquire)) {
             break;
         }
+        if (sse_epoch_.load(std::memory_order_acquire) != epoch) {
+            backoff_ms = 500;
+            continue;
+        }
         if (on_state) {
             on_state(false, connected ? "SSE disconnected; reconnecting..." : "Daemon offline; retrying SSE...");
         }
-        sleep_interruptible(backoff_ms, stop_flag);
+        sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
         backoff_ms = std::min(backoff_ms * 2, 5000);
     }
 #endif
@@ -824,4 +841,4 @@ bool launch_local_prismtd(
 #endif
 }
 
-} // namespace prismt
+}

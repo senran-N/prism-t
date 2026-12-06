@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace prismt {
@@ -124,11 +125,51 @@ struct PageMetricsView {
     double render_ms = 0.0;
 };
 
+enum class TextTrack : uint8_t {
+    Primary = 0,
+    Aside = 1,
+};
+
+constexpr TextTrack parse_text_track(std::string_view wire) noexcept {
+    return (wire == "aside") ? TextTrack::Aside : TextTrack::Primary;
+}
+
+constexpr const char* text_track_wire_name(TextTrack track) noexcept {
+    return (track == TextTrack::Aside) ? "aside" : "primary";
+}
+
+enum class SourceBrowseKind : uint8_t {
+    Unknown = 0,
+    Comics,
+    Chapters,
+    Pages,
+    Archive,
+};
+
+constexpr SourceBrowseKind parse_source_browse_kind(std::string_view wire) noexcept {
+    if (wire == "comics") return SourceBrowseKind::Comics;
+    if (wire == "chapters") return SourceBrowseKind::Chapters;
+    if (wire == "pages") return SourceBrowseKind::Pages;
+    if (wire == "archive") return SourceBrowseKind::Archive;
+    return SourceBrowseKind::Unknown;
+}
+
+constexpr const char* source_browse_kind_label(SourceBrowseKind kind) noexcept {
+    switch (kind) {
+        case SourceBrowseKind::Comics:   return "comics";
+        case SourceBrowseKind::Chapters: return "chapters";
+        case SourceBrowseKind::Pages:    return "pages";
+        case SourceBrowseKind::Archive:  return "archive";
+        case SourceBrowseKind::Unknown:  return "unknown";
+    }
+    return "unknown";
+}
+
 struct TextNodeView {
     std::string id;
     int reading_order = 0;
     std::optional<int> panel_index;
-    std::string track = "primary";
+    TextTrack track = TextTrack::Primary;
     std::array<int, 4> bbox = {0, 0, 0, 0};
     std::string bubble_kind = "speech_oval";
     std::string fusion_mode = "standard";
@@ -160,20 +201,16 @@ struct PageDomModel {
     std::string target_lang;
     bool is_color = false;
     bool is_spread = false;
+    bool zero_based_reading_order = false;
 
     static PageDomModel parse_from_page_dom_response(const JsonValue& resp);
 
-    // Patches ONLY modified editable fields back into raw_dom["nodes"][idx],
-    // leaving patches, homography_3x3, source_quadrilaterals, seam_slices, etc. untouched.
     bool apply_node_edit(size_t idx, const TextNodeView& updated);
 
-    // Appends a manual text node to both `nodes` and `raw_dom["nodes"]`.
     void add_manual_node(const TextNodeView& node);
 
-    // Deletes a node from both `nodes` and `raw_dom["nodes"]`.
     bool delete_node(size_t idx);
 
-    // Builds the exact payload expected by POST /api/v1/pages/{id}/rerender.
     JsonValue build_rerender_payload(const std::string& target_lang_override, bool mark_reviewed) const;
 };
 
@@ -261,7 +298,7 @@ struct SourceChapterEntry {
 };
 
 struct SourceBrowseResult {
-    std::string kind; // "comics" | "chapters" | "pages" | "archive"
+    SourceBrowseKind kind = SourceBrowseKind::Unknown;
     std::string title;
     std::string source_kind;
     std::vector<SourceComicEntry> comics;
@@ -364,11 +401,8 @@ struct TranslateBoxResult {
     std::vector<std::string> target_segments;
 };
 
-// Returns a unique 1-based reading-order display number for node `idx`,
-// automatically offsetting 0-based engine DOMs (0,1,2,...) to 1,2,3,...
 int display_reading_order(const PageDomModel& dom, size_t idx) noexcept;
 
-// Pure boundary parsing functions (external JSON -> typed internal domain models).
 HealthInfo parse_health(const JsonValue& j);
 StoreStats parse_stats(const JsonValue& j);
 Work parse_work(const JsonValue& j);
@@ -392,10 +426,9 @@ SettingsBundle parse_settings_bundle(const JsonValue& j);
 TestLlmOutcome parse_test_llm_outcome(const JsonValue& j);
 TranslateBoxResult parse_translate_box_result(const JsonValue& j);
 
-// Outbound serialization helpers for domain payloads.
 JsonValue serialize_glossary_term(const GlossaryTerm& term);
 JsonValue serialize_character(const Character& ch);
 JsonValue serialize_relation(const CharacterRelation& rel);
 JsonValue serialize_comic_source(const ComicSource& src);
 
-} // namespace prismt
+}

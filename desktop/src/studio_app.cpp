@@ -12,7 +12,13 @@ namespace prismt {
 
 namespace {
 
-// Registered Etch command IDs
+template <class... Ts>
+struct Overloaded : Ts... {
+    using Ts::operator()...;
+};
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+
 constexpr uint32_t kCmdPalette        = etch::id("prismt.cmd.palette");
 constexpr uint32_t kCmdPaletteAlt     = etch::id("prismt.cmd.palette_alt");
 constexpr uint32_t kCmdImport         = etch::id("prismt.cmd.import");
@@ -74,7 +80,6 @@ std::string strip_scheme_host_port(std::string_view url) {
     return s.empty() ? std::string("127.0.0.1:3090") : std::string(s);
 }
 
-// Synthesizes matching `raw_dom` JSON for demo mode so lossless edits work offline too.
 void populate_demo_raw_dom(PageDomModel& dom) {
     JsonValue root = JsonValue::object();
     root.set("schema_version", 1);
@@ -91,7 +96,7 @@ void populate_demo_raw_dom(PageDomModel& dom) {
         nj.set("id", n.id);
         nj.set("reading_order", n.reading_order);
         if (n.panel_index.has_value()) nj.set("panel_index", *n.panel_index);
-        nj.set("track", n.track);
+        nj.set("track", text_track_wire_name(n.track));
         nj.set("bbox", JsonValue(JsonValue::Array{n.bbox[0], n.bbox[1], n.bbox[2], n.bbox[3]}));
         nj.set("bubble_kind", n.bubble_kind);
         nj.set("fusion_mode", n.fusion_mode);
@@ -174,11 +179,7 @@ bool titlebar_icon_button(
     return etch::clicked(elem_id);
 }
 
-} // namespace
-
-// ============================================================================
-// StudioApp Lifecycle
-// ============================================================================
+}
 
 StudioApp::~StudioApp() noexcept {
     shutdown();
@@ -225,7 +226,7 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
     if (opts.demo_mode) {
         load_demo_workspace();
     } else {
-        bridge_.start(ctx_, /*enable_sse=*/!state_.headless_mode);
+        bridge_.start(ctx_, !state_.headless_mode);
         if (opts.autostart_daemon) {
             std::string launch_err;
             launch_local_prismtd(state_.repo_root, strip_scheme_host_port(state_.server_url), &launch_err);
@@ -445,7 +446,6 @@ void StudioApp::load_demo_workspace() {
     state_.active_job = running;
     state_.jobs = {running, recent_done};
 
-    // Populate demo settings draft so Settings modal looks live in --demo too.
     SettingsBundle demo_bundle;
     demo_bundle.settings.device = "auto";
     demo_bundle.settings.max_concurrency = 2;
@@ -568,10 +568,6 @@ int32_t StudioApp::next_wait_timeout_ms() const noexcept {
     }
     return surf_ms;
 }
-
-// ============================================================================
-// Command Registration & Shortcut Dispatch
-// ============================================================================
 
 const std::vector<StudioApp::BilingualCommandMeta>& StudioApp::command_catalog() {
     static const std::vector<BilingualCommandMeta> kCatalog = {
@@ -775,10 +771,6 @@ std::string StudioApp::format_shortcut_hint_(uint16_t mods, uint32_t keycode) co
     return out;
 }
 
-// ============================================================================
-// Daemon Event Polling & State Convergence
-// ============================================================================
-
 void StudioApp::drain_daemon_events_() {
     const auto events = bridge_.poll_events(64u);
     for (auto ev : events) {
@@ -790,26 +782,25 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
     const etch::Vec2 vp_center = {state_.viewport.x * 0.5f, state_.viewport.y * 0.5f};
     const UiLang lang = state_.ui_lang;
 
-    switch (ev.kind) {
-        case DaemonEventKind::BootstrapLoaded: {
+    std::visit(Overloaded{
+        [&](BootstrapLoadedPayload& p) {
             state_.daemon_online = ev.ok;
             if (!ev.ok) {
                 state_.sse_status_text = tr_cstr(lang, "服务离线", "Daemon offline");
                 if (!state_.headless_mode && state_.works.empty()) {
                     push_toast_(tr_cstr(lang, "prismtd 未连接", "prismtd Offline"), ev.error, ToastLevel::Warn, 4.5f);
                 }
-                break;
+                return;
             }
-            state_.health = std::move(ev.health);
-            state_.stats = ev.stats;
-            state_.works = std::move(ev.works);
-            state_.jobs = std::move(ev.jobs);
-            state_.active_job = std::move(ev.active_job);
-            state_.sources = std::move(ev.sources);
-            state_.builtin_sources = std::move(ev.builtin_sources);
+            state_.health = std::move(p.health);
+            state_.stats = p.stats;
+            state_.works = std::move(p.works);
+            state_.jobs = std::move(p.jobs);
+            state_.active_job = std::move(p.active_job);
+            state_.sources = std::move(p.sources);
+            state_.builtin_sources = std::move(p.builtin_sources);
             update_window_progress_();
 
-            // Preserve selected work if still present, else pick the first work.
             bool found_work = false;
             for (const auto& w : state_.works) {
                 if (w.id == state_.selected_work_id) {
@@ -818,22 +809,20 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 }
             }
             if (!found_work && !state_.works.empty()) {
-                select_work_(state_.works[0].id, /*auto_load_first_page=*/true);
+                select_work_(state_.works[0].id, true);
             } else if (found_work && state_.pages.empty()) {
                 bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
             }
-            break;
-        }
-
-        case DaemonEventKind::PagesLoaded: {
+        },
+        [&](PagesLoadedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "页面列表加载失败", "Pages Fetch Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
-            state_.pages = std::move(ev.pages);
+            state_.pages = std::move(p.pages);
             bool found_page = false;
-            for (const auto& p : state_.pages) {
-                if (p.id == state_.selected_page_id) {
+            for (const auto& pg : state_.pages) {
+                if (pg.id == state_.selected_page_id) {
                     found_page = true;
                     break;
                 }
@@ -847,19 +836,17 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 state_.node_draft.clear();
                 canvas_.clear_images(ctx_);
             }
-            break;
-        }
-
-        case DaemonEventKind::PageFullLoaded: {
+        },
+        [&](PageFullLoadedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "页面加载失败", "Page Load Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
-            state_.selected_page_id = ev.page_id;
-            state_.active_dom = std::move(ev.dom_model);
-            state_.active_raw_png = std::move(ev.raw_png);
-            state_.active_comp_png = std::move(ev.composite_png);
-            state_.personas = std::move(ev.personas);
+            state_.selected_page_id = p.page_id;
+            state_.active_dom = std::move(p.dom_model);
+            state_.active_raw_png = std::move(p.raw_png);
+            state_.active_comp_png = std::move(p.composite_png);
+            state_.personas = std::move(p.personas);
             state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : 0;
             state_.node_draft.synced_page_id = -1;
             sync_node_draft_if_needed_();
@@ -867,100 +854,87 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             if (!state_.active_raw_png.empty() || !state_.active_comp_png.empty()) {
                 canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png);
                 inlay_panels_.request_thumb_memory(
-                    "page:" + std::to_string(ev.page_id),
+                    "page:" + std::to_string(p.page_id),
                     !state_.active_comp_png.empty() ? state_.active_comp_png : state_.active_raw_png,
                     true);
             }
             inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
-            break;
-        }
-
-        case DaemonEventKind::SettingsLoaded: {
+        },
+        [&](SettingsLoadedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "读取设置失败", "Settings Fetch Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
-            state_.settings_draft.sync_from_bundle(ev.settings_bundle);
-            break;
-        }
-
-        case DaemonEventKind::SettingsSaved: {
+            state_.settings_draft.sync_from_bundle(p.settings_bundle);
+        },
+        [&](SettingsSavedPayload& p) {
             state_.settings_draft.saving = false;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "保存设置失败", "Save Settings Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
-            state_.settings_draft.sync_from_bundle(ev.settings_bundle);
-            state_.health = ev.health;
+            state_.settings_draft.sync_from_bundle(p.settings_bundle);
+            state_.health = p.health;
             push_toast_(tr_cstr(lang, "设置已应用", "Settings Applied"),
-                        ev.settings_bundle.warning.empty()
+                        p.settings_bundle.warning.empty()
                             ? tr_cstr(lang, "运行时配置已写入 prismtd", "Runtime settings saved to prismtd")
-                            : ev.settings_bundle.warning,
-                        ev.settings_bundle.warning.empty() ? ToastLevel::Success : ToastLevel::Warn);
+                            : p.settings_bundle.warning,
+                        p.settings_bundle.warning.empty() ? ToastLevel::Success : ToastLevel::Warn);
             fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "OK!");
             bridge_.refresh_bootstrap();
-            break;
-        }
-
-        case DaemonEventKind::LlmTested: {
+        },
+        [&](LlmTestedPayload& p) {
             state_.settings_draft.testing = false;
-            state_.settings_draft.test_result = ev.test_llm_outcome;
+            state_.settings_draft.test_result = p.outcome;
             if (ev.ok) {
                 char buf[96] = {};
                 std::snprintf(buf, sizeof(buf), "%s · %lld ms",
-                              ev.test_llm_outcome.model.c_str(),
-                              static_cast<long long>(ev.test_llm_outcome.latency_ms));
+                              p.outcome.model.c_str(),
+                              static_cast<long long>(p.outcome.latency_ms));
                 push_toast_(tr_cstr(lang, "LLM 端点已就绪", "LLM Endpoint Ready"), buf, ToastLevel::Success);
                 fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "OK!");
             } else {
                 push_toast_(tr_cstr(lang, "LLM 连通性测试失败", "LLM Probe Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
             }
-            break;
-        }
-
-        case DaemonEventKind::JobStarted: {
+        },
+        [&](JobStartedPayload& p) {
             state_.import_draft.submitting = false;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "任务启动失败", "Job Launch Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
-            state_.active_job = ev.job;
+            state_.active_job = p.job;
             state_.jobs_drawer_open = true;
-            state_.last_active_job_id = ev.job.id;
-            state_.last_active_job_status = ev.job.status;
+            state_.last_active_job_id = p.job.id;
+            state_.last_active_job_status = p.job.status;
             close_modal();
-            push_toast_(tr_cstr(lang, "翻译任务已启动", "Translation Job Started"), ev.job.work_title + " · " + ev.job.chapter_title, ToastLevel::Info);
+            push_toast_(tr_cstr(lang, "翻译任务已启动", "Translation Job Started"), p.job.work_title + " · " + p.job.chapter_title, ToastLevel::Info);
             fx_.trigger(SakugaBurstKind::SlashSwitch, vp_center, state_.viewport, palette_, "開始!");
             update_window_progress_();
-            break;
-        }
-
-        case DaemonEventKind::JobCanceled: {
+        },
+        [&](JobCanceledPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "取消任务失败", "Cancel Job Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
-            push_toast_(tr_cstr(lang, "任务已取消", "Job Canceled"), ev.job.id, ToastLevel::Warn);
+            push_toast_(tr_cstr(lang, "任务已取消", "Job Canceled"), p.job.id, ToastLevel::Warn);
             bridge_.refresh_bootstrap();
-            break;
-        }
-
-        case DaemonEventKind::JobsUpdated: {
+        },
+        [&](JobsUpdatedPayload& p) {
             const std::string prev_id = state_.last_active_job_id;
             const std::string prev_status = state_.last_active_job_status;
 
-            state_.jobs = std::move(ev.jobs);
-            state_.active_job = std::move(ev.active_job);
+            state_.jobs = std::move(p.jobs);
+            state_.active_job = std::move(p.active_job);
             update_window_progress_();
 
             if (state_.active_job.has_value()) {
                 state_.last_active_job_id = state_.active_job->id;
                 state_.last_active_job_status = state_.active_job->status;
             } else if (!prev_id.empty() && (prev_status == "running" || prev_status == "queued")) {
-                // Find finalized state of previously active job.
                 for (const auto& j : state_.jobs) {
                     if (j.id == prev_id) {
                         state_.last_active_job_status = j.status;
@@ -984,32 +958,28 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                     }
                 }
             }
-            break;
-        }
-
-        case DaemonEventKind::SseStatusChanged: {
-            state_.sse_connected = ev.sse_connected;
-            state_.sse_status_text = ev.label.empty()
-                ? tr_cstr(lang, ev.sse_connected ? "SSE 实时连接" : "SSE 重连中", ev.sse_connected ? "SSE Live" : "SSE Reconnecting")
-                : ev.label;
-            if (ev.sse_connected && !state_.daemon_online) {
+        },
+        [&](SseStatusChangedPayload& p) {
+            state_.sse_connected = p.connected;
+            state_.sse_status_text = p.status_text.empty()
+                ? tr_cstr(lang, p.connected ? "SSE 实时连接" : "SSE 重连中", p.connected ? "SSE Live" : "SSE Reconnecting")
+                : p.status_text;
+            if (p.connected && !state_.daemon_online) {
                 bridge_.refresh_bootstrap();
             }
-            break;
-        }
-
-        case DaemonEventKind::PageRerendered: {
+        },
+        [&](PageRerenderedPayload& p) {
             state_.busy_rerender = false;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "Z1 重渲失败", "Z1 Re-Render Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
-            state_.active_dom = std::move(ev.dom_model);
-            if (!ev.composite_png.empty()) {
-                state_.active_comp_png = std::move(ev.composite_png);
+            state_.active_dom = std::move(p.dom_model);
+            if (!p.composite_png.empty()) {
+                state_.active_comp_png = std::move(p.composite_png);
                 canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png);
-                inlay_panels_.request_thumb_memory("page:" + std::to_string(ev.page_id), state_.active_comp_png, true);
+                inlay_panels_.request_thumb_memory("page:" + std::to_string(p.page_id), state_.active_comp_png, true);
             }
             state_.node_draft.dirty = false;
             state_.node_draft.synced_page_id = -1;
@@ -1027,19 +997,17 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
             push_toast_(tr_cstr(lang, "Z1 排版已提交", "Z1 Typeset Committed"), ms_buf, ToastLevel::Success);
             inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
-            break;
-        }
-
-        case DaemonEventKind::PageRetranslated: {
+        },
+        [&](PageRetranslatedPayload& p) {
             state_.busy_retranslate = false;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "整页重译失败", "Retranslate Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
-            state_.active_dom = std::move(ev.dom_model);
-            if (!ev.composite_png.empty()) {
-                state_.active_comp_png = std::move(ev.composite_png);
+            state_.active_dom = std::move(p.dom_model);
+            if (!p.composite_png.empty()) {
+                state_.active_comp_png = std::move(p.composite_png);
                 canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png);
             }
             state_.node_draft.synced_page_id = -1;
@@ -1048,24 +1016,22 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             fx_.trigger(SakugaBurstKind::JobComplete, vp_center, state_.viewport, palette_, "再訳!");
             push_toast_(tr_cstr(lang, "当前页已重新翻译", "Page Retranslated"), state_.active_dom->summary.filename, ToastLevel::Success);
             inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
-            break;
-        }
-
-        case DaemonEventKind::BoxTranslated: {
+        },
+        [&](BoxTranslatedPayload& p) {
             state_.busy_translate_box = false;
             const int target_idx = state_.pending_box_node_idx;
             state_.pending_box_node_idx = -1;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "视觉识字失败", "Vision Box OCR Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
             if (state_.active_dom && target_idx >= 0 && static_cast<size_t>(target_idx) < state_.active_dom->nodes.size()) {
                 TextNodeView updated = state_.active_dom->nodes[static_cast<size_t>(target_idx)];
-                updated.source_text = ev.translate_box_result.source_text;
-                updated.ocr_text = ev.translate_box_result.source_text;
-                updated.target_text = ev.translate_box_result.target_text;
-                updated.target_segments = ev.translate_box_result.target_segments;
+                updated.source_text = p.result.source_text;
+                updated.ocr_text = p.result.source_text;
+                updated.target_text = p.result.target_text;
+                updated.target_segments = p.result.target_segments;
                 state_.active_dom->apply_node_edit(static_cast<size_t>(target_idx), updated);
                 state_.selected_node_idx = target_idx;
                 state_.node_draft.synced_page_id = -1;
@@ -1074,51 +1040,45 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                             updated.target_text.empty() ? tr_cstr(lang, "未检测到有效文本", "No text detected") : updated.target_text,
                             ToastLevel::Success);
                 fx_.trigger(SakugaBurstKind::SlashSwitch, vp_center, state_.viewport, palette_, "読取!");
-                if (ev.translate_box_result.is_text && !updated.target_text.empty()) {
+                if (p.result.is_text && !updated.target_text.empty()) {
                     commit_node_edit_(false);
                 }
             }
-            break;
-        }
-
-        case DaemonEventKind::PageDeleted: {
+        },
+        [&](PageDeletedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "删除页面失败", "Delete Page Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
             push_toast_(tr_cstr(lang, "页面已删除", "Page Deleted"),
-                        (lang == UiLang::Zh) ? ("已移除页面 #" + std::to_string(ev.page_id)) : ("Page #" + std::to_string(ev.page_id) + " removed"),
+                        (lang == UiLang::Zh) ? ("已移除页面 #" + std::to_string(p.page_id)) : ("Page #" + std::to_string(p.page_id) + " removed"),
                         ToastLevel::Info);
             if (state_.selected_work_id > 0) {
                 bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
             }
             bridge_.refresh_bootstrap();
-            break;
-        }
-
-        case DaemonEventKind::WorkRenamed: {
+        },
+        [&](WorkRenamedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "重命名失败", "Rename Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
             for (auto& w : state_.works) {
-                if (w.id == ev.work_id && !ev.work.title.empty()) {
-                    w.title = ev.work.title;
+                if (w.id == p.work_id && !p.work.title.empty()) {
+                    w.title = p.work.title;
                 }
             }
-            push_toast_(tr_cstr(lang, "作品已重命名", "Work Renamed"), ev.work.title, ToastLevel::Success);
-            break;
-        }
-
-        case DaemonEventKind::WorkDeleted: {
+            push_toast_(tr_cstr(lang, "作品已重命名", "Work Renamed"), p.work.title, ToastLevel::Success);
+        },
+        [&](WorkDeletedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "删除作品失败", "Delete Work Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
             push_toast_(tr_cstr(lang, "作品已删除", "Work Removed"),
-                        (lang == UiLang::Zh) ? ("已删除作品 #" + std::to_string(ev.work_id)) : ("Deleted work #" + std::to_string(ev.work_id)),
+                        (lang == UiLang::Zh) ? ("已删除作品 #" + std::to_string(p.work_id)) : ("Deleted work #" + std::to_string(p.work_id)),
                         ToastLevel::Info);
-            if (state_.selected_work_id == ev.work_id) {
+            if (state_.selected_work_id == p.work_id) {
                 state_.selected_work_id = 0;
                 state_.selected_page_id = 0;
                 state_.pages.clear();
@@ -1126,66 +1086,57 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 canvas_.clear_images(ctx_);
             }
             bridge_.refresh_bootstrap();
-            break;
-        }
-
-        case DaemonEventKind::PersonasUpdated: {
+        },
+        [&](PersonasUpdatedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "更新叙事档案失败", "Update Narrative Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
-            state_.personas = std::move(ev.personas);
-            push_toast_(tr_cstr(lang, "叙事术语库已更新", "Narrative Lexicon Updated"), ev.label, ToastLevel::Success);
+            state_.personas = std::move(p.personas);
+            push_toast_(tr_cstr(lang, "叙事术语库已更新", "Narrative Lexicon Updated"), p.label, ToastLevel::Success);
             inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, lang);
-            break;
-        }
-
-        case DaemonEventKind::SourcesUpdated: {
+        },
+        [&](SourcesUpdatedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "更新在线源失败", "Source Update Failed"), ev.error, ToastLevel::Error);
-                break;
+                return;
             }
-            state_.sources = std::move(ev.sources);
-            state_.builtin_sources = std::move(ev.builtin_sources);
-            push_toast_(tr_cstr(lang, "在线源已更新", "Sources Updated"), ev.label, ToastLevel::Success);
-            break;
-        }
-
-        case DaemonEventKind::SourceProbed: {
+            state_.sources = std::move(p.sources);
+            state_.builtin_sources = std::move(p.builtin_sources);
+            push_toast_(tr_cstr(lang, "在线源已更新", "Sources Updated"), p.label, ToastLevel::Success);
+        },
+        [&](SourceProbedPayload& p) {
             state_.source_draft.probing = false;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "图源探测失败", "Source Probe Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
-            state_.source_draft.result = std::move(ev.browse_result);
+            state_.source_draft.result = std::move(p.browse_result);
             push_toast_(tr_cstr(lang, "图源探测成功", "Source Probed"),
-                        state_.source_draft.result.title.empty() ? state_.source_draft.result.kind : state_.source_draft.result.title,
+                        state_.source_draft.result.title.empty()
+                            ? std::string(source_browse_kind_label(state_.source_draft.result.kind))
+                            : state_.source_draft.result.title,
                         ToastLevel::Success);
-            break;
-        }
-
-        case DaemonEventKind::FileExported: {
+        },
+        [&](FileExportedPayload& p) {
             state_.busy_export = false;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "文件导出失败", "Export Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                break;
+                return;
             }
             char sz_buf[64] = {};
             std::snprintf(sz_buf, sizeof(sz_buf), "%.1f KB -> %s",
-                          static_cast<double>(ev.bytes_written) / 1024.0,
-                          std::filesystem::path(ev.saved_path).filename().string().c_str());
-            push_toast_(ev.label + tr_cstr(lang, " 已导出", " Exported"), sz_buf, ToastLevel::Success, 5.0f);
+                          static_cast<double>(p.bytes_written) / 1024.0,
+                          std::filesystem::path(p.saved_path).filename().string().c_str());
+            push_toast_(p.label + tr_cstr(lang, " 已导出", " Exported"), sz_buf, ToastLevel::Success, 5.0f);
             fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "ピカッ!");
-            break;
-        }
-
-        case DaemonEventKind::ToastError: {
+        },
+        [&](ToastErrorPayload&) {
             push_toast_(tr_cstr(lang, "工作台错误", "Studio Error"), ev.error, ToastLevel::Error);
-            break;
-        }
-    }
+        },
+    }, ev.payload);
 }
 
 void StudioApp::poll_file_dialogs_() {
@@ -1319,10 +1270,6 @@ void StudioApp::sync_node_draft_if_needed_() noexcept {
                                     state_.active_dom->nodes[static_cast<size_t>(state_.selected_node_idx)]);
     }
 }
-
-// ============================================================================
-// Domain Actions & Lookups
-// ============================================================================
 
 const Work* StudioApp::current_work_() const noexcept {
     for (const auto& w : state_.works) {
@@ -1547,7 +1494,7 @@ void StudioApp::trigger_source_probe_(const std::string& manga_id_override) {
     if (state_.demo_mode) {
         sd.result = SourceBrowseResult{};
         if (manga_id_override.empty()) {
-            sd.result.kind = "comics";
+            sd.result.kind = SourceBrowseKind::Comics;
             sd.result.title = tr_cstr(state_.ui_lang, "MangaDex 搜索（演示）", "MangaDex Search (Demo)");
             sd.result.source_kind = "mangadex";
             sd.result.comics = {
@@ -1555,7 +1502,7 @@ void StudioApp::trigger_source_probe_(const std::string& manga_id_override) {
                 SourceComicEntry{.id = "demo_md_2", .title = "Stardust Chronicle", .source_kind = "mangadex", .format_profile = "manga_rtl", .languages = {"ja"}},
             };
         } else {
-            sd.result.kind = "chapters";
+            sd.result.kind = SourceBrowseKind::Chapters;
             sd.result.title = sd.selected_manga_title.empty() ? tr_cstr(state_.ui_lang, "已选漫画", "Selected Manga") : sd.selected_manga_title;
             sd.result.source_kind = "mangadex";
             sd.result.chapters = {
@@ -1634,16 +1581,11 @@ void StudioApp::update_window_progress_() noexcept {
     }
 }
 
-// ============================================================================
-// Main Frame Orchestration (tick_and_render)
-// ============================================================================
-
 void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     if (!ctx_) return;
     state_.viewport = viewport_size;
     state_.last_frame_stats = etch::frame_stats(ctx_);
 
-    // 1. Drain async daemon inbox, OS file dialogs, dropped files, thumbs, and shortcuts.
     drain_daemon_events_();
     poll_file_dialogs_();
     poll_dropped_files_();
@@ -1651,7 +1593,6 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     handle_triggered_commands_();
     sync_node_draft_if_needed_();
 
-    // 2. Smooth Oklab theme crossfade via Etch spring + Sakuga VFX physics tick.
     const float target_theme = state_.dark_mode ? 1.0f : 0.0f;
     const float next_blend = etch::spring(kThemeSpringId, target_theme, state_.theme_blend, etch::SpringSpec::fluid());
     state_.theme_blend = std::clamp(next_blend, 0.0f, 1.0f);
@@ -1662,11 +1603,9 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     fx_.tick(dt, ctx_);
     tick_toasts_(dt);
 
-    // 3. Keep Inlay narrative & telemetry panels synced (strict 0 JS ticks when unchanged).
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
     inlay_panels_.sync_telemetry_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, palette_, state_.last_frame_stats, state_.ui_lang);
 
-    // 4. Root workstation shell (Column: TitleBar -> Workspace -> StatusBar) + Overlays.
     const etch::Vec2 shake = fx_.shake_offset();
     const bool apply_shake = (std::fabs(shake.x) > 0.05f || std::fabs(shake.y) > 0.05f);
     if (apply_shake) {
@@ -1693,7 +1632,6 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     render_workspace_();
     render_status_bar_();
 
-    // Floating overlays (modals, OS drag-and-drop overlay, toasts, fullscreen Sakuga VFX).
     render_modals_();
     render_drag_drop_overlay_();
     render_toasts_();
@@ -1705,10 +1643,6 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
         etch::pop_layer();
     }
 }
-
-// ============================================================================
-// Top-Level Chrome: Borderless TitleBar, 3-Zone Split, StatusBar, Toasts
-// ============================================================================
 
 void StudioApp::render_title_bar_() {
     const uint32_t kTitleBarId = etch::id("prismt_title_bar");
@@ -1750,7 +1684,6 @@ void StudioApp::render_title_bar_() {
         .has_label = true,
     });
 
-    // Left: Prism-T Ink Emblem + Wordmark + Breadcrumb
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::fit(),
@@ -1777,14 +1710,12 @@ void StudioApp::render_title_bar_() {
         .wrap = false,
     });
 
-    // Hairline separator
     etch::box({
         .width = etch::Sizing::fixed(1.0f),
         .height = etch::Sizing::fixed(14.0f),
         .background = palette_.border_strong,
     });
 
-    // Active Work / Page Breadcrumb
     const UiLang lang = state_.ui_lang;
     const Work* w = current_work_();
     const PageSummary* pg = current_page_summary_();
@@ -1809,10 +1740,8 @@ void StudioApp::render_title_bar_() {
     });
     etch::end_box();
 
-    // Flexible drag spacer
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f), .window_drag_passthrough = true});
 
-    // Center: Zed-style clickable Command Bar pill
     const uint32_t kCmdBarId = etch::id("prismt_title_cmd_bar");
     if (etch::hovered(kCmdBarId)) etch::set_cursor(etch::Cursor::Hand);
     const float cmd_w = std::clamp(state_.viewport.x * 0.24f, 220.0f, 340.0f);
@@ -1863,10 +1792,8 @@ void StudioApp::render_title_bar_() {
         open_modal(ActiveModal::CommandPalette);
     }
 
-    // Flexible drag spacer
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f), .window_drag_passthrough = true});
 
-    // Right: Active Job Pill (clickable to toggle Job Drawer)
     if (state_.active_job && (state_.active_job->status == "running" || state_.active_job->status == "queued")) {
         const uint32_t kJobPillId = etch::id("prismt_title_job_pill");
         if (etch::hovered(kJobPillId)) etch::set_cursor(etch::Cursor::Hand);
@@ -1910,7 +1837,6 @@ void StudioApp::render_title_bar_() {
         }
     }
 
-    // Right: Daemon / Engine Status Pill
     const uint32_t kStatusPillId = etch::id("prismt_title_daemon_pill");
     if (etch::hovered(kStatusPillId)) etch::set_cursor(etch::Cursor::Hand);
     const bool online = state_.daemon_online && state_.health.engine_connected;
@@ -1962,7 +1888,6 @@ void StudioApp::render_title_bar_() {
         }
     }
 
-    // Crisp comic Language Switcher pill (`中` / `EN`) right beside VFX & Theme buttons!
     {
         const uint32_t kLangBtnId = etch::id("prismt_tb_lang");
         const bool hov = etch::hovered(kLangBtnId);
@@ -2005,7 +1930,6 @@ void StudioApp::render_title_bar_() {
         }
     }
 
-    // VFX Toggle, Theme Toggle, Settings Buttons
     if (titlebar_icon_button(etch::id("prismt_tb_vfx"), icons_.spark_vfx, state_.vfx_enabled, palette_.impact, palette_,
                              tr_cstr(lang, "开启/关闭作画 VFX 特效", "Toggle Sakuga VFX"))) {
         state_.vfx_enabled = !state_.vfx_enabled;
@@ -2139,24 +2063,25 @@ void StudioApp::render_center_column_() {
 
             const bool busy = state_.busy_rerender || state_.busy_retranslate || state_.busy_translate_box ||
                               (state_.active_job.has_value() && state_.active_job->status == "running");
-            const MangaCanvasInteraction inter = canvas_.render(
-                ctx_,
-                hint,
-                state_.active_dom ? &(*state_.active_dom) : nullptr,
-                state_.selected_node_idx,
-                state_.view_mode,
-                state_.slash_diagonal,
-                state_.tool,
-                state_.show_boxes,
-                state_.show_flow_dag,
-                state_.loupe_enabled,
-                busy,
-                palette_,
-                fonts_,
-                icons_,
-                &fx_,
-                1.0f / 60.0f,
-                state_.ui_lang);
+            const MangaCanvasInteraction inter = canvas_.render({
+                .ctx = ctx_,
+                .viewport_hint = hint,
+                .dom = state_.active_dom ? &(*state_.active_dom) : nullptr,
+                .selected_node_idx = state_.selected_node_idx,
+                .view_mode = state_.view_mode,
+                .slash_diagonal = state_.slash_diagonal,
+                .tool = state_.tool,
+                .show_boxes = state_.show_boxes,
+                .show_flow_dag = state_.show_flow_dag,
+                .loupe_enabled = state_.loupe_enabled,
+                .job_busy = busy,
+                .palette = palette_,
+                .fonts = fonts_,
+                .icons = icons_,
+                .fx = &fx_,
+                .dt = 1.0f / 60.0f,
+                .ui_lang = state_.ui_lang,
+            });
 
             state_.last_canvas_zoom = inter.current_zoom;
 
@@ -2191,7 +2116,7 @@ void StudioApp::render_center_column_() {
                 manual.reading_order = next_order;
                 manual.bbox = inter.drawn_bbox;
                 manual.bubble_kind = "speech_oval";
-                manual.track = "primary";
+                manual.track = TextTrack::Primary;
                 manual.style.orientation = (inter.drawn_bbox[3] >= inter.drawn_bbox[2]) ? "vertical" : "horizontal";
                 state_.active_dom->add_manual_node(manual);
                 const int new_idx = static_cast<int>(state_.active_dom->nodes.size()) - 1;
@@ -2311,7 +2236,6 @@ void StudioApp::render_status_bar_() {
 
     etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(12.0f), .background = palette_.border_strong});
 
-    // Active tool + page dimensions + zoom%
     const char* tool_name = (state_.tool == CanvasTool::DrawBox) ? tr_cstr(lang, "框选", "DRAW BOX")
                           : ((state_.tool == CanvasTool::Pan) ? tr_cstr(lang, "平移", "PAN") : tr_cstr(lang, "选择", "SELECT"));
     char page_info[96] = {};
@@ -2332,7 +2256,6 @@ void StudioApp::render_status_bar_() {
 
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
 
-    // Right metrics: L_inf == 0 verified seal, node/review counters, 4-state connection dot, GPU batch stats
     if (state_.active_dom) {
         const bool exact_ok = (state_.active_dom->metrics.unmasked_linf == 0);
         const etch::Color seal_col = exact_ok ? palette_.cyan : palette_.danger;
@@ -2378,7 +2301,6 @@ void StudioApp::render_status_bar_() {
 
     etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(12.0f), .background = palette_.border_strong});
 
-    // Accurate 4-state connection indicator: SSE (emerald) / HTTP (cyan) / DEMO (indigo) / OFFLINE (amber)
     etch::Color conn_dot = palette_.amber;
     etch::Str conn_txt = tr(lang, "离线", "OFFLINE");
     if (state_.sse_connected) {
@@ -2410,7 +2332,6 @@ void StudioApp::render_status_bar_() {
     });
     etch::end_box();
 
-    // Etch GPU driver + draw calls telemetry
     char gpu_buf[64] = {};
     std::snprintf(gpu_buf, sizeof(gpu_buf), "%s · %u DC",
                   state_.gpu_driver_label.c_str(),
@@ -2572,4 +2493,4 @@ void StudioApp::render_drag_drop_overlay_() {
     etch::end_box();
 }
 
-} // namespace prismt
+}

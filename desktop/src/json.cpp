@@ -95,7 +95,7 @@ void write_number(std::string& out, double d) {
         out.push_back('0');
         return;
     }
-    constexpr double kMaxExactInt = 9007199254740992.0; // 2^53
+    constexpr double kMaxExactInt = 9007199254740992.0;
     if (d >= -kMaxExactInt && d <= kMaxExactInt && std::trunc(d) == d) {
         const auto iv = static_cast<int64_t>(d);
         char buf[32];
@@ -402,7 +402,7 @@ private:
     }
 
     bool parse_array(JsonValue& out, int depth) {
-        ++pos_; // skip '['
+        ++pos_;
         JsonValue::Array arr;
         skip_ws();
         if (pos_ < src_.size() && src_[pos_] == ']') {
@@ -431,7 +431,7 @@ private:
     }
 
     bool parse_object(JsonValue& out, int depth) {
-        ++pos_; // skip '{'
+        ++pos_;
         JsonValue::Object obj;
         skip_ws();
         if (pos_ < src_.size() && src_[pos_] == '}') {
@@ -481,7 +481,7 @@ private:
     }
 };
 
-} // namespace
+}
 
 bool JsonValue::as_bool(bool def) const noexcept {
     if (const auto* p = std::get_if<bool>(&data_)) {
@@ -670,4 +670,4 @@ JsonParseResult parse_json(std::string_view input) {
     return parser.parse();
 }
 
-} // namespace prismt
+}

@@ -170,7 +170,7 @@ etch::FuzzyMatchResult match_bilingual(std::string_view query,
     return best;
 }
 
-} // namespace
+}
 
 std::vector<StudioApp::PaletteEntry> StudioApp::query_palette(std::string_view query) const {
     const UiLang lang = state_.ui_lang;
@@ -192,7 +192,7 @@ std::vector<StudioApp::PaletteEntry> StudioApp::query_palette(std::string_view q
         }
 
         PaletteEntry e;
-        e.kind = 0u;
+        e.kind = PaletteEntryKind::Command;
         e.cmd_id = cmd.id;
         e.title_zh = cmd.title_zh;
         e.category_zh = cmd.category_zh;
@@ -214,7 +214,7 @@ std::vector<StudioApp::PaletteEntry> StudioApp::query_palette(std::string_view q
             score = fm.score + 120;
         }
         PaletteEntry e;
-        e.kind = 1u;
+        e.kind = PaletteEntryKind::Work;
         e.entity_id = w.id;
         e.title_zh = w.title;
         e.category_zh = "作品";
@@ -238,7 +238,7 @@ std::vector<StudioApp::PaletteEntry> StudioApp::query_palette(std::string_view q
             score = fm.score + 100;
         }
         PaletteEntry e;
-        e.kind = 2u;
+        e.kind = PaletteEntryKind::Page;
         e.entity_id = pg.id;
         e.title_zh = pg.filename;
         e.category_zh = "页面";
@@ -259,10 +259,6 @@ std::vector<StudioApp::PaletteEntry> StudioApp::query_palette(std::string_view q
     }
     return entries;
 }
-
-// ============================================================================
-// Modal Presence Dispatcher
-// ============================================================================
 
 void StudioApp::render_modals_() {
     const auto pres_pal = etch::presence(etch::id("prismt_pres_palette"),
@@ -287,10 +283,6 @@ void StudioApp::render_modals_() {
     }
 }
 
-// ============================================================================
-// 1. Zed × Manga Command Palette (Ctrl+K / Ctrl+Shift+P)
-// ============================================================================
-
 void StudioApp::render_command_palette_(float opacity) {
     const UiLang lang = state_.ui_lang;
     const uint32_t kBackdropId = etch::id("prismt_pal_backdrop");
@@ -299,7 +291,6 @@ void StudioApp::render_command_palette_(float opacity) {
 
     etch::push_layer({.opacity = opacity});
 
-    // Kawase BlurGlass backdrop scrim
     etch::begin_box({
         .id = kBackdropId,
         .axis = etch::Axis::Col,
@@ -345,7 +336,6 @@ void StudioApp::render_command_palette_(float opacity) {
         .has_label = true,
     });
 
-    // Top search row
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -375,7 +365,6 @@ void StudioApp::render_command_palette_(float opacity) {
     }
     etch::end_box();
 
-    // Build bilingual fuzzy-ranked command + works + pages list
     const std::vector<PaletteEntry> entries = query_palette(state_.palette_state.query);
 
     if (!entries.empty()) {
@@ -395,7 +384,6 @@ void StudioApp::render_command_palette_(float opacity) {
         triggered_idx = state_.palette_state.selected_row;
     }
 
-    // Results list (exact integral row height: N*34 + (N-1)*2 + 12px padding -> zero half-clipped rows!)
     const size_t vis_rows = std::clamp<size_t>(entries.size(), 2u, 8u);
     const float list_h = static_cast<float>(vis_rows) * 34.0f + static_cast<float>(vis_rows - 1u) * 2.0f + 12.0f;
     etch::begin_box({
@@ -491,7 +479,6 @@ void StudioApp::render_command_palette_(float opacity) {
     }
     etch::end_box();
 
-    // Footer hints bar
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -531,23 +518,23 @@ void StudioApp::render_command_palette_(float opacity) {
     if (triggered_idx >= 0 && static_cast<size_t>(triggered_idx) < entries.size()) {
         const auto chosen = entries[static_cast<size_t>(triggered_idx)];
         close_modal();
-        if (chosen.kind == 0u) {
-            execute_command_id_(chosen.cmd_id);
-        } else if (chosen.kind == 1u) {
-            select_work_(chosen.entity_id, true);
-            state_.left_dock_open = true;
-            state_.left_tab = LeftDockTab::Pages;
-        } else if (chosen.kind == 2u) {
-            select_page_(chosen.entity_id);
+        switch (chosen.kind) {
+            case PaletteEntryKind::Command:
+                execute_command_id_(chosen.cmd_id);
+                break;
+            case PaletteEntryKind::Work:
+                select_work_(chosen.entity_id, true);
+                state_.left_dock_open = true;
+                state_.left_tab = LeftDockTab::Pages;
+                break;
+            case PaletteEntryKind::Page:
+                select_page_(chosen.entity_id);
+                break;
         }
     } else if (etch::clicked(kBackdropId)) {
         close_modal();
     }
 }
-
-// ============================================================================
-// 2. Import & Translate Manga Modal (Ctrl+O)
-// ============================================================================
 
 void StudioApp::render_import_modal_(float opacity) {
     const UiLang lang = state_.ui_lang;
@@ -597,7 +584,6 @@ void StudioApp::render_import_modal_(float opacity) {
         .has_label = true,
     });
 
-    // Header
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -622,7 +608,6 @@ void StudioApp::render_import_modal_(float opacity) {
     }
     etch::end_box();
 
-    // Body
     etch::begin_box({
         .axis = etch::Axis::Col,
         .width = etch::Sizing::grow(),
@@ -631,7 +616,6 @@ void StudioApp::render_import_modal_(float opacity) {
         .scroll_y = true,
     });
 
-    // File pickers row
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f, .align_y = etch::AlignY::Center});
     if (comic_button(etch::id("prismt_imp_pick_files"), tr(lang, "选择漫画页 / CBZ...", "Choose Pages / CBZ..."), icons_.folder,
                      ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport, false, 30.0f)) {
@@ -662,7 +646,6 @@ void StudioApp::render_import_modal_(float opacity) {
     }
     etch::end_box();
 
-    // Selected files preview box
     etch::begin_box({
         .axis = etch::Axis::Col,
         .width = etch::Sizing::grow(),
@@ -711,7 +694,6 @@ void StudioApp::render_import_modal_(float opacity) {
     }
     etch::end_box();
 
-    // Work Title & Chapter Title
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f});
     etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
     etch::text(tr(lang, "作品名称", "WORK TITLE"), {.color = palette_.ink_muted, .font_size_px = 10.5f, .font_id = fonts_.mono});
@@ -725,7 +707,6 @@ void StudioApp::render_import_modal_(float opacity) {
     etch::end_box();
     etch::end_box();
 
-    // Format Profile + Target Lang
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Bottom});
     etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
     etch::text(tr(lang, "版式配置", "FORMAT PROFILE"), {.color = palette_.ink_muted, .font_size_px = 10.5f, .font_id = fonts_.mono});
@@ -747,7 +728,6 @@ void StudioApp::render_import_modal_(float opacity) {
     etch::end_box();
     etch::end_box();
 
-    // Analyze-only toggle
     etch::checkbox({
         .id = etch::id("prismt_imp_analyze_only"),
         .label = tr(lang, "仅视觉分析（仅执行 Z0 去字修复与 OCR，不调用 LLM 接口）",
@@ -759,7 +739,6 @@ void StudioApp::render_import_modal_(float opacity) {
     });
     etch::end_box();
 
-    // Footer buttons
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -804,10 +783,6 @@ void StudioApp::render_import_modal_(float opacity) {
         close_modal();
     }
 }
-
-// ============================================================================
-// 3. Studio, Engine & LLM Settings Modal (Ctrl+,)
-// ============================================================================
 
 void StudioApp::render_settings_modal_(float opacity) {
     const UiLang lang = state_.ui_lang;
@@ -857,7 +832,6 @@ void StudioApp::render_settings_modal_(float opacity) {
         .has_label = true,
     });
 
-    // Header
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -882,7 +856,6 @@ void StudioApp::render_settings_modal_(float opacity) {
     }
     etch::end_box();
 
-    // Scrollable settings body
     etch::begin_box({
         .id = etch::id("prismt_set_body"),
         .axis = etch::Axis::Col,
@@ -895,7 +868,6 @@ void StudioApp::render_settings_modal_(float opacity) {
         .scroll_y = true,
     });
 
-    // 0. Studio UI Language & Theme section
     zed_section_header(tr(lang, "工作台界面", "STUDIO INTERFACE"),
                        tr(lang, "实时切换", "INSTANT SWITCH"),
                        palette_, fonts_, palette_.primary);
@@ -927,7 +899,6 @@ void StudioApp::render_settings_modal_(float opacity) {
     etch::end_box();
     etch::end_box();
 
-    // 1. Daemon Control Plane section
     const etch::Str ctrl_status = state_.demo_mode
         ? tr(lang, "演示模式", "DEMO MODE")
         : (state_.daemon_online ? tr(lang, "已连接", "CONNECTED") : tr(lang, "未连接", "OFFLINE"));
@@ -970,7 +941,6 @@ void StudioApp::render_settings_modal_(float opacity) {
     }
     etch::end_box();
 
-    // 2. Compute Engine & Device
     zed_section_header(tr(lang, "光学算子引擎", "OPTICAL COMPUTE ENGINE"),
                        to_etch_str(state_.health.gpu_name.empty() ? state_.health.active_device : state_.health.gpu_name),
                        palette_, fonts_, palette_.cyan);
@@ -1014,14 +984,12 @@ void StudioApp::render_settings_modal_(float opacity) {
     etch::end_box();
     etch::end_box();
 
-    // 3. LLM Narrative Compiler section
     const std::string key_meta = sd.bundle.llm_api_key_set
         ? (std::string(tr_cstr(lang, "已存密钥: ", "KEY: ")) + sd.bundle.llm_api_key_masked)
         : std::string(tr_cstr(lang, "未设密钥", "NO KEY"));
     zed_section_header(tr(lang, "叙事编译器 (OpenAI 兼容 LLM)", "NARRATIVE COMPILER (OPENAI-COMPATIBLE LLM)"),
                        to_etch_str(key_meta), palette_, fonts_, palette_.impact);
 
-    // Local presets chips when available
     if (!sd.bundle.local_presets.empty()) {
         etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 5.0f});
         for (size_t i = 0u; i < sd.bundle.local_presets.size(); ++i) {
@@ -1072,7 +1040,6 @@ void StudioApp::render_settings_modal_(float opacity) {
     });
     etch::end_box();
 
-    // Reasoning effort + batch size
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center});
     etch::text(tr(lang, "推理深度：", "REASONING:"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
     for (size_t i = 0u; i < kReasoningEfforts.size(); ++i) {
@@ -1103,14 +1070,12 @@ void StudioApp::render_settings_modal_(float opacity) {
     }
     etch::end_box();
 
-    // Vision / Prepass / Audit toggles
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 14.0f, .wrap = true});
     etch::checkbox({.id = etch::id("prismt_set_vis"), .label = tr(lang, "视觉多模态翻译", "Vision Multimodal"), .checked = &sd.llm_vision, .box_size_px = 15.0f, .font_size_px = 12.0f, .accent = palette_.primary});
     etch::checkbox({.id = etch::id("prismt_set_pre"), .label = tr(lang, "源文预转录通道", "Source Prepass"), .checked = &sd.llm_prepass, .box_size_px = 15.0f, .font_size_px = 12.0f, .accent = palette_.primary});
     etch::checkbox({.id = etch::id("prismt_set_aud"), .label = tr(lang, "整页视觉二审", "Vision Audit"), .checked = &sd.llm_audit, .box_size_px = 15.0f, .font_size_px = 12.0f, .accent = palette_.impact});
     etch::end_box();
 
-    // Live LLM Test result banner
     if (sd.test_result.has_value()) {
         const auto& tres = *sd.test_result;
         const etch::Color col = tres.ok ? palette_.emerald : palette_.danger;
@@ -1154,7 +1119,6 @@ void StudioApp::render_settings_modal_(float opacity) {
 
     etch::end_box();
 
-    // Footer actions
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -1208,4 +1172,4 @@ void StudioApp::render_settings_modal_(float opacity) {
     }
 }
 
-} // namespace prismt
+}

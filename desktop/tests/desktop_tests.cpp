@@ -35,14 +35,9 @@ void check_impl(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
 
-// ============================================================================
-// 1. RFC-8259 JSON Parser & Serializer Tests
-// ============================================================================
-
 void test_json_rfc8259() {
     using namespace prismt;
 
-    // Basic types, escapes, CJK UTF-8, UTF-16 surrogate pair emoji (\uD83C\uDF38 -> U+1F338 cherry blossom).
     const std::string sample = R"({
         "z_key": "ごめんね、先輩\n\"了解\"\\/\b\f\r\t",
         "a_emoji": "\uD83C\uDF38桜\u0041",
@@ -55,7 +50,6 @@ void test_json_rfc8259() {
     CHECK(parsed.ok);
     CHECK(parsed.value.is_object());
 
-    // Key order preserved: z_key, a_emoji, m_nums, flags, nested.
     const auto& obj = parsed.value.as_object();
     CHECK(obj.size() == 5);
     CHECK(obj[0].first == "z_key");
@@ -64,12 +58,10 @@ void test_json_rfc8259() {
     CHECK(obj[3].first == "flags");
     CHECK(obj[4].first == "nested");
 
-    // Escapes and surrogate pair decoded to exact UTF-8.
     CHECK(parsed.value.get_string("z_key") == "ごめんね、先輩\n\"了解\"\\/\b\f\r\t");
     const std::string expected_emoji = std::string("\xF0\x9F\x8C\xB8") + "桜A";
     CHECK(parsed.value.get_string("a_emoji") == expected_emoji);
 
-    // Numbers & booleans & null.
     const auto& nums = parsed.value.at("m_nums");
     CHECK(nums.is_array() && nums.size() == 6);
     CHECK(nums.at(0).as_int() == 0);
@@ -84,7 +76,6 @@ void test_json_rfc8259() {
     CHECK(flags.at(1).is_bool() && flags.at(1).as_bool() == false);
     CHECK(flags.at(2).is_null());
 
-    // Serialization preserves key order and emits exact integers without ".0" for Go compatibility.
     const std::string compact = parsed.value.dump(false);
     const size_t pos_z = compact.find("\"z_key\"");
     const size_t pos_a = compact.find("\"a_emoji\"");
@@ -94,7 +85,6 @@ void test_json_rfc8259() {
     CHECK(compact.find("-42,") != std::string::npos);
     CHECK(compact.find("9007199254740991") != std::string::npos);
 
-    // Roundtrip equality (compact & pretty).
     const auto reparsed = parse_json(compact);
     CHECK(reparsed.ok);
     CHECK(reparsed.value == parsed.value);
@@ -103,13 +93,11 @@ void test_json_rfc8259() {
     CHECK(reparsed_pretty.ok);
     CHECK(reparsed_pretty.value == parsed.value);
 
-    // Mutating existing key preserves key order.
     JsonValue mutated = parsed.value;
     mutated.set("a_emoji", "updated");
     CHECK(mutated.as_object()[1].first == "a_emoji");
     CHECK(mutated.get_string("a_emoji") == "updated");
 
-    // Strict RFC-8259 malformed inputs must fail with ok == false.
     const char* bad_inputs[] = {
         "",
         "   ",
@@ -122,9 +110,9 @@ void test_json_rfc8259() {
         "1e",
         "\"raw\nnewline\"",
         "\"\\x41\"",
-        "\"\\uD83C\"",              // lone high surrogate
-        "\"\\uDF38\"",              // lone low surrogate
-        "\"\\uD83C\\u0041\"",       // high surrogate + non-low surrogate
+        "\"\\uD83C\"",
+        "\"\\uDF38\"",
+        "\"\\uD83C\\u0041\"",
         "{} trailing",
         "tru",
         "nul",
@@ -136,10 +124,6 @@ void test_json_rfc8259() {
         CHECK(!res.error.empty());
     }
 }
-
-// ============================================================================
-// 2. PageDomModel Parsing & Lossless Node Mutation Tests
-// ============================================================================
 
 void test_page_dom_lossless_mutation() {
     using namespace prismt;
@@ -275,7 +259,6 @@ void test_page_dom_lossless_mutation() {
     CHECK(model.metrics.unmasked_linf == 0);
     CHECK(model.metrics.deep_fusion_nodes == 1);
 
-    // Mutate node 0 text, style, bbox, and review state.
     TextNodeView edited = model.nodes[0];
     edited.target_text = "学长，请等一下！";
     edited.bbox = {124, 242, 186, 315};
@@ -284,7 +267,6 @@ void test_page_dom_lossless_mutation() {
     edited.uncertainty.needs_review = false;
     CHECK(model.apply_node_edit(0, edited));
 
-    // Verify mutated fields updated cleanly.
     const JsonValue& raw_n0 = model.raw_dom.at("nodes").at(0);
     CHECK(raw_n0.get_string("target_text") == "学长，请等一下！");
     CHECK(raw_n0.at("bbox").at(0).as_int() == 124);
@@ -292,10 +274,8 @@ void test_page_dom_lossless_mutation() {
     CHECK(raw_n0.at("style").get_string("font_category") == "mincho");
     CHECK(raw_n0.at("style").at("fg_color_rgba").at(2).as_int() == 74);
     CHECK(raw_n0.at("uncertainty").get_bool("needs_review") == false);
-    // Stale target_segments cleared because target_text changed.
     CHECK(raw_n0.at("target_segments").is_array() && raw_n0.at("target_segments").empty());
 
-    // CRITICAL lossless invariants: untouched heavy fields remain bit-for-bit identical!
     CHECK(raw_n0.at("patches").get_string("clean_z0_png_b64") == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB_CLEAN_Z0");
     CHECK(raw_n0.at("patches").get_string("z2_occluder_mask_png_b64") == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB_Z2_MASK");
     CHECK(raw_n0.at("patches").get_string("shading_map_png_b64") == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB_SHADING");
@@ -306,7 +286,6 @@ void test_page_dom_lossless_mutation() {
     CHECK(model.raw_dom.at("seam_slices").at(1).get_string("filename") == "slice_02.png");
     CHECK(model.metrics.needs_review_nodes == 0);
 
-    // Add manual node & delete node.
     TextNodeView manual;
     manual.id = "manual_box_1";
     manual.bbox = {50, 60, 140, 80};
@@ -322,80 +301,87 @@ void test_page_dom_lossless_mutation() {
     CHECK(model.raw_dom.at("nodes").size() == 2);
     CHECK(model.nodes[1].id == "manual_box_1");
 
-    // Verify rerender payload contract for POST /api/v1/pages/{id}/rerender.
     const JsonValue rerender = model.build_rerender_payload("zh-CN", true);
     CHECK(rerender.get_string("target_lang") == "zh-CN");
     CHECK(rerender.get_bool("mark_reviewed") == true);
     CHECK(rerender.at("dom").at("nodes").size() == 2);
     const std::string dumped = rerender.dump();
-    CHECK(dumped.find("[124,242,186,315]") != std::string::npos); // exact ints for Go json.Unmarshal
+    CHECK(dumped.find("[124,242,186,315]") != std::string::npos);
 
-    // Schema parity: track defaults to "primary" and NodeDraft maps legacy "dialogue" -> "primary" / "aside" -> "aside".
     {
         TextNodeView def_node;
-        CHECK(def_node.track == "primary");
+        CHECK(def_node.track == TextTrack::Primary);
+        CHECK(parse_text_track("primary") == TextTrack::Primary);
+        CHECK(parse_text_track("dialogue") == TextTrack::Primary);
+        CHECK(parse_text_track("aside") == TextTrack::Aside);
+        CHECK(std::string_view(text_track_wire_name(TextTrack::Primary)) == "primary");
+        CHECK(std::string_view(text_track_wire_name(TextTrack::Aside)) == "aside");
 
         const auto parsed_no_track = parse_json(R"({"id":"n_def","bbox":[0,0,10,10]})");
         CHECK(parsed_no_track.ok);
-        CHECK(parse_text_node(parsed_no_track.value).track == "primary");
+        CHECK(parse_text_node(parsed_no_track.value).track == TextTrack::Primary);
+
+        const auto parsed_legacy_dlg = parse_json(R"({"id":"n_dlg","track":"dialogue","bbox":[0,0,10,10]})");
+        CHECK(parsed_legacy_dlg.ok);
+        CHECK(parse_text_node(parsed_legacy_dlg.value).track == TextTrack::Primary);
+
+        const auto parsed_aside = parse_json(R"({"id":"n_asd","track":"aside","bbox":[0,0,10,10]})");
+        CHECK(parsed_aside.ok);
+        CHECK(parse_text_node(parsed_aside.value).track == TextTrack::Aside);
 
         PageDomModel track_dom;
         track_dom.raw_dom.set("nodes", JsonValue::array());
         TextNodeView m1;
         m1.id = "m_primary";
-        m1.track.clear(); // must default to "primary"
         track_dom.add_manual_node(m1);
-        CHECK(track_dom.nodes[0].track == "primary");
+        CHECK(track_dom.nodes[0].track == TextTrack::Primary);
         CHECK(track_dom.raw_dom.at("nodes").at(0).get_string("track") == "primary");
 
-        TextNodeView legacy_dlg;
-        legacy_dlg.track = "dialogue";
+        TextNodeView legacy_dlg = parse_text_node(parsed_legacy_dlg.value);
         NodeDraft draft;
         draft.sync_from(1, 0, legacy_dlg);
-        CHECK(draft.track_idx == 0);
+        CHECK(draft.track == TextTrack::Primary);
         draft.apply_to(legacy_dlg);
-        CHECK(legacy_dlg.track == "primary");
+        CHECK(legacy_dlg.track == TextTrack::Primary);
 
         TextNodeView aside_node;
-        aside_node.track = "aside";
+        aside_node.track = TextTrack::Aside;
         draft.sync_from(1, 0, aside_node);
-        CHECK(draft.track_idx == 1);
+        CHECK(draft.track == TextTrack::Aside);
         draft.apply_to(aside_node);
-        CHECK(aside_node.track == "aside");
+        CHECK(aside_node.track == TextTrack::Aside);
 
         CHECK(track_dom.apply_node_edit(0, aside_node));
         CHECK(track_dom.raw_dom.at("nodes").at(0).get_string("track") == "aside");
-        draft.track_idx = 0;
+        draft.track = TextTrack::Primary;
         draft.apply_to(aside_node);
         CHECK(track_dom.apply_node_edit(0, aside_node));
         CHECK(track_dom.raw_dom.at("nodes").at(0).get_string("track") == "primary");
     }
 
-    // 0-based and 1-based reading_order display deduplication.
     {
-        PageDomModel zero_based;
-        for (int k = 0; k < 6; ++k) {
-            TextNodeView n;
-            n.id = "z_" + std::to_string(k);
-            n.reading_order = k;
-            zero_based.nodes.push_back(n);
-        }
+        const auto zero_json = parse_json(R"({"nodes":[
+            {"id":"z_0","reading_order":0},{"id":"z_1","reading_order":1},{"id":"z_2","reading_order":2},
+            {"id":"z_3","reading_order":3},{"id":"z_4","reading_order":4},{"id":"z_5","reading_order":5}
+        ]})");
+        CHECK(zero_json.ok);
+        const PageDomModel zero_based = PageDomModel::parse_from_page_dom_response(zero_json.value);
+        CHECK(zero_based.zero_based_reading_order);
         for (size_t k = 0; k < 6u; ++k) {
             CHECK(display_reading_order(zero_based, k) == static_cast<int>(k + 1u));
         }
 
-        PageDomModel one_based;
-        for (int k = 1; k <= 4; ++k) {
-            TextNodeView n;
-            n.id = "o_" + std::to_string(k);
-            n.reading_order = k;
-            one_based.nodes.push_back(n);
-        }
+        const auto one_json = parse_json(R"({"nodes":[
+            {"id":"o_1","reading_order":1},{"id":"o_2","reading_order":2},
+            {"id":"o_3","reading_order":3},{"id":"o_4","reading_order":4}
+        ]})");
+        CHECK(one_json.ok);
+        const PageDomModel one_based = PageDomModel::parse_from_page_dom_response(one_json.value);
+        CHECK(!one_based.zero_based_reading_order);
         for (size_t k = 0; k < 4u; ++k) {
             CHECK(display_reading_order(one_based, k) == static_cast<int>(k + 1u));
         }
 
-        // Compact restoration labels for narrow 356px Narrative tables.
         CHECK(short_restoration_label("structure_tensor_line") == "tensor_line");
         CHECK(short_restoration_label("fft_halftone_lattice") == "fft_halftone");
         CHECK(short_restoration_label("light_lettering_gradient") == "light_grad");
@@ -406,14 +392,9 @@ void test_page_dom_lossless_mutation() {
     }
 }
 
-// ============================================================================
-// 3. Real prismtd API Response Fixtures Parsing Tests
-// ============================================================================
-
 void test_domain_fixtures() {
     using namespace prismt;
 
-    // HealthInfo
     {
         const auto p = parse_json(R"({
             "status": "ok",
@@ -453,7 +434,6 @@ void test_domain_fixtures() {
         CHECK(h.cuda_available);
     }
 
-    // StoreStats + Works + Pages
     {
         const auto ps = parse_json(R"({"works":4,"pages":128,"needs_review":7,"characters":15,"glossary_size":42})");
         CHECK(ps.ok);
@@ -480,7 +460,6 @@ void test_domain_fixtures() {
         CHECK(pages.size() == 1 && pages[0].id == 101 && pages[0].status == "reviewed");
     }
 
-    // JobSnapshot & SSE jobs envelope
     {
         const auto pj = parse_json(R"({
             "version": 19,
@@ -533,7 +512,6 @@ void test_domain_fixtures() {
         CHECK(active.has_value() && active->completed_units == 4);
     }
 
-    // RuntimeSettings + SettingsBundle + TestLlmOutcome
     {
         const auto pset = parse_json(R"({
             "settings": {
@@ -576,7 +554,6 @@ void test_domain_fixtures() {
         CHECK(tlo.ok && tlo.latency_ms == 642 && tlo.model == "gpt-4o");
     }
 
-    // WorkPersonas
     {
         const auto pper = parse_json(R"({
             "characters": [{"id":1,"work_id":11,"cluster_key":"spk_0","name_raw":"フリーレン","name_target":"芙莉莲","first_person":"私","speech_style":"淡然"}],
@@ -590,7 +567,6 @@ void test_domain_fixtures() {
         CHECK(wp.glossary.size() == 1 && wp.glossary[0].target_term == "一般攻击魔法");
     }
 
-    // Sources & BrowseResult & TranslateBoxResult
     {
         const auto psrc = parse_json(R"({
             "sources": [{"id":5,"name":"Local Komga","kind":"opds","base_url":"http://127.0.0.1:25600/opds","headers":{"Authorization":"Basic abc"},"default_profile":"manga_rtl"}],
@@ -620,7 +596,7 @@ void test_domain_fixtures() {
         })");
         CHECK(pbr.ok);
         const SourceBrowseResult br = parse_source_browse_result(pbr.value);
-        CHECK(br.kind == "chapters" && br.chapters.size() == 1 && br.chapters[0].pages.size() == 1);
+        CHECK(br.kind == SourceBrowseKind::Chapters && br.chapters.size() == 1 && br.chapters[0].pages.size() == 1);
 
         const auto pbox = parse_json(R"({"is_text":true,"source_text":"危ない！","target_text":"小心！","target_segments":["小心！"]})");
         CHECK(pbox.ok);
@@ -628,10 +604,6 @@ void test_domain_fixtures() {
         CHECK(tbr.is_text && tbr.source_text == "危ない！" && tbr.target_text == "小心！");
     }
 }
-
-// ============================================================================
-// 4. Theme, Headless Etch GPU ShaderSurface (Stage + FX), & InlayInbox Tests
-// ============================================================================
 
 struct PixelCapture {
     uint32_t width = 0;
@@ -661,7 +633,6 @@ bool capture_callback(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitc
 void test_theme_gpu_shaders_and_inbox() {
     using namespace prismt;
 
-    // Palette & Oklab theme checks.
     const MangaPalette light = sakuga_paper_palette();
     const MangaPalette dark = midnight_ink_palette();
     CHECK(!light.dark && dark.dark);
@@ -683,7 +654,6 @@ void test_theme_gpu_shaders_and_inbox() {
     CHECK(shadows.count == 2);
     CHECK(shadows.layers[0].blur_px == 0.0f && shadows.layers[0].offset.x == 4.0f);
 
-    // Headless Etch GPU context.
     etch::Context* ctx = etch::create_context({.headless = true, .respect_reduced_motion = false});
     CHECK(ctx != nullptr);
     if (!ctx) return;
@@ -704,15 +674,11 @@ void test_theme_gpu_shaders_and_inbox() {
     CHECK(icons.search != etch::kInvalidIcon);
     CHECK(icons.settings != etch::kInvalidIcon);
 
-    // Create BOTH Sakuga GPU shader surfaces.
     const etch::ShaderSurfaceId stage_id = etch::create_shader_surface(ctx, sakuga_stage_shader_desc());
     const etch::ShaderSurfaceId fx_id = etch::create_shader_surface(ctx, sakuga_fx_shader_desc());
     CHECK(stage_id != 0u);
     CHECK(fx_id != 0u);
 
-    // Upload synthetic 64x64 Raw & Composite manga test textures:
-    // Left half [0..31]: identical clean paper (#F0EEF8) -> L_inf == 0
-    // Right half [32..63]: Raw = paper (#F0EEF8), Composite = bold indigo ink (#1D1A4A) -> L_inf > 0
     constexpr uint32_t kTexSize = 64u;
     std::vector<uint8_t> raw_px(kTexSize * kTexSize * 4u);
     std::vector<uint8_t> comp_px(kTexSize * kTexSize * 4u);
@@ -775,7 +741,6 @@ void test_theme_gpu_shaders_and_inbox() {
         return ok;
     };
 
-    // Mode 0: Composite — left bright paper, right dark ink.
     PixelCapture cap_comp;
     CHECK(render_stage_mode(0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1u, cap_comp));
     {
@@ -786,7 +751,6 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(rr < 50 && rg < 50 && rb < 100 && ra == 255);
     }
 
-    // Mode 1: Raw — both left & right bright paper.
     PixelCapture cap_raw;
     CHECK(render_stage_mode(1.0f, 0.5f, 0.0f, 0.0f, 0.0f, 2u, cap_raw));
     {
@@ -795,7 +759,6 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(rr > 220 && rg > 220 && rb > 220 && ra == 255);
     }
 
-    // Mode 2a: Sakuga Split Curtain (no loupe) -> verify glowing blade core right along the diagonal cut!
     PixelCapture cap_blade;
     CHECK(render_stage_mode(2.0f, 0.5f, 0.25f, 0.0f, 0.0f, 30u, cap_blade));
     {
@@ -804,7 +767,6 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(cr > 235 && cg > 200 && cb > 220 && ca == 255);
     }
 
-    // Mode 2b: Sakuga Split Curtain with diagonal slash + loupe + scan wave -> also write headless PNG!
     const std::string png_path = "prismt_sakuga_stage_check.png";
     PixelCapture cap_split;
     CHECK(render_stage_mode(2.0f, 0.5f, 0.25f, 0.35f, 0.16f, 3u, cap_split, png_path.c_str()));
@@ -814,29 +776,23 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(std::filesystem::file_size(png_path, ec) > 100u);
         std::filesystem::remove(png_path, ec);
 
-        // Far left is Raw paper, far right is Composite dark ink.
         uint8_t lr, lg, lb, la, rr, rg, rb, ra;
         cap_split.at(8, 64, lr, lg, lb, la);
         cap_split.at(120, 64, rr, rg, rb, ra);
         CHECK(lr > 200 && rr < 60);
     }
 
-    // Mode 3: Optical Diff — unchanged left side dimmed, changed right side vivid magenta/cyan!
     PixelCapture cap_diff;
     CHECK(render_stage_mode(3.0f, 0.5f, 0.0f, 0.0f, 0.0f, 4u, cap_diff));
     {
         uint8_t lr, lg, lb, la, rr, rg, rb, ra;
         cap_diff.at(16, 64, lr, lg, lb, la);
         cap_diff.at(110, 64, rr, rg, rb, ra);
-        // Unchanged pixel dimmed well below raw 240.
         CHECK(lr < 190 && lg < 190);
-        // Changed pixel lit up strongly in vivid magenta/cyan (far brighter than raw comp's 29).
         CHECK((rr > 140 || rb > 140) && (rr > 80));
     }
 
-    // Sakuga FX shader: idle transparent (all 0) vs active shockwave + speedlines.
     {
-        // Idle: all intensities 0 -> pure black over black clear.
         etch::begin_frame(ctx, {.viewport_w = kVp, .viewport_h = kVp});
         etch::ShaderSurfaceEvalDesc eval_idle = {};
         eval_idle.width = kVp;
@@ -863,16 +819,15 @@ void test_theme_gpu_shaders_and_inbox() {
         }
         CHECK(idle_sum == 0u);
 
-        // Active FX: shockwave + speedlines + paper halftone -> non-zero glowing pixels!
         etch::begin_frame(ctx, {.viewport_w = kVp, .viewport_h = kVp});
         etch::ShaderSurfaceEvalDesc eval_active = {};
         eval_active.width = kVp;
         eval_active.height = kVp;
         eval_active.revision = 11u;
         eval_active.enabled = true;
-        eval_active.params[0] = {0.5f, 0.5f, 0.35f, 1.0f}; // shockwave ring
-        eval_active.params[1] = {0.9f, 3.0f, 0.0f, 0.0f};  // magenta speedlines on dark
-        eval_active.params[2] = {0.06f, 0.0f, 0.0f, 1.0f}; // subtle paper halftone
+        eval_active.params[0] = {0.5f, 0.5f, 0.35f, 1.0f};
+        eval_active.params[1] = {0.9f, 3.0f, 0.0f, 0.0f};
+        eval_active.params[2] = {0.06f, 0.0f, 0.0f, 1.0f};
         SDL_GPUTexture* fx_active = etch::eval_shader_surface(ctx, fx_id, eval_active);
         CHECK(fx_active != nullptr);
         etch::begin_box({.width = etch::Sizing::fixed(static_cast<float>(kVp)),
@@ -896,24 +851,23 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(active_nonzero > 100u);
     }
 
-    // Verify InlayInbox + DaemonBridge cross-thread event delivery + Etch wake_up.
     {
         DaemonBridge bridge("http://127.0.0.1:3090", "test-token");
-        bridge.start(ctx, /*enable_sse=*/false);
+        bridge.start(ctx, false);
 
         std::thread producer([&bridge]() {
             DaemonEvent e1;
-            e1.kind = DaemonEventKind::BootstrapLoaded;
             e1.ok = true;
-            e1.health.engine_connected = true;
-            e1.health.gpu_name = "Test RTX";
-            e1.stats.pages = 42;
+            auto& p1 = e1.payload.emplace<BootstrapLoadedPayload>();
+            p1.health.engine_connected = true;
+            p1.health.gpu_name = "Test RTX";
+            p1.stats.pages = 42;
             bridge.post_event(std::move(e1));
 
             DaemonEvent e2;
-            e2.kind = DaemonEventKind::JobsUpdated;
             e2.ok = true;
-            e2.sse_version = 99;
+            auto& p2 = e2.payload.emplace<JobsUpdatedPayload>();
+            p2.sse_version = 99;
             bridge.post_event(std::move(e2));
         });
         producer.join();
@@ -921,15 +875,22 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(bridge.pending_events() == 2u);
         const auto events = bridge.poll_events(16u);
         CHECK(events.size() == 2u);
-        CHECK(events[0].kind == DaemonEventKind::BootstrapLoaded);
-        CHECK(events[0].ok && events[0].health.gpu_name == "Test RTX" && events[0].stats.pages == 42);
-        CHECK(events[1].kind == DaemonEventKind::JobsUpdated && events[1].sse_version == 99u);
+        const auto* b0 = std::get_if<BootstrapLoadedPayload>(&events[0].payload);
+        CHECK(b0 != nullptr && events[0].ok && b0->health.gpu_name == "Test RTX" && b0->stats.pages == 42);
+        const auto* j1 = std::get_if<JobsUpdatedPayload>(&events[1].payload);
+        CHECK(j1 != nullptr && j1->sse_version == 99u);
         CHECK(bridge.pending_events() == 0u);
+
+        MultipartFile mf_path;
+        mf_path.source = std::filesystem::path("sample.png");
+        CHECK(std::holds_alternative<std::filesystem::path>(mf_path.source));
+        MultipartFile mf_bytes;
+        mf_bytes.source = std::vector<uint8_t>{0x89u, 0x50u, 0x4Eu, 0x47u};
+        CHECK(std::holds_alternative<std::vector<uint8_t>>(mf_bytes.source));
 
         bridge.stop();
     }
 
-    // Verify local token discovery & HttpClient configuration normalization.
     {
         const auto tmp_dir = std::filesystem::temp_directory_path() / "prismt_token_test";
         std::error_code ec;
@@ -956,10 +917,6 @@ void test_theme_gpu_shaders_and_inbox() {
     etch::set_current_context(nullptr);
 }
 
-// ============================================================================
-// 5. SakugaFxEngine + MangaCanvas Stage + Comic UI Headless Visual Test
-// ============================================================================
-
 std::string build_artifact_path(const char* filename) {
 #ifdef PRISMT_BUILD_DIR
     return (std::filesystem::path(PRISMT_BUILD_DIR) / filename).string();
@@ -985,7 +942,6 @@ void test_sakuga_vfx_and_canvas_stage() {
     CHECK(fx.enabled());
     CHECK(!fx.is_active());
 
-    // 1. Trigger CommitImpact -> active immediately; ticking 2.0s settles strictly to inactive (0% idle CPU).
     fx.trigger(SakugaBurstKind::CommitImpact, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
     CHECK(fx.is_active());
 
@@ -995,14 +951,12 @@ void test_sakuga_vfx_and_canvas_stage() {
     CHECK(!fx.is_active());
     CHECK(fx.shake_offset().x == 0.0f && fx.shake_offset().y == 0.0f);
 
-    // 2. Reduced motion suppresses triggers immediately and keeps is_active() == false.
     fx.set_reduced_motion(true);
     fx.trigger(SakugaBurstKind::CommitImpact, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
     CHECK(!fx.is_active());
     fx.trigger(SakugaBurstKind::JobComplete, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
     CHECK(!fx.is_active());
 
-    // Re-enable motion and verify toggling reduced_motion mid-burst clears immediately.
     fx.set_reduced_motion(false);
     fx.trigger(SakugaBurstKind::ExportFlash, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
     CHECK(fx.is_active());
@@ -1010,7 +964,6 @@ void test_sakuga_vfx_and_canvas_stage() {
     CHECK(!fx.is_active());
     fx.set_reduced_motion(false);
 
-    // 3. MangaCanvas synthetic demo page + Split diagonal + bubble boxes + Flow DAG + active Sakuga burst!
     MangaCanvas canvas;
     canvas.init(ctx);
     canvas.set_synthetic_demo_page(ctx);
@@ -1023,7 +976,6 @@ void test_sakuga_vfx_and_canvas_stage() {
     canvas.trigger_scan_sweep();
     canvas.trigger_border_flash();
 
-    // Trigger a vivid CommitImpact burst right near the split blade and advance 0.14s to peak anime frame!
     fx.trigger(SakugaBurstKind::CommitImpact, {640.0f, 355.0f}, {1280.0f, 720.0f}, palette, "ドン!");
     for (int i = 0; i < 8; ++i) {
         fx.tick(1.0f / 60.0f, ctx);
@@ -1046,7 +998,6 @@ void test_sakuga_vfx_and_canvas_stage() {
             .background = palette.canvas,
         });
 
-        // Compact Zed/Sakuga top stage bar exercising reusable comic controls.
         etch::begin_box({
             .axis = etch::Axis::Row,
             .width = etch::Sizing::grow(),
@@ -1072,34 +1023,32 @@ void test_sakuga_vfx_and_canvas_stage() {
                      ComicBtnStyle::Secondary, palette, fonts, &fx, {static_cast<float>(kW), static_cast<float>(kH)});
         etch::end_box();
 
-        // Main Manga Stage Canvas (Split diagonal + boxes + Flow DAG + Loupe).
-        const MangaCanvasInteraction inter = canvas.render(
-            ctx,
-            {0.0f, 44.0f, static_cast<float>(kW), static_cast<float>(kH - 44u)},
-            &demo_dom,
-            /*selected_node_idx=*/0,
-            StageViewMode::Split,
-            /*slash_diagonal=*/true,
-            CanvasTool::Select,
-            /*show_boxes=*/true,
-            /*show_flow_dag=*/true,
-            /*loupe_enabled=*/false,
-            /*job_busy=*/false,
-            palette,
-            fonts,
-            icons,
-            &fx,
-            dt);
+        const MangaCanvasInteraction inter = canvas.render({
+            .ctx = ctx,
+            .viewport_hint = {0.0f, 44.0f, static_cast<float>(kW), static_cast<float>(kH - 44u)},
+            .dom = &demo_dom,
+            .selected_node_idx = 0,
+            .view_mode = StageViewMode::Split,
+            .slash_diagonal = true,
+            .tool = CanvasTool::Select,
+            .show_boxes = true,
+            .show_flow_dag = true,
+            .loupe_enabled = false,
+            .job_busy = false,
+            .palette = palette,
+            .fonts = fonts,
+            .icons = icons,
+            .fx = &fx,
+            .dt = dt,
+        });
         CHECK(inter.current_zoom > 0.2f && inter.current_zoom < 3.0f);
 
-        // Fullscreen Sakuga VFX overlay (shockwave + speedlines + star4/shards + rotated "ドン!").
         fx.render_overlay(ctx, {0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH)}, palette, &fonts);
 
         etch::end_box();
         etch::end_frame(ctx);
     };
 
-    // Frame 1 primes layout bounds; Frame 2 renders with exact solved bounds and captures headless PNG.
     build_stage_frame(0.016f);
     build_stage_frame(0.016f);
 
@@ -1118,7 +1067,6 @@ void test_sakuga_vfx_and_canvas_stage() {
     CHECK(std::filesystem::exists(canvas_png, ec));
     CHECK(std::filesystem::file_size(canvas_png, ec) > 8000u);
 
-    // Verify real non-trivial pixel content: dark ink, vivid magenta accents, and crisp paper pixels present.
     uint64_t dark_ink_px = 0u;
     uint64_t vivid_accent_px = 0u;
     uint64_t bright_paper_px = 0u;
@@ -1139,10 +1087,6 @@ void test_sakuga_vfx_and_canvas_stage() {
     etch::destroy_context(ctx);
     etch::set_current_context(nullptr);
 }
-
-// ============================================================================
-// 6. StudioInlayPanels (InlayDoc + InlaySurface TSX + InlayImageLoader) Test
-// ============================================================================
 
 void test_studio_inlay_panels() {
     using namespace prismt;
@@ -1206,7 +1150,6 @@ void test_studio_inlay_panels() {
     panels.sync_narrative_doc(&work, &demo_dom, &personas);
     CHECK(panels.narrative_block_count() >= 6u);
     const uint32_t doc_rev_1 = panels.narrative_revision();
-    // Unchanged sync must be a strict no-op (revision stays identical).
     panels.sync_narrative_doc(&work, &demo_dom, &personas);
     CHECK(panels.narrative_revision() == doc_rev_1);
 
@@ -1225,7 +1168,6 @@ void test_studio_inlay_panels() {
             .background = palette.canvas,
         });
 
-        // Left pane (315px): QuickJS-NG TSX Telemetry & Optical Invariants + Native `<Slot name="gpu-bars" />`.
         etch::begin_box({
             .axis = etch::Axis::Col,
             .width = etch::Sizing::fixed(315.0f),
@@ -1238,7 +1180,6 @@ void test_studio_inlay_panels() {
         panels.render_telemetry_surface(ctx, palette, fonts, 314.0f, static_cast<float>(kH - 28u));
         etch::end_box();
 
-        // Right pane (325px): Rich Markdown Narrative Dossier (TeX Math + Mermaid DAG + Node Table).
         etch::begin_box({
             .axis = etch::Axis::Col,
             .width = etch::Sizing::grow(),
@@ -1253,14 +1194,12 @@ void test_studio_inlay_panels() {
         etch::end_frame(ctx);
     };
 
-    // Frame 1: evaluates initial TSX tree & renders both panels.
     render_inlay_frame();
     const InlaySurfaceStats stats_f1 = panels.telemetry_stats();
     CHECK(!stats_f1.has_error);
     CHECK(panels.telemetry_error().empty());
     CHECK(stats_f1.node_count > 10u);
 
-    // Frame 2 (unchanged domain state, even with varying live Etch FrameStats): MUST run ZERO idle JS ticks!
     fstats.layout_ms = 0.72;
     fstats.prim_count = 358u;
     panels.sync_telemetry_state(&demo_dom, health, stats, palette, fstats);
@@ -1269,7 +1208,6 @@ void test_studio_inlay_panels() {
     CHECK(!stats_f2.has_error);
     CHECK(stats_f2.js_ticks == stats_f1.js_ticks);
 
-    // Render and verify headless PNG for StudioInlayPanels at 640x720.
     const std::string inlay_png = build_artifact_path("inlay-panels-check.png");
     PixelCapture cap;
     CHECK(etch::render_headless_pixels(ctx, {
@@ -1300,7 +1238,6 @@ void test_studio_inlay_panels() {
     CHECK(dark_text_px > 2000u);
     CHECK(colored_accent_px > 2500u);
 
-    // Exercise InlayImageLoader thumbnail memory cache using the just-written valid PNG bytes.
     {
         std::ifstream ifs(inlay_png, std::ios::binary);
         std::vector<uint8_t> png_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -1326,10 +1263,6 @@ void test_studio_inlay_panels() {
     etch::set_current_context(nullptr);
 }
 
-// ============================================================================
-// 7. Full StudioApp Headless Demo, Shortcuts, Command Palette & A11y Test
-// ============================================================================
-
 void test_studio_app_end_to_end() {
     using namespace prismt;
 
@@ -1353,13 +1286,13 @@ void test_studio_app_end_to_end() {
     app.init(ctx, nullptr, opts);
 
     CHECK(app.state().demo_mode);
-    CHECK(app.state().ui_lang == UiLang::Zh); // Default UI language is Chinese!
+    CHECK(app.state().ui_lang == UiLang::Zh);
     CHECK(app.state().works.size() == 3u);
     CHECK(app.state().pages.size() == 4u);
     CHECK(app.state().active_dom.has_value());
     CHECK(app.state().active_dom->nodes.size() == 4u);
-    CHECK(app.state().active_dom->nodes[0].track == "primary");
-    CHECK(app.state().active_dom->nodes[2].track == "aside");
+    CHECK(app.state().active_dom->nodes[0].track == TextTrack::Primary);
+    CHECK(app.state().active_dom->nodes[2].track == TextTrack::Aside);
     CHECK(app.state().active_dom->metrics.unmasked_linf == 0);
     CHECK(app.inlay_panels().telemetry_error().empty());
 
@@ -1380,10 +1313,8 @@ void test_studio_app_end_to_end() {
         etch::end_frame(ctx);
     };
 
-    // Settle initial workspace layout
     for (int i = 0; i < 6; ++i) step_frame();
 
-    // Verify key Studio A11y landmarks exist in Etch A11y tree!
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Window,  .label_contains = etch::str_lit("Prism-T Studio")}));
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Toolbar, .label_contains = etch::str_lit("Studio Title Bar")}));
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Toolbar, .label_contains = etch::str_lit("Manga Stage Toolbar")}));
@@ -1391,7 +1322,6 @@ void test_studio_app_end_to_end() {
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Region,  .label_contains = etch::str_lit("Right Inspector Dock")}));
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Status,  .label_contains = etch::str_lit("Studio Telemetry Status Bar")}));
 
-    // Stage view mode keyboard shortcuts ('1', '2', '4', '3')
     step_frame(etch::Mod_None, SDLK_1);
     CHECK(app.state().view_mode == StageViewMode::Final);
     step_frame(etch::Mod_None, SDLK_2);
@@ -1401,17 +1331,15 @@ void test_studio_app_end_to_end() {
     step_frame(etch::Mod_None, SDLK_3);
     CHECK(app.state().view_mode == StageViewMode::Split);
 
-    // Ctrl+K opens Command Palette + A11y modal dialog landmark + fuzzy search check
     step_frame(etch::Mod_Primary, SDLK_K);
     CHECK(app.state().active_modal == ActiveModal::CommandPalette);
     step_frame();
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Dialog, .label_contains = etch::str_lit("Command Palette")}));
 
-    // Verify bilingual Command Palette search matches BOTH Chinese and English queries
     {
         auto has_cmd = [](const std::vector<StudioApp::PaletteEntry>& list, uint32_t cid) {
             for (const auto& e : list) {
-                if (e.kind == 0u && e.cmd_id == cid) return true;
+                if (e.kind == PaletteEntryKind::Command && e.cmd_id == cid) return true;
             }
             return false;
         };
@@ -1419,7 +1347,7 @@ void test_studio_app_end_to_end() {
         const auto en_set = app.query_palette("settings");
         CHECK(!zh_set.empty() && has_cmd(zh_set, etch::id("prismt.cmd.settings")));
         CHECK(!en_set.empty() && has_cmd(en_set, etch::id("prismt.cmd.settings")));
-        CHECK(zh_set[0].title == zh_set[0].title_zh); // Zh active -> displays Chinese title
+        CHECK(zh_set[0].title == zh_set[0].title_zh);
 
         const auto zh_exp = app.query_palette("导");
         const auto en_psd = app.query_palette("psd");
@@ -1432,11 +1360,9 @@ void test_studio_app_end_to_end() {
         CHECK(has_cmd(en_lang, etch::id("prismt.cmd.toggle_lang")));
     }
 
-    // Escape closes Command Palette cleanly
     step_frame(etch::Mod_None, SDLK_ESCAPE);
     CHECK(app.state().active_modal == ActiveModal::None);
 
-    // Ctrl+Shift+G toggles UI language live (Zh -> En -> Zh) and rebuilds InlayDoc & TSX telemetry cleanly
     const uint32_t rev_zh = app.inlay_panels().narrative_revision();
     step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_G);
     CHECK(app.state().ui_lang == UiLang::En);
@@ -1444,23 +1370,21 @@ void test_studio_app_end_to_end() {
     CHECK(app.inlay_panels().narrative_revision() != rev_zh);
     CHECK(app.inlay_panels().telemetry_error().empty());
     {
-        const auto en_set = app.query_palette("设置"); // Chinese query still works while in En UI!
+        const auto en_set = app.query_palette("设置");
         CHECK(!en_set.empty());
-        CHECK(en_set[0].title == en_set[0].title_en); // En active -> displays English title
+        CHECK(en_set[0].title == en_set[0].title_en);
     }
     step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_G);
     CHECK(app.state().ui_lang == UiLang::Zh);
     step_frame();
     CHECK(app.inlay_panels().telemetry_error().empty());
 
-    // Ctrl+Shift+L toggles Midnight Ink dark theme and crossfades palette via Oklab
     const uint32_t light_canvas_rgba = app.palette().canvas.pack_rgba8();
     step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L);
     CHECK(app.state().dark_mode);
     for (int i = 0; i < 30; ++i) step_frame();
     CHECK(app.palette().canvas.pack_rgba8() != light_canvas_rgba);
 
-    // Switch back to Paper Light, verify headless pixel capture has non-trivial UI rendering
     step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L);
     CHECK(!app.state().dark_mode);
     for (int i = 0; i < 30; ++i) step_frame();
@@ -1483,13 +1407,12 @@ void test_studio_app_end_to_end() {
     CHECK(dark_ink_px > 6000u);
     CHECK(bright_paper_px > 50000u);
 
-    // Mandatory shutdown order: app before Etch context
     app.shutdown();
     etch::destroy_context(ctx);
     etch::set_current_context(nullptr);
 }
 
-} // namespace
+}
 
 int main() {
     test_json_rfc8259();

@@ -17,6 +17,12 @@ struct SDL_Window;
 
 namespace prismt {
 
+enum class PaletteEntryKind : uint8_t {
+    Command = 0,
+    Work = 1,
+    Page = 2,
+};
+
 class StudioApp {
 public:
     StudioApp() = default;
@@ -65,7 +71,7 @@ public:
     };
 
     struct PaletteEntry {
-        uint32_t kind = 0u; // 0 = command, 1 = work, 2 = page
+        PaletteEntryKind kind = PaletteEntryKind::Command;
         uint32_t cmd_id = 0u;
         int64_t entity_id = 0;
         std::string title;
@@ -83,7 +89,6 @@ public:
     std::vector<PaletteEntry> query_palette(std::string_view query) const;
 
 private:
-    // Lifecycle & event polling
     void register_commands_();
     void handle_triggered_commands_();
     void drain_daemon_events_();
@@ -93,7 +98,6 @@ private:
     void tick_toasts_(float dt) noexcept;
     void sync_node_draft_if_needed_() noexcept;
 
-    // Domain actions
     void select_work_(int64_t work_id, bool auto_load_first_page = true);
     void select_page_(int64_t page_id);
     void step_page_(int delta);
@@ -109,13 +113,11 @@ private:
     void push_toast_(std::string title, std::string detail, ToastLevel level, float life = 4.2f);
     void update_window_progress_() noexcept;
 
-    // Lookup helpers
     const Work* current_work_() const noexcept;
     const PageSummary* current_page_summary_() const noexcept;
     TextNodeView* current_node_mut_() noexcept;
     const TextNodeView* current_node_() const noexcept;
 
-    // Top-level chrome & overlays (studio_app.cpp)
     void render_title_bar_();
     void render_workspace_();
     void render_center_column_();
@@ -123,7 +125,6 @@ private:
     void render_toasts_();
     void render_drag_drop_overlay_();
 
-    // Workspace panels (studio_panels.cpp)
     void render_left_dock_();
     void render_works_tab_();
     void render_pages_tab_();
@@ -136,13 +137,11 @@ private:
     void render_telemetry_tab_();
     void render_jobs_drawer_();
 
-    // Modals (studio_modals.cpp)
     void render_modals_();
     void render_command_palette_(float opacity);
     void render_import_modal_(float opacity);
     void render_settings_modal_(float opacity);
 
-    // Command palette dispatch helper
     void execute_command_id_(uint32_t cmd_id);
     std::string format_shortcut_hint_(uint16_t mods, uint32_t keycode) const;
 
@@ -161,4 +160,4 @@ private:
     MangaPalette palette_ = sakuga_paper_palette();
 };
 
-} // namespace prismt
+}

@@ -18,6 +18,12 @@ enum class SakugaBurstKind : uint8_t {
     ErrorShake = 5,
 };
 
+enum class FxAccentMode : uint8_t {
+    Magenta = 0,
+    Cyan = 1,
+    Amber = 2,
+};
+
 class SakugaFxEngine {
 public:
     void init(etch::Context* ctx) noexcept;
@@ -36,16 +42,12 @@ public:
         const MangaPalette& palette,
         const char* custom_sfx = nullptr) noexcept;
 
-    // Advances active transient VFX; requests redraw ONLY while is_active() is true.
     void tick(float dt_seconds, etch::Context* ctx) noexcept;
 
-    // Strictly false at rest -> guarantees 0% idle CPU & 0 idle redraws.
     bool is_active() const noexcept;
 
-    // Damped horizontal/vertical camera micro-shake offset (zero at rest).
     etch::Vec2 shake_offset() const noexcept;
 
-    // Draws subtle 45-degree comic drafting-board halftone ambience inside `bounds`.
     void render_paper_halftone(
         etch::Context* ctx,
         etch::Rect bounds,
@@ -53,8 +55,6 @@ public:
         float zoom,
         bool dark_mode) noexcept;
 
-    // Draws fullscreen GPU shockwaves, radial speedlines (shuchusen), anime particles,
-    // and rotated GPU Slug manga SFX callouts. Completely skipped when idle.
     void render_overlay(
         etch::Context* ctx,
         etch::Rect viewport,
@@ -123,7 +123,6 @@ private:
     uint32_t rng_state_ = 0x5A1C0A1Bu;
     uint64_t fx_rev_ = 1u;
 
-    // Paper halftone cache key (prevents redundant fragment passes on static frames).
     uint64_t paper_rev_ = 1u;
     uint32_t last_paper_w_ = 0u;
     uint32_t last_paper_h_ = 0u;
@@ -132,21 +131,18 @@ private:
     float last_paper_zoom_ = 0.0f;
     bool last_paper_dark_ = false;
 
-    // Shader shockwave state.
     etch::Vec2 shock_origin_uv_ = {0.5f, 0.5f};
     float shock_age_ = 0.0f;
     float shock_duration_ = 0.0f;
     float shock_peak_ = 0.0f;
-    float shock_accent_mode_ = 0.0f;
+    FxAccentMode shock_accent_mode_ = FxAccentMode::Magenta;
 
-    // Shader edge radial speedlines (shuchusen) state.
     float speedline_age_ = 0.0f;
     float speedline_duration_ = 0.0f;
     float speedline_peak_ = 0.0f;
     float speedline_seed_ = 1.0f;
-    float speedline_accent_mode_ = 0.0f;
+    FxAccentMode speedline_accent_mode_ = FxAccentMode::Magenta;
 
-    // Micro camera shake state.
     float shake_age_ = 0.0f;
     float shake_duration_ = 0.0f;
     float shake_magnitude_ = 0.0f;
@@ -157,10 +153,6 @@ private:
     std::array<SfxCallout, kMaxSfx> sfx_ = {};
     size_t sfx_count_ = 0u;
 };
-
-// ============================================================================
-// Reusable Manga / Zed Studio UI Controls
-// ============================================================================
 
 enum class ComicBtnStyle : uint8_t {
     Primary = 0,
@@ -208,4 +200,4 @@ void zed_section_header(
     const StudioFonts& fonts,
     etch::Color accent_notch = {}) noexcept;
 
-} // namespace prismt
+}

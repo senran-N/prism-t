@@ -58,7 +58,6 @@ std::string escape_md_cell(const std::string& raw, size_t max_bytes = 36u) {
     size_t i = 0u;
     while (i < raw.size() && out.size() < max_bytes) {
         const unsigned char ch = static_cast<unsigned char>(raw[i]);
-        // Respect UTF-8 scalar boundary when truncating.
         size_t seq = 1u;
         if ((ch & 0xE0u) == 0xC0u) seq = 2u;
         else if ((ch & 0xF0u) == 0xE0u) seq = 3u;
@@ -91,8 +90,6 @@ std::string format_fixed(double v, int decimals) {
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string("0");
 }
 
-// Declarative QuickJS-NG TSX Telemetry & Optical Invariants Surface.
-// Zero timers & zero polling: renders purely when host pushes changed JSON state!
 constexpr char kTelemetryTsxScript[] = R"TSX(
 function MetricTile({ id, label, value, accent, cardBg, borderCol, inkCol, mutedCol }) {
   return (
@@ -308,11 +305,7 @@ function render(s) {
 }
 )TSX";
 
-} // namespace
-
-// ============================================================================
-// StudioInlayPanels Lifecycle
-// ============================================================================
+}
 
 StudioInlayPanels::~StudioInlayPanels() noexcept {
     shutdown();
@@ -371,10 +364,6 @@ void StudioInlayPanels::shutdown() noexcept {
     last_telemetry_json_.clear();
     ctx_ = nullptr;
 }
-
-// ============================================================================
-// Narrative InlayDoc (TeX Math + Mermaid Reading-Order DAG + Node Table)
-// ============================================================================
 
 void StudioInlayPanels::sync_narrative_doc(
     const Work* work,
@@ -437,7 +426,6 @@ void StudioInlayPanels::sync_narrative_doc(
                << " ms` · Render `" << format_fixed(page->metrics.render_ms, 1) << " ms`\n\n";
         }
 
-        // Live Mermaid flowchart LR of page reading-order DAG.
         if (!page->nodes.empty()) {
             std::vector<size_t> order(page->nodes.size());
             std::iota(order.begin(), order.end(), 0u);
@@ -466,7 +454,6 @@ void StudioInlayPanels::sync_narrative_doc(
             md << "```\n\n";
         }
 
-        // Character-relation graph when relations exist.
         if (personas && !personas->relations.empty()) {
             std::unordered_map<int64_t, std::string> char_names;
             for (const Character& ch : personas->characters) {
@@ -493,7 +480,6 @@ void StudioInlayPanels::sync_narrative_doc(
             md << "```\n\n";
         }
 
-        // Structured Markdown table of active page nodes & review flags.
         md << (zh ? "## 当前页文本节点\n\n" : "## Active Page Nodes\n\n");
         if (page->nodes.empty()) {
             md << (zh ? "_当前页面暂无已检测文本节点。_\n" : "_No detected text nodes on this page._\n");
@@ -540,7 +526,7 @@ void StudioInlayPanels::sync_narrative_doc(
 InlayDocResult StudioInlayPanels::render_narrative_doc(
     const MangaPalette& palette,
     float avail_width,
-    float avail_height) noexcept
+    std::optional<float> fixed_height) noexcept
 {
     InlayDocResult res = {};
     if (!narrative_doc_) return res;
@@ -584,7 +570,7 @@ InlayDocResult StudioInlayPanels::render_narrative_doc(
     InlayDocViewDesc vd = inlay::doc_view_desc_default();
     vd.id = etch::id("prismt_narrative_inlay_doc");
     vd.width_px = std::max(120.0f, avail_width);
-    vd.height_px = (avail_height > 0.0f) ? avail_height : 0.0f;
+    vd.height_px = (fixed_height && *fixed_height > 0.0f) ? *fixed_height : 0.0f;
     vd.font_size_px = 12.5f;
     vd.block_padding_px = 6.0f;
     vd.block_gap_px = 6.0f;
@@ -597,10 +583,6 @@ InlayDocResult StudioInlayPanels::render_narrative_doc(
     return inlay::doc_view(narrative_doc_, &vd);
 }
 
-// ============================================================================
-// Telemetry QuickJS-NG InlaySurface + Zero-Copy Native `<Slot name="gpu-bars" />`
-// ============================================================================
-
 void StudioInlayPanels::sync_telemetry_state(
     const PageDomModel* page,
     const HealthInfo& health,
@@ -609,7 +591,6 @@ void StudioInlayPanels::sync_telemetry_state(
     const etch::FrameStats& frame_stats,
     UiLang lang)
 {
-    // Always update zero-copy native slot snapshot (0 JS ticks!).
     slot_snapshot_.draw_calls = frame_stats.draw_call_count;
     slot_snapshot_.prim_count = frame_stats.prim_count;
     slot_snapshot_.arena_kb = static_cast<float>(frame_stats.arena_used_bytes) / 1024.0f;
@@ -679,11 +660,11 @@ void StudioInlayPanels::sync_telemetry_state(
 }
 
 void StudioInlayPanels::render_gpu_bars_slot_(
-    InlaySurface* /*surface*/,
-    uint32_t /*element_id*/,
+    InlaySurface*,
+    uint32_t,
     float width_px,
     float height_px,
-    EtchStr /*props_json*/,
+    EtchStr,
     void* user_data) noexcept
 {
     auto* self = static_cast<StudioInlayPanels*>(user_data);
@@ -701,7 +682,6 @@ void StudioInlayPanels::render_gpu_bars_slot_(
         .height = etch::Sizing::fixed(h),
     });
 
-    // Header row: native Etch GPU telemetry + bit-exact shield indicator.
     const UiLang lang = snap.ui_lang;
     etch::draw_text({
         .text = tr(lang, "零拷贝 GPU 插槽", "ETCH GPU SLOT · ZERO-COPY"),
@@ -798,7 +778,7 @@ void StudioInlayPanels::render_gpu_bars_slot_(
 }
 
 void StudioInlayPanels::render_telemetry_surface(
-    etch::Context* /*ctx*/,
+    etch::Context*,
     const MangaPalette& palette,
     const StudioFonts& fonts,
     float avail_width,
@@ -828,10 +808,6 @@ void StudioInlayPanels::set_inspector_open(bool open) noexcept {
 bool StudioInlayPanels::inspector_open() const noexcept {
     return telemetry_surface_ ? inlay::surface_inspector_open(telemetry_surface_) : false;
 }
-
-// ============================================================================
-// Thumbnail Async Cache Helpers (InlayImageLoader)
-// ============================================================================
 
 bool StudioInlayPanels::request_thumb_memory(
     const std::string& key,
@@ -871,10 +847,6 @@ uint32_t StudioInlayPanels::thumb_epoch() const noexcept {
     return thumb_loader_ ? inlay_image_loader_epoch(thumb_loader_) : 0u;
 }
 
-// ============================================================================
-// Diagnostic Accessors
-// ============================================================================
-
 InlaySurfaceStats StudioInlayPanels::telemetry_stats() const noexcept {
     return telemetry_surface_ ? inlay_surface_stats(telemetry_surface_) : InlaySurfaceStats{};
 }
@@ -893,4 +865,4 @@ uint32_t StudioInlayPanels::narrative_block_count() const noexcept {
     return narrative_doc_ ? inlay_doc_block_count(narrative_doc_) : 0u;
 }
 
-} // namespace prismt
+}

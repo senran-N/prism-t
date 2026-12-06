@@ -1,5 +1,7 @@
 #include "vfx.h"
 
+#include <SDL3/SDL_keycode.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -33,7 +35,6 @@ uint32_t clamp_surface_dim(float logical_px, uint32_t min_px, uint32_t max_px) n
     return std::clamp(px, min_px, max_px);
 }
 
-// Builds a razor-sharp 4-point anime sakuga spark star polygon centered at `center`.
 void build_star4_points(
     etch::Vec2 center,
     float outer_r,
@@ -55,7 +56,6 @@ void build_star4_points(
     }
 }
 
-// Builds a tapered diamond/slash shard polygon oriented along `angle_rad`.
 void build_slash_shard_points(
     etch::Vec2 center,
     float half_len,
@@ -79,11 +79,7 @@ void build_slash_shard_points(
     }
 }
 
-} // namespace
-
-// ============================================================================
-// SakugaFxEngine
-// ============================================================================
+}
 
 void SakugaFxEngine::init(etch::Context* ctx) noexcept {
     if (!ctx) return;
@@ -159,7 +155,6 @@ void SakugaFxEngine::spawn_particle_(const Particle& p) noexcept {
         particles_[particle_count_++] = p;
         return;
     }
-    // Overwrite oldest particle to keep burst crisp without heap allocation.
     size_t oldest_idx = 0u;
     float max_norm_age = -1.0f;
     for (size_t i = 0u; i < kMaxParticles; ++i) {
@@ -231,7 +226,6 @@ void SakugaFxEngine::trigger(
 
     switch (kind) {
         case SakugaBurstKind::ClickSpark: {
-            // Subtle, crisp sparks without flashing speedlines.
             for (int i = 0; i < 6; ++i) {
                 const float theta = (static_cast<float>(i) / 6.0f) * kTwoPi + rand_range_(-0.28f, 0.28f);
                 const float spd = rand_range_(90.0f, 185.0f);
@@ -266,7 +260,6 @@ void SakugaFxEngine::trigger(
         }
 
         case SakugaBurstKind::SlashSwitch: {
-            // Diagonal katana slash sparks + brief cyan/magenta edge speedlines + "シュッ!"
             const float slash_angle = -1.18f;
             for (int i = 0; i < 16; ++i) {
                 const float spread = rand_range_(-0.42f, 0.42f);
@@ -295,13 +288,13 @@ void SakugaFxEngine::trigger(
             shock_age_ = 0.0f;
             shock_duration_ = 0.40f;
             shock_peak_ = 0.68f;
-            shock_accent_mode_ = 1.0f; // Cyan slash
+            shock_accent_mode_ = FxAccentMode::Cyan;
 
             speedline_age_ = 0.0f;
             speedline_duration_ = 0.28f;
             speedline_peak_ = 0.48f;
             speedline_seed_ += 1.37f;
-            speedline_accent_mode_ = 1.0f;
+            speedline_accent_mode_ = FxAccentMode::Cyan;
 
             spawn_sfx_(
                 (custom_sfx && custom_sfx[0]) ? custom_sfx : "シュッ!",
@@ -315,7 +308,6 @@ void SakugaFxEngine::trigger(
         }
 
         case SakugaBurstKind::CommitImpact: {
-            // High-impact comic burst: star4 + shards + ink drops + expanding ring + shockwave + speedlines + "ドン!"
             for (int i = 0; i < 24; ++i) {
                 const float theta = (static_cast<float>(i) / 24.0f) * kTwoPi + rand_range_(-0.15f, 0.15f);
                 const float spd = rand_range_(160.0f, 460.0f);
@@ -357,13 +349,13 @@ void SakugaFxEngine::trigger(
             shock_age_ = 0.0f;
             shock_duration_ = 0.48f;
             shock_peak_ = 0.92f;
-            shock_accent_mode_ = 0.0f; // Sakuga magenta
+            shock_accent_mode_ = FxAccentMode::Magenta;
 
             speedline_age_ = 0.0f;
             speedline_duration_ = 0.36f;
             speedline_peak_ = 0.72f;
             speedline_seed_ += 2.13f;
-            speedline_accent_mode_ = 0.0f;
+            speedline_accent_mode_ = FxAccentMode::Magenta;
 
             shake_age_ = 0.0f;
             shake_duration_ = 0.18f;
@@ -381,7 +373,6 @@ void SakugaFxEngine::trigger(
         }
 
         case SakugaBurstKind::ExportFlash: {
-            // Radiant cyan/white export glint + speedlines + "ピカッ!"
             for (int i = 0; i < 18; ++i) {
                 const float theta = (static_cast<float>(i) / 18.0f) * kTwoPi + rand_range_(-0.18f, 0.18f);
                 const float spd = rand_range_(140.0f, 360.0f);
@@ -413,13 +404,13 @@ void SakugaFxEngine::trigger(
             shock_age_ = 0.0f;
             shock_duration_ = 0.46f;
             shock_peak_ = 0.85f;
-            shock_accent_mode_ = 1.0f; // Cyan
+            shock_accent_mode_ = FxAccentMode::Cyan;
 
             speedline_age_ = 0.0f;
             speedline_duration_ = 0.34f;
             speedline_peak_ = 0.62f;
             speedline_seed_ += 3.09f;
-            speedline_accent_mode_ = 1.0f;
+            speedline_accent_mode_ = FxAccentMode::Cyan;
 
             spawn_sfx_(
                 (custom_sfx && custom_sfx[0]) ? custom_sfx : "ピカッ!",
@@ -433,7 +424,6 @@ void SakugaFxEngine::trigger(
         }
 
         case SakugaBurstKind::JobComplete: {
-            // Celebratory emerald/magenta/gold burst + speedlines + "完了!"
             for (int i = 0; i < 28; ++i) {
                 const float theta = (static_cast<float>(i) / 28.0f) * kTwoPi + rand_range_(-0.14f, 0.14f);
                 const float spd = rand_range_(170.0f, 480.0f);
@@ -469,13 +459,13 @@ void SakugaFxEngine::trigger(
             shock_age_ = 0.0f;
             shock_duration_ = 0.52f;
             shock_peak_ = 0.90f;
-            shock_accent_mode_ = 0.0f; // Magenta shockwave
+            shock_accent_mode_ = FxAccentMode::Magenta;
 
             speedline_age_ = 0.0f;
             speedline_duration_ = 0.40f;
             speedline_peak_ = 0.78f;
             speedline_seed_ += 4.21f;
-            speedline_accent_mode_ = 0.0f;
+            speedline_accent_mode_ = FxAccentMode::Magenta;
 
             spawn_sfx_(
                 (custom_sfx && custom_sfx[0]) ? custom_sfx : "完了!",
@@ -489,7 +479,6 @@ void SakugaFxEngine::trigger(
         }
 
         case SakugaBurstKind::ErrorShake: {
-            // Crisp amber/danger warning impact + micro-shake + "バシッ!" (no radial speedlines).
             for (int i = 0; i < 12; ++i) {
                 const float theta = (static_cast<float>(i) / 12.0f) * kTwoPi + rand_range_(-0.2f, 0.2f);
                 const float spd = rand_range_(120.0f, 280.0f);
@@ -511,7 +500,7 @@ void SakugaFxEngine::trigger(
             shock_age_ = 0.0f;
             shock_duration_ = 0.34f;
             shock_peak_ = 0.65f;
-            shock_accent_mode_ = 2.0f; // Amber warning shockwave
+            shock_accent_mode_ = FxAccentMode::Amber;
 
             shake_age_ = 0.0f;
             shake_duration_ = 0.26f;
@@ -540,7 +529,6 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
 
     const float dt = (std::isfinite(dt_seconds) && dt_seconds > 0.0f) ? dt_seconds : 0.0f;
     if (dt > 0.0f) {
-        // Advance particles with frame-rate-independent analytic exponential drag.
         size_t dst = 0u;
         for (size_t i = 0u; i < particle_count_; ++i) {
             Particle& p = particles_[i];
@@ -556,7 +544,7 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
                 p.vel.x *= decay;
                 p.vel.y *= decay;
                 if (p.shape == ParticleShape::InkDrop) {
-                    p.vel.y += 260.0f * dt; // Subtle comic ink gravity.
+                    p.vel.y += 260.0f * dt;
                 }
                 p.angle_rad += p.angular_vel * dt;
             }
@@ -565,7 +553,6 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
         }
         particle_count_ = dst;
 
-        // Advance manga SFX callouts.
         size_t sfx_dst = 0u;
         for (size_t i = 0u; i < sfx_count_; ++i) {
             SfxCallout& c = sfx_[i];
@@ -582,7 +569,6 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
         }
         sfx_count_ = sfx_dst;
 
-        // Advance shader shockwave.
         if (shock_duration_ > 0.0f) {
             shock_age_ += dt;
             if (shock_age_ >= shock_duration_) {
@@ -593,7 +579,6 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
             ++fx_rev_;
         }
 
-        // Advance shader radial speedlines.
         if (speedline_duration_ > 0.0f) {
             speedline_age_ += dt;
             if (speedline_age_ >= speedline_duration_) {
@@ -604,7 +589,6 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
             ++fx_rev_;
         }
 
-        // Advance camera micro-shake.
         if (shake_duration_ > 0.0f) {
             shake_age_ += dt;
             if (shake_age_ >= shake_duration_) {
@@ -615,7 +599,6 @@ void SakugaFxEngine::tick(float dt_seconds, etch::Context* ctx) noexcept {
         }
     }
 
-    // Strict zero idle CPU invariant: ONLY request redraw while effects are alive.
     if (is_active() && ctx) {
         etch::request_redraw(ctx);
     }
@@ -675,7 +658,6 @@ void SakugaFxEngine::render_paper_halftone(
     eval.height = surf_h;
     eval.revision = paper_rev_;
     eval.enabled = true;
-    // params[0]: no shockwave, params[1]: no speedlines + light_mode, params[2]: subtle paper halftone
     eval.params[0] = {0.5f, 0.5f, 0.0f, 0.0f};
     eval.params[1] = {0.0f, 0.0f, 0.0f, dark_mode ? 0.0f : 1.0f};
     eval.params[2] = {dark_mode ? 0.10f : 0.12f, pan.x, pan.y, clamped_zoom};
@@ -708,7 +690,6 @@ void SakugaFxEngine::render_overlay(
         : 0.0f;
 
     const float speed_t = (speedline_duration_ > 0.0f) ? clampf(speedline_age_ / speedline_duration_, 0.0f, 1.0f) : 0.0f;
-    // Sharp punch-in then crisp exponential decay for authentic anime impact frames.
     const float speed_env = (speed_t < 0.16f) ? (speed_t / 0.16f) : std::pow(1.0f - (speed_t - 0.16f) / 0.84f, 1.6f);
     const float speed_intensity = (speedline_duration_ > 0.0f && speedline_age_ < speedline_duration_)
         ? speedline_peak_ * clampf(speed_env, 0.0f, 1.0f)
@@ -726,7 +707,6 @@ void SakugaFxEngine::render_overlay(
                                      etch::InsetFlag_Left | etch::InsetFlag_Top),
     });
 
-    // 1. Fullscreen HLSL shockwave + radial speedlines (SKIPPED completely when both are 0!).
     if (fx_shader_ != 0u && (shock_intensity > 0.001f || speed_intensity > 0.001f)) {
         const uint32_t surf_w = clamp_surface_dim(viewport.w, 64u, 2048u);
         const uint32_t surf_h = clamp_surface_dim(viewport.h, 64u, 2048u);
@@ -736,10 +716,11 @@ void SakugaFxEngine::render_overlay(
         eval.revision = fx_rev_;
         eval.enabled = true;
         eval.params[0] = {shock_origin_uv_.x, shock_origin_uv_.y, shock_t, shock_intensity};
+        const FxAccentMode active_accent = (shock_intensity > 0.001f) ? shock_accent_mode_ : speedline_accent_mode_;
         eval.params[1] = {
             speed_intensity,
             speedline_seed_,
-            (shock_intensity > 0.001f) ? shock_accent_mode_ : speedline_accent_mode_,
+            static_cast<float>(active_accent),
             palette.dark ? 0.0f : 1.0f,
         };
         eval.params[2] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -756,7 +737,6 @@ void SakugaFxEngine::render_overlay(
         }
     }
 
-    // 2. Foreground GPU vector particles (rings, 4-point sakuga stars, tapered slash shards, ink drops).
     for (size_t i = 0u; i < particle_count_; ++i) {
         const Particle& p = particles_[i];
         const float t = clampf(p.age / std::max(p.life, 1e-4f), 0.0f, 1.0f);
@@ -832,12 +812,10 @@ void SakugaFxEngine::render_overlay(
         }
     }
 
-    // 3. Rotated GPU Slug manga SFX callouts with bold comic offset shadow!
     const uint16_t sfx_font = (fonts && etch::is_font_loaded(ctx, fonts->bold)) ? fonts->bold : etch::kFontBold;
     for (size_t i = 0u; i < sfx_count_; ++i) {
         const SfxCallout& c = sfx_[i];
         const float t = clampf(c.age / std::max(c.life, 1e-4f), 0.0f, 1.0f);
-        // Overshoot anime pop-in (0..0.14), crisp hold (0.14..0.68), smooth dissolve (0.68..1.0).
         float pop_scale = 1.0f;
         if (t < 0.14f) {
             const float u = t / 0.14f;
@@ -875,7 +853,6 @@ void SakugaFxEngine::render_overlay(
         });
         const etch::Vec2 center = {box_w * 0.5f, box_h * 0.5f};
         const etch::Color halo_col = palette.dark ? etch::Color::rgb_hex(0x100E24) : etch::Color::white();
-        // Hard comic sticker drop shadow behind SFX letters.
         etch::draw_text({
             .text = sfx_str,
             .pos = {center.x + 3.5f, center.y + 3.5f},
@@ -887,7 +864,6 @@ void SakugaFxEngine::render_overlay(
             .align_y = etch::AlignY::Center,
             .foreground = true,
         });
-        // Crisp 4-way sticker outline halo for unmistakable legibility over screentone/sparks.
         constexpr etch::Vec2 kHaloOffs[4] = {{-2.0f, 0.0f}, {2.0f, 0.0f}, {0.0f, -2.0f}, {0.0f, 2.0f}};
         for (const etch::Vec2 off : kHaloOffs) {
             etch::draw_text({
@@ -902,7 +878,6 @@ void SakugaFxEngine::render_overlay(
                 .foreground = true,
             });
         }
-        // Double-struck bold comic fill so Kana/Kanji SFX pop with anime brushwork weight!
         etch::draw_text({
             .text = sfx_str,
             .pos = {center.x + 0.7f, center.y},
@@ -932,10 +907,6 @@ void SakugaFxEngine::render_overlay(
     etch::end_box();
 }
 
-// ============================================================================
-// Reusable Manga / Zed Studio UI Controls
-// ============================================================================
-
 bool comic_button(
     uint32_t elem_id,
     etch::Str label,
@@ -959,7 +930,6 @@ bool comic_button(
         etch::set_cursor(etch::Cursor::NotAllowed);
     }
 
-    // Bouncy spring squash-and-stretch impulse on click.
     const uint32_t spring_id = etch::id_index(elem_id, 0x5A1C01u);
     const float squash = etch::spring(spring_id, 1.0f, 1.0f, etch::SpringSpec::bouncy());
 
@@ -1110,7 +1080,7 @@ bool comic_button(
 
     const bool activated = !disabled &&
         (etch::clicked(elem_id) ||
-         (is_focused && (etch::consume_key_pressed(13u /* Return */) || etch::consume_key_pressed(32u /* Space */))));
+         (is_focused && (etch::consume_key_pressed(SDLK_RETURN) || etch::consume_key_pressed(SDLK_SPACE))));
 
     if (activated) {
         etch::spring_impulse(spring_id, -3.4f);
@@ -1161,7 +1131,6 @@ bool comic_pill_tab(
         .transition = etch::SpringSpec::snappy(),
     });
 
-    // Shared-element hero pill background glides cleanly across sibling tabs in `hero_group_id`!
     if (active) {
         etch::BoxDesc pill = {};
         pill.id = etch::id_index(tab_id, 0x7AB1u);
@@ -1220,7 +1189,7 @@ bool comic_pill_tab(
     etch::end_box();
 
     return etch::clicked(tab_id) ||
-           (etch::focused(tab_id) && (etch::consume_key_pressed(13u) || etch::consume_key_pressed(32u)));
+           (etch::focused(tab_id) && (etch::consume_key_pressed(SDLK_RETURN) || etch::consume_key_pressed(SDLK_SPACE)));
 }
 
 void comic_badge(
@@ -1284,7 +1253,6 @@ void zed_section_header(
         .border_sides = {0.0f, 0.0f, 0.0f, 1.0f},
     });
 
-    // Crisp 3px vertical comic ink/accent bar on the left.
     etch::box({
         .width = etch::Sizing::fixed(3.0f),
         .height = etch::Sizing::fixed(14.0f),
@@ -1302,7 +1270,6 @@ void zed_section_header(
         });
     }
 
-    // Flexible spacer pushes tabular mono metadata flush right.
     etch::box({
         .width = etch::Sizing::grow(),
         .height = etch::Sizing::fixed(1.0f),
@@ -1321,4 +1288,4 @@ void zed_section_header(
     etch::end_box();
 }
 
-} // namespace prismt
+}

@@ -289,7 +289,6 @@ func TestSettingsAuthAndTestLLM(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Root serves service info JSON (no HTML) and unknown paths return 404
 	rootResp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +318,6 @@ func TestSettingsAuthAndTestLLM(t *testing.T) {
 		t.Fatalf("expected 404 on GET /nonexistent, got %d", notFoundResp.StatusCode)
 	}
 
-	// 2. Auth check and settings require valid token
 	unauthSettings, err := http.Get(ts.URL + "/api/v1/settings")
 	if err != nil {
 		t.Fatal(err)
@@ -355,7 +353,6 @@ func TestSettingsAuthAndTestLLM(t *testing.T) {
 		t.Fatalf("expected 200 and llm_api_key_set=false initially, got status=%d body=%+v", getSettingsResp.StatusCode, initialSettings)
 	}
 
-	// 3. Test LLM connectivity and persist settings
 	testPayload, _ := json.Marshal(map[string]any{
 		"device":               "cpu",
 		"max_concurrency":      2,

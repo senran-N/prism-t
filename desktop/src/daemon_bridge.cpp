@@ -43,6 +43,14 @@ std::wstring utf8_to_wide_path(std::string_view s) {
 }
 #endif
 
+std::filesystem::path utf8_to_fs_path(std::string_view s) {
+#ifdef _WIN32
+    return std::filesystem::path(utf8_to_wide_path(s));
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
 bool write_file_atomic(const std::string& dst_utf8, const std::string& data, std::string& out_err) {
 #ifdef _WIN32
     const std::filesystem::path dst(utf8_to_wide_path(dst_utf8));
@@ -95,7 +103,7 @@ bool write_file_atomic(const std::string& dst_utf8, const std::string& data, std
     return true;
 }
 
-} // namespace
+}
 
 DaemonBridge::DaemonBridge(std::string base_url, std::string admin_token)
     : http_(std::move(base_url), std::move(admin_token)) {
@@ -115,8 +123,8 @@ void DaemonBridge::ensure_inbox() {
     if (inbox_) return;
     InlayInboxDesc desc = inlay_inbox_desc_default();
     desc.max_messages = 1024u;
-    desc.max_bytes = 64u * 1024u; // Each queued item carries an 8-byte DaemonEvent* ownership handle.
-    desc.wake_event_type = 0u;    // UI wakeup goes directly through etch::wake_up(wake_ctx_).
+    desc.max_bytes = 64u * 1024u;
+    desc.wake_event_type = 0u;
     inbox_ = inlay_inbox_create(&desc);
 }
 
@@ -181,8 +189,7 @@ void DaemonBridge::set_wake_context(etch::Context* wake_ctx) noexcept {
 void DaemonBridge::set_endpoint(std::string base_url, std::string admin_token) {
     http_.set_base_url(std::move(base_url));
     http_.set_admin_token(std::move(admin_token));
-    // Reconnect SSE stream cleanly against the updated endpoint.
-    http_.cancel_sse();
+    http_.reconnect_sse();
 }
 
 std::string DaemonBridge::base_url() const {
@@ -206,7 +213,7 @@ uint32_t DaemonBridge::post_event(DaemonEvent ev) {
 void DaemonBridge::post_event_with_id(uint32_t req_id, DaemonEvent ev) {
     if (!inbox_) return;
     ev.request_id = req_id;
-    const auto kind_val = static_cast<uint32_t>(ev.kind);
+    const auto kind_val = static_cast<uint32_t>(ev.payload.index() + 1u);
     auto* heap_ev = new DaemonEvent(std::move(ev));
     const InlayInboxStatus st = inlay_inbox_post(
         inbox_, kind_val, req_id, &heap_ev, static_cast<uint32_t>(sizeof(heap_ev)));
@@ -240,7 +247,6 @@ std::vector<DaemonEvent> DaemonBridge::poll_events(uint32_t max_events) {
 uint32_t DaemonBridge::enqueue(std::function<void(uint32_t)> fn) {
     const uint32_t req_id = next_req_id_.fetch_add(1u, std::memory_order_relaxed);
     if (!running_.load(std::memory_order_acquire)) {
-        // If bridge was not started yet, allow queueing so start() drains it.
         std::lock_guard<std::mutex> lock(cmd_mu_);
         cmd_queue_.push_back(Command{req_id, std::move(fn)});
         return req_id;
@@ -284,18 +290,18 @@ void DaemonBridge::sse_loop() {
             if (!parsed.ok || !parsed.value.is_object()) return;
 
             DaemonEvent ev;
-            ev.kind = DaemonEventKind::JobsUpdated;
+            auto& payload = ev.payload.emplace<JobsUpdatedPayload>();
             ev.ok = true;
-            parse_jobs_response(parsed.value, ev.jobs, ev.active_job, &ev.sse_version);
+            parse_jobs_response(parsed.value, payload.jobs, payload.active_job, &payload.sse_version);
             post_event_with_id(0u, std::move(ev));
         },
         [this](bool connected, const std::string& msg) {
             if (stop_flag_.load(std::memory_order_acquire)) return;
             DaemonEvent ev;
-            ev.kind = DaemonEventKind::SseStatusChanged;
+            auto& payload = ev.payload.emplace<SseStatusChangedPayload>();
             ev.ok = connected;
-            ev.sse_connected = connected;
-            ev.label = msg;
+            payload.connected = connected;
+            payload.status_text = msg;
             post_event_with_id(0u, std::move(ev));
         });
 }
@@ -303,7 +309,7 @@ void DaemonBridge::sse_loop() {
 uint32_t DaemonBridge::refresh_bootstrap() {
     return enqueue([this](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::BootstrapLoaded;
+        auto& payload = ev.payload.emplace<BootstrapLoadedPayload>();
 
         const auto r_health = http_.get("/api/v1/health", 10000);
         if (!r_health.ok()) {
@@ -313,27 +319,27 @@ uint32_t DaemonBridge::refresh_bootstrap() {
             return;
         }
         if (auto p = parse_json(r_health.body); p.ok) {
-            ev.health = parse_health(p.value);
+            payload.health = parse_health(p.value);
         }
 
         if (const auto r_stats = http_.get("/api/v1/stats", 10000); r_stats.ok()) {
             if (auto p = parse_json(r_stats.body); p.ok) {
-                ev.stats = parse_stats(p.value);
+                payload.stats = parse_stats(p.value);
             }
         }
         if (const auto r_works = http_.get("/api/v1/works", 15000); r_works.ok()) {
             if (auto p = parse_json(r_works.body); p.ok) {
-                ev.works = parse_works_response(p.value);
+                payload.works = parse_works_response(p.value);
             }
         }
         if (const auto r_jobs = http_.get("/api/v1/jobs", 10000); r_jobs.ok()) {
             if (auto p = parse_json(r_jobs.body); p.ok) {
-                parse_jobs_response(p.value, ev.jobs, ev.active_job, &ev.sse_version);
+                parse_jobs_response(p.value, payload.jobs, payload.active_job, &payload.sse_version);
             }
         }
         if (const auto r_src = http_.get("/api/v1/sources", 10000); r_src.ok()) {
             if (auto p = parse_json(r_src.body); p.ok) {
-                parse_sources_response(p.value, ev.sources, ev.builtin_sources);
+                parse_sources_response(p.value, payload.sources, payload.builtin_sources);
             }
         }
 
@@ -345,8 +351,8 @@ uint32_t DaemonBridge::refresh_bootstrap() {
 uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
     return enqueue([this, work_id, only_needs_review](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PagesLoaded;
-        ev.work_id = work_id;
+        auto& payload = ev.payload.emplace<PagesLoadedPayload>();
+        payload.work_id = work_id;
 
         std::string path = "/api/v1/pages";
         bool has_q = false;
@@ -369,7 +375,7 @@ uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.pages = parse_pages_response(parsed.value);
+        payload.pages = parse_pages_response(parsed.value);
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -378,8 +384,8 @@ uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
 uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
     return enqueue([this, page_id](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PageFullLoaded;
-        ev.page_id = page_id;
+        auto& payload = ev.payload.emplace<PageFullLoadedPayload>();
+        payload.page_id = page_id;
 
         const std::string base = "/api/v1/pages/" + std::to_string(page_id);
         const auto r_dom = http_.get(base + "/dom", 30000);
@@ -394,20 +400,20 @@ uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
-        ev.work_id = ev.dom_model.summary.work_id;
+        payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        payload.work_id = payload.dom_model.summary.work_id;
 
         if (const auto r_raw = http_.get(base + "/raw", 30000); r_raw.ok()) {
-            ev.raw_png = string_to_bytes(r_raw.body);
+            payload.raw_png = string_to_bytes(r_raw.body);
         }
         if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
-            ev.composite_png = string_to_bytes(r_comp.body);
+            payload.composite_png = string_to_bytes(r_comp.body);
         }
-        if (ev.work_id > 0) {
-            const auto r_pers = http_.get("/api/v1/works/" + std::to_string(ev.work_id) + "/personas", 15000);
+        if (payload.work_id > 0) {
+            const auto r_pers = http_.get("/api/v1/works/" + std::to_string(payload.work_id) + "/personas", 15000);
             if (r_pers.ok()) {
                 if (auto p = parse_json(r_pers.body); p.ok) {
-                    ev.personas = parse_personas(p.value);
+                    payload.personas = parse_personas(p.value);
                 }
             }
         }
@@ -419,7 +425,7 @@ uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
 uint32_t DaemonBridge::fetch_settings() {
     return enqueue([this](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::SettingsLoaded;
+        auto& payload = ev.payload.emplace<SettingsLoadedPayload>();
         const auto r = http_.get("/api/v1/settings", 15000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "fetch settings failed");
@@ -432,7 +438,7 @@ uint32_t DaemonBridge::fetch_settings() {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.settings_bundle = parse_settings_bundle(parsed.value);
+        payload.settings_bundle = parse_settings_bundle(parsed.value);
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -442,7 +448,7 @@ uint32_t DaemonBridge::save_settings(const JsonValue& payload_json) {
     const std::string body = payload_json.dump();
     return enqueue([this, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::SettingsSaved;
+        auto& payload = ev.payload.emplace<SettingsSavedPayload>();
         const auto r = http_.post_json("/api/v1/settings", body, 60000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "save settings failed");
@@ -455,8 +461,8 @@ uint32_t DaemonBridge::save_settings(const JsonValue& payload_json) {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.settings_bundle = parse_settings_bundle(parsed.value);
-        ev.health = parse_health(parsed.value);
+        payload.settings_bundle = parse_settings_bundle(parsed.value);
+        payload.health = parse_health(parsed.value);
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -466,22 +472,22 @@ uint32_t DaemonBridge::test_llm(const JsonValue& payload_json) {
     const std::string body = payload_json.dump();
     return enqueue([this, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::LlmTested;
+        auto& payload = ev.payload.emplace<LlmTestedPayload>();
         const auto r = http_.post_json("/api/v1/settings/test-llm", body, 45000);
         const auto parsed = parse_json(r.body);
         if (parsed.ok && parsed.value.is_object()) {
-            ev.test_llm_outcome = parse_test_llm_outcome(parsed.value);
-            ev.ok = ev.test_llm_outcome.ok && r.ok();
+            payload.outcome = parse_test_llm_outcome(parsed.value);
+            ev.ok = payload.outcome.ok && r.ok();
             if (!ev.ok) {
-                ev.error = !ev.test_llm_outcome.error.empty()
-                               ? ev.test_llm_outcome.error
+                ev.error = !payload.outcome.error.empty()
+                               ? payload.outcome.error
                                : extract_http_error(r, "LLM test failed");
             }
         } else {
             ev.ok = false;
             ev.error = extract_http_error(r, "LLM test failed");
-            ev.test_llm_outcome.ok = false;
-            ev.test_llm_outcome.error = ev.error;
+            payload.outcome.ok = false;
+            payload.outcome.error = ev.error;
         }
         post_event_with_id(req_id, std::move(ev));
     });
@@ -505,7 +511,7 @@ uint32_t DaemonBridge::start_translate_job(
                     target_lang = std::move(target_lang),
                     analyze_only](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::JobStarted;
+        auto& payload = ev.payload.emplace<JobStartedPayload>();
 
         std::vector<std::pair<std::string, std::string>> fields;
         if (!work_title.empty()) fields.emplace_back("work_title", work_title);
@@ -519,13 +525,13 @@ uint32_t DaemonBridge::start_translate_job(
         for (const auto& p : files) {
             MultipartFile mf;
             mf.field_name = "files";
-            mf.file_path = p;
+            mf.source = utf8_to_fs_path(p);
             mp_files.push_back(std::move(mf));
         }
         for (const auto& p : ref_files) {
             MultipartFile mf;
             mf.field_name = "ref_files";
-            mf.file_path = p;
+            mf.source = utf8_to_fs_path(p);
             mp_files.push_back(std::move(mf));
         }
 
@@ -541,7 +547,7 @@ uint32_t DaemonBridge::start_translate_job(
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.job = parse_job_snapshot(parsed.value.at("job"));
+        payload.job = parse_job_snapshot(parsed.value.at("job"));
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -551,7 +557,7 @@ uint32_t DaemonBridge::start_source_translate_job(const JsonValue& payload_json)
     const std::string body = payload_json.dump();
     return enqueue([this, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::JobStarted;
+        auto& payload = ev.payload.emplace<JobStartedPayload>();
         const auto r = http_.post_json("/api/v1/jobs/source-translate", body, 60000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "start source translate job failed");
@@ -564,7 +570,7 @@ uint32_t DaemonBridge::start_source_translate_job(const JsonValue& payload_json)
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.job = parse_job_snapshot(parsed.value.at("job"));
+        payload.job = parse_job_snapshot(parsed.value.at("job"));
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -573,7 +579,7 @@ uint32_t DaemonBridge::start_source_translate_job(const JsonValue& payload_json)
 uint32_t DaemonBridge::cancel_job(std::string job_id) {
     return enqueue([this, job_id = std::move(job_id)](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::JobCanceled;
+        auto& payload = ev.payload.emplace<JobCanceledPayload>();
         const auto r = http_.post_json("/api/v1/jobs/" + job_id + "/cancel", "{}", 15000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "cancel job failed");
@@ -581,7 +587,7 @@ uint32_t DaemonBridge::cancel_job(std::string job_id) {
             return;
         }
         if (auto parsed = parse_json(r.body); parsed.ok) {
-            ev.job = parse_job_snapshot(parsed.value.at("job"));
+            payload.job = parse_job_snapshot(parsed.value.at("job"));
         }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
@@ -592,8 +598,8 @@ uint32_t DaemonBridge::rerender_page(int64_t page_id, const JsonValue& payload_j
     const std::string body = payload_json.dump();
     return enqueue([this, page_id, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PageRerendered;
-        ev.page_id = page_id;
+        auto& payload = ev.payload.emplace<PageRerenderedPayload>();
+        payload.page_id = page_id;
 
         const std::string base = "/api/v1/pages/" + std::to_string(page_id);
         const auto r = http_.post_json(base + "/rerender", body, 60000);
@@ -608,10 +614,10 @@ uint32_t DaemonBridge::rerender_page(int64_t page_id, const JsonValue& payload_j
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
-        ev.work_id = ev.dom_model.summary.work_id;
+        payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        payload.work_id = payload.dom_model.summary.work_id;
         if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
-            ev.composite_png = string_to_bytes(r_comp.body);
+            payload.composite_png = string_to_bytes(r_comp.body);
         }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
@@ -619,15 +625,15 @@ uint32_t DaemonBridge::rerender_page(int64_t page_id, const JsonValue& payload_j
 }
 
 uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang) {
-    JsonValue payload = JsonValue::object();
+    JsonValue body_json = JsonValue::object();
     if (!target_lang.empty()) {
-        payload.set("target_lang", std::move(target_lang));
+        body_json.set("target_lang", std::move(target_lang));
     }
-    const std::string body = payload.dump();
+    const std::string body = body_json.dump();
     return enqueue([this, page_id, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PageRetranslated;
-        ev.page_id = page_id;
+        auto& payload = ev.payload.emplace<PageRetranslatedPayload>();
+        payload.page_id = page_id;
 
         const std::string base = "/api/v1/pages/" + std::to_string(page_id);
         const auto r = http_.post_json(base + "/translate", body, 300000);
@@ -642,10 +648,10 @@ uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
-        ev.work_id = ev.dom_model.summary.work_id;
+        payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        payload.work_id = payload.dom_model.summary.work_id;
         if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
-            ev.composite_png = string_to_bytes(r_comp.body);
+            payload.composite_png = string_to_bytes(r_comp.body);
         }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
@@ -658,18 +664,18 @@ uint32_t DaemonBridge::translate_box(
     std::string orientation,
     std::string target_lang)
 {
-    JsonValue payload = JsonValue::object();
+    JsonValue body_json = JsonValue::object();
     JsonValue::Array box_arr = {bbox[0], bbox[1], bbox[2], bbox[3]};
-    payload.set("bbox", JsonValue(std::move(box_arr)));
-    if (!orientation.empty()) payload.set("orientation", std::move(orientation));
-    if (!target_lang.empty()) payload.set("target_lang", std::move(target_lang));
-    const std::string body = payload.dump();
+    body_json.set("bbox", JsonValue(std::move(box_arr)));
+    if (!orientation.empty()) body_json.set("orientation", std::move(orientation));
+    if (!target_lang.empty()) body_json.set("target_lang", std::move(target_lang));
+    const std::string body = body_json.dump();
 
     return enqueue([this, page_id, bbox, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::BoxTranslated;
-        ev.page_id = page_id;
-        ev.box_bbox = bbox;
+        auto& payload = ev.payload.emplace<BoxTranslatedPayload>();
+        payload.page_id = page_id;
+        payload.bbox = bbox;
 
         const auto r = http_.post_json(
             "/api/v1/pages/" + std::to_string(page_id) + "/translate-box", body, 120000);
@@ -684,7 +690,7 @@ uint32_t DaemonBridge::translate_box(
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.translate_box_result = parse_translate_box_result(parsed.value);
+        payload.result = parse_translate_box_result(parsed.value);
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -693,8 +699,8 @@ uint32_t DaemonBridge::translate_box(
 uint32_t DaemonBridge::delete_page(int64_t page_id) {
     return enqueue([this, page_id](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PageDeleted;
-        ev.page_id = page_id;
+        auto& payload = ev.payload.emplace<PageDeletedPayload>();
+        payload.page_id = page_id;
 
         const auto r = http_.del("/api/v1/pages/" + std::to_string(page_id), 15000);
         if (!r.ok()) {
@@ -703,7 +709,7 @@ uint32_t DaemonBridge::delete_page(int64_t page_id) {
             return;
         }
         if (auto parsed = parse_json(r.body); parsed.ok) {
-            ev.work_id = parsed.value.get_int64("work_id", 0);
+            payload.work_id = parsed.value.get_int64("work_id", 0);
         }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
@@ -711,14 +717,14 @@ uint32_t DaemonBridge::delete_page(int64_t page_id) {
 }
 
 uint32_t DaemonBridge::rename_work(int64_t work_id, std::string title) {
-    JsonValue payload = JsonValue::object();
-    payload.set("title", std::move(title));
-    const std::string body = payload.dump();
+    JsonValue body_json = JsonValue::object();
+    body_json.set("title", std::move(title));
+    const std::string body = body_json.dump();
 
     return enqueue([this, work_id, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::WorkRenamed;
-        ev.work_id = work_id;
+        auto& payload = ev.payload.emplace<WorkRenamedPayload>();
+        payload.work_id = work_id;
 
         const auto r = http_.patch_json("/api/v1/works/" + std::to_string(work_id), body, 15000);
         if (!r.ok()) {
@@ -727,7 +733,7 @@ uint32_t DaemonBridge::rename_work(int64_t work_id, std::string title) {
             return;
         }
         if (auto parsed = parse_json(r.body); parsed.ok) {
-            ev.work = parse_work(parsed.value);
+            payload.work = parse_work(parsed.value);
         }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
@@ -737,8 +743,8 @@ uint32_t DaemonBridge::rename_work(int64_t work_id, std::string title) {
 uint32_t DaemonBridge::delete_work(int64_t work_id) {
     return enqueue([this, work_id](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::WorkDeleted;
-        ev.work_id = work_id;
+        auto& payload = ev.payload.emplace<WorkDeletedPayload>();
+        payload.work_id = work_id;
 
         const auto r = http_.del("/api/v1/works/" + std::to_string(work_id), 20000);
         if (!r.ok()) {
@@ -755,9 +761,9 @@ uint32_t DaemonBridge::upsert_glossary(int64_t work_id, const GlossaryTerm& term
     const std::string body = serialize_glossary_term(term).dump();
     return enqueue([this, work_id, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PersonasUpdated;
-        ev.work_id = work_id;
-        ev.label = "glossary";
+        auto& payload = ev.payload.emplace<PersonasUpdatedPayload>();
+        payload.work_id = work_id;
+        payload.label = "glossary";
 
         const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/glossary", body, 15000);
         if (!r.ok()) {
@@ -767,7 +773,7 @@ uint32_t DaemonBridge::upsert_glossary(int64_t work_id, const GlossaryTerm& term
         }
         if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
             if (auto parsed = parse_json(r_p.body); parsed.ok) {
-                ev.personas = parse_personas(parsed.value);
+                payload.personas = parse_personas(parsed.value);
             }
         }
         ev.ok = true;
@@ -779,9 +785,9 @@ uint32_t DaemonBridge::upsert_character(int64_t work_id, const Character& charac
     const std::string body = serialize_character(character).dump();
     return enqueue([this, work_id, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PersonasUpdated;
-        ev.work_id = work_id;
-        ev.label = "character";
+        auto& payload = ev.payload.emplace<PersonasUpdatedPayload>();
+        payload.work_id = work_id;
+        payload.label = "character";
 
         const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/characters", body, 15000);
         if (!r.ok()) {
@@ -791,7 +797,7 @@ uint32_t DaemonBridge::upsert_character(int64_t work_id, const Character& charac
         }
         if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
             if (auto parsed = parse_json(r_p.body); parsed.ok) {
-                ev.personas = parse_personas(parsed.value);
+                payload.personas = parse_personas(parsed.value);
             }
         }
         ev.ok = true;
@@ -803,9 +809,9 @@ uint32_t DaemonBridge::upsert_relation(int64_t work_id, const CharacterRelation&
     const std::string body = serialize_relation(relation).dump();
     return enqueue([this, work_id, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::PersonasUpdated;
-        ev.work_id = work_id;
-        ev.label = "relation";
+        auto& payload = ev.payload.emplace<PersonasUpdatedPayload>();
+        payload.work_id = work_id;
+        payload.label = "relation";
 
         const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/relations", body, 15000);
         if (!r.ok()) {
@@ -815,7 +821,7 @@ uint32_t DaemonBridge::upsert_relation(int64_t work_id, const CharacterRelation&
         }
         if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
             if (auto parsed = parse_json(r_p.body); parsed.ok) {
-                ev.personas = parse_personas(parsed.value);
+                payload.personas = parse_personas(parsed.value);
             }
         }
         ev.ok = true;
@@ -827,8 +833,8 @@ uint32_t DaemonBridge::create_source(const ComicSource& source) {
     const std::string body = serialize_comic_source(source).dump();
     return enqueue([this, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::SourcesUpdated;
-        ev.label = "created";
+        auto& payload = ev.payload.emplace<SourcesUpdatedPayload>();
+        payload.label = "created";
 
         const auto r = http_.post_json("/api/v1/sources", body, 15000);
         if (!r.ok()) {
@@ -838,7 +844,7 @@ uint32_t DaemonBridge::create_source(const ComicSource& source) {
         }
         if (const auto r_list = http_.get("/api/v1/sources", 15000); r_list.ok()) {
             if (auto parsed = parse_json(r_list.body); parsed.ok) {
-                parse_sources_response(parsed.value, ev.sources, ev.builtin_sources);
+                parse_sources_response(parsed.value, payload.sources, payload.builtin_sources);
             }
         }
         ev.ok = true;
@@ -849,8 +855,8 @@ uint32_t DaemonBridge::create_source(const ComicSource& source) {
 uint32_t DaemonBridge::delete_source(int64_t source_id) {
     return enqueue([this, source_id](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::SourcesUpdated;
-        ev.label = "deleted";
+        auto& payload = ev.payload.emplace<SourcesUpdatedPayload>();
+        payload.label = "deleted";
 
         const auto r = http_.del("/api/v1/sources/" + std::to_string(source_id), 15000);
         if (!r.ok()) {
@@ -860,7 +866,7 @@ uint32_t DaemonBridge::delete_source(int64_t source_id) {
         }
         if (const auto r_list = http_.get("/api/v1/sources", 15000); r_list.ok()) {
             if (auto parsed = parse_json(r_list.body); parsed.ok) {
-                parse_sources_response(parsed.value, ev.sources, ev.builtin_sources);
+                parse_sources_response(parsed.value, payload.sources, payload.builtin_sources);
             }
         }
         ev.ok = true;
@@ -872,7 +878,7 @@ uint32_t DaemonBridge::probe_source(const JsonValue& probe_payload) {
     const std::string body = probe_payload.dump();
     return enqueue([this, body](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::SourceProbed;
+        auto& payload = ev.payload.emplace<SourceProbedPayload>();
 
         const auto r = http_.post_json("/api/v1/sources/probe", body, 45000);
         if (!r.ok()) {
@@ -886,7 +892,7 @@ uint32_t DaemonBridge::probe_source(const JsonValue& probe_payload) {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.browse_result = parse_source_browse_result(parsed.value);
+        payload.browse_result = parse_source_browse_result(parsed.value);
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -898,9 +904,9 @@ uint32_t DaemonBridge::export_file(std::string url_path, std::string save_to_dis
                     save_to_disk_path = std::move(save_to_disk_path),
                     label = std::move(label)](uint32_t req_id) {
         DaemonEvent ev;
-        ev.kind = DaemonEventKind::FileExported;
-        ev.label = label;
-        ev.saved_path = save_to_disk_path;
+        auto& payload = ev.payload.emplace<FileExportedPayload>();
+        payload.label = label;
+        payload.saved_path = save_to_disk_path;
 
         const auto r = http_.get(url_path, 120000);
         if (!r.ok()) {
@@ -914,10 +920,10 @@ uint32_t DaemonBridge::export_file(std::string url_path, std::string save_to_dis
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        ev.bytes_written = r.body.size();
+        payload.bytes_written = r.body.size();
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
 }
 
-} // namespace prismt
+}

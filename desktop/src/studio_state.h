@@ -117,10 +117,6 @@ inline constexpr std::array<const char*, 2> kOrientations = {
     "vertical", "horizontal",
 };
 
-inline constexpr std::array<const char*, 2> kTracks = {
-    "primary", "aside",
-};
-
 inline constexpr std::array<const char*, 4> kFormatProfiles = {
     "auto", "manga", "webtoon", "comic",
 };
@@ -187,7 +183,7 @@ struct NodeDraft {
     char speaker[128] = {};
     int font_category_idx = 0;
     int orientation_idx = 0;
-    int track_idx = 0;
+    TextTrack track = TextTrack::Primary;
     float outline_width = 0.0f;
     float blend_alpha = 1.0f;
     int fg_color_preset = 0;
@@ -201,7 +197,7 @@ struct NodeDraft {
         speaker[0] = '\0';
         font_category_idx = 0;
         orientation_idx = 0;
-        track_idx = 0;
+        track = TextTrack::Primary;
         outline_width = 0.0f;
         blend_alpha = 1.0f;
         fg_color_preset = 0;
@@ -216,7 +212,7 @@ struct NodeDraft {
         copy_str_to_buf(node.speaker_cluster_id, speaker, sizeof(speaker));
         font_category_idx = find_cstr_index(kFontCategories.data(), kFontCategories.size(), node.style.font_category, 0);
         orientation_idx = find_cstr_index(kOrientations.data(), kOrientations.size(), node.style.orientation, 0);
-        track_idx = (node.track == "aside") ? 1 : 0; // maps "primary" and legacy "dialogue" to 0
+        track = node.track;
         outline_width = static_cast<float>(std::clamp(node.style.outline_width_px, 0.0, 12.0));
         blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.05, 1.0));
         fg_color_preset = match_color_preset(node.style.fg_color_rgba, kFgColorPresets.data(), kFgColorPresets.size());
@@ -231,7 +227,7 @@ struct NodeDraft {
         node.speaker_cluster_id = speaker;
         node.style.font_category = kFontCategories[static_cast<size_t>(std::clamp(font_category_idx, 0, static_cast<int>(kFontCategories.size()) - 1))];
         node.style.orientation = kOrientations[static_cast<size_t>(std::clamp(orientation_idx, 0, static_cast<int>(kOrientations.size()) - 1))];
-        node.track = kTracks[static_cast<size_t>(std::clamp(track_idx, 0, static_cast<int>(kTracks.size()) - 1))];
+        node.track = track;
         node.style.outline_width_px = static_cast<double>(outline_width);
         node.style.blend_alpha = static_cast<double>(blend_alpha);
         node.style.fg_color_rgba = kFgColorPresets[static_cast<size_t>(std::clamp(fg_color_preset, 0, static_cast<int>(kFgColorPresets.size()) - 1))].rgba;
@@ -359,7 +355,6 @@ struct WorkRenameState {
 };
 
 struct StudioState {
-    // Theme, language, motion & layout state
     bool dark_mode = false;
     float theme_blend = 0.0f;
     UiLang ui_lang = UiLang::Zh;
@@ -380,7 +375,6 @@ struct StudioState {
     ActiveModal active_modal = ActiveModal::None;
     PendingDialogKind pending_dialog = PendingDialogKind::None;
 
-    // Stage viewport & tools
     StageViewMode view_mode = StageViewMode::Split;
     bool slash_diagonal = true;
     CanvasTool tool = CanvasTool::Select;
@@ -389,7 +383,6 @@ struct StudioState {
     bool loupe_enabled = false;
     float last_canvas_zoom = 1.0f;
 
-    // Connection & domain catalog state
     bool demo_mode = false;
     bool daemon_online = false;
     bool sse_connected = false;
@@ -414,7 +407,6 @@ struct StudioState {
     std::string last_active_job_id;
     std::string last_active_job_status;
 
-    // Active selection & busy flags
     int64_t selected_work_id = 0;
     int64_t selected_page_id = 0;
     int selected_node_idx = -1;
@@ -427,7 +419,6 @@ struct StudioState {
     bool busy_export = false;
     int pending_box_node_idx = -1;
 
-    // Typed modal & panel drafts
     NodeDraft node_draft;
     ImportDraft import_draft;
     SettingsDraft settings_draft;
@@ -436,15 +427,13 @@ struct StudioState {
     CommandPaletteState palette_state;
     WorkRenameState work_rename;
 
-    // Animated toast notifications
     std::vector<StudioToast> toasts;
     uint32_t next_toast_id = 1u;
 
-    // Live frame stats & viewport telemetry
     etch::FrameStats last_frame_stats = {};
     etch::Vec2 viewport = {1440.0f, 900.0f};
     etch::Vec2 last_canvas_size = {0.0f, 0.0f};
     std::string gpu_driver_label = "GPU";
 };
 
-} // namespace prismt
+}

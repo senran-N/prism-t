@@ -15,67 +15,154 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace prismt {
 
-enum class DaemonEventKind : uint32_t {
-    BootstrapLoaded = 1,
-    PagesLoaded,
-    PageFullLoaded,
-    SettingsLoaded,
-    SettingsSaved,
-    LlmTested,
-    JobStarted,
-    JobCanceled,
-    JobsUpdated,
-    SseStatusChanged,
-    PageRerendered,
-    PageRetranslated,
-    BoxTranslated,
-    PageDeleted,
-    WorkRenamed,
-    WorkDeleted,
-    PersonasUpdated,
-    SourcesUpdated,
-    SourceProbed,
-    FileExported,
-    ToastError,
-};
-
-struct DaemonEvent {
-    DaemonEventKind kind = DaemonEventKind::ToastError;
-    uint32_t request_id = 0;
-    bool ok = false;
-    std::string error;
-    std::string label;
-
-    // Typed payloads populated according to `kind`.
+struct BootstrapLoadedPayload {
     HealthInfo health;
     StoreStats stats;
     std::vector<Work> works;
-    Work work;
+    std::vector<JobSnapshot> jobs;
+    std::optional<JobSnapshot> active_job;
+    uint64_t sse_version = 0;
+    std::vector<ComicSource> sources;
+    std::vector<BuiltinSourceKind> builtin_sources;
+};
+
+struct PagesLoadedPayload {
     int64_t work_id = 0;
-    int64_t page_id = 0;
     std::vector<PageSummary> pages;
+};
+
+struct PageFullLoadedPayload {
+    int64_t page_id = 0;
+    int64_t work_id = 0;
     PageDomModel dom_model;
     std::vector<uint8_t> raw_png;
     std::vector<uint8_t> composite_png;
     WorkPersonas personas;
-    std::vector<ComicSource> sources;
-    std::vector<BuiltinSourceKind> builtin_sources;
-    SourceBrowseResult browse_result;
+};
+
+struct SettingsLoadedPayload {
+    SettingsBundle settings_bundle;
+};
+
+struct SettingsSavedPayload {
+    SettingsBundle settings_bundle;
+    HealthInfo health;
+};
+
+struct LlmTestedPayload {
+    TestLlmOutcome outcome;
+};
+
+struct JobStartedPayload {
+    JobSnapshot job;
+};
+
+struct JobCanceledPayload {
+    JobSnapshot job;
+};
+
+struct JobsUpdatedPayload {
     std::vector<JobSnapshot> jobs;
     std::optional<JobSnapshot> active_job;
-    JobSnapshot job;
     uint64_t sse_version = 0;
-    bool sse_connected = false;
-    SettingsBundle settings_bundle;
-    TestLlmOutcome test_llm_outcome;
-    std::array<int, 4> box_bbox = {0, 0, 0, 0};
-    TranslateBoxResult translate_box_result;
+};
+
+struct SseStatusChangedPayload {
+    bool connected = false;
+    std::string status_text;
+};
+
+struct PageRerenderedPayload {
+    int64_t page_id = 0;
+    int64_t work_id = 0;
+    PageDomModel dom_model;
+    std::vector<uint8_t> composite_png;
+};
+
+struct PageRetranslatedPayload {
+    int64_t page_id = 0;
+    int64_t work_id = 0;
+    PageDomModel dom_model;
+    std::vector<uint8_t> composite_png;
+};
+
+struct BoxTranslatedPayload {
+    int64_t page_id = 0;
+    std::array<int, 4> bbox = {0, 0, 0, 0};
+    TranslateBoxResult result;
+};
+
+struct PageDeletedPayload {
+    int64_t page_id = 0;
+    int64_t work_id = 0;
+};
+
+struct WorkRenamedPayload {
+    int64_t work_id = 0;
+    Work work;
+};
+
+struct WorkDeletedPayload {
+    int64_t work_id = 0;
+};
+
+struct PersonasUpdatedPayload {
+    int64_t work_id = 0;
+    std::string label;
+    WorkPersonas personas;
+};
+
+struct SourcesUpdatedPayload {
+    std::string label;
+    std::vector<ComicSource> sources;
+    std::vector<BuiltinSourceKind> builtin_sources;
+};
+
+struct SourceProbedPayload {
+    SourceBrowseResult browse_result;
+};
+
+struct FileExportedPayload {
+    std::string label;
     std::string saved_path;
     size_t bytes_written = 0;
+};
+
+struct ToastErrorPayload {};
+
+using DaemonPayload = std::variant<
+    BootstrapLoadedPayload,
+    PagesLoadedPayload,
+    PageFullLoadedPayload,
+    SettingsLoadedPayload,
+    SettingsSavedPayload,
+    LlmTestedPayload,
+    JobStartedPayload,
+    JobCanceledPayload,
+    JobsUpdatedPayload,
+    SseStatusChangedPayload,
+    PageRerenderedPayload,
+    PageRetranslatedPayload,
+    BoxTranslatedPayload,
+    PageDeletedPayload,
+    WorkRenamedPayload,
+    WorkDeletedPayload,
+    PersonasUpdatedPayload,
+    SourcesUpdatedPayload,
+    SourceProbedPayload,
+    FileExportedPayload,
+    ToastErrorPayload>;
+
+struct DaemonEvent {
+    uint32_t request_id = 0;
+    bool ok = false;
+    std::string error;
+    DaemonPayload payload = ToastErrorPayload{};
 };
 
 class DaemonBridge {
@@ -86,10 +173,8 @@ public:
     DaemonBridge(const DaemonBridge&) = delete;
     DaemonBridge& operator=(const DaemonBridge&) = delete;
 
-    // Starts the HTTP worker thread and optional SSE listener thread.
     void start(etch::Context* wake_ctx = nullptr, bool enable_sse = true);
 
-    // Stops worker and SSE threads cleanly and closes/drains the inbox.
     void stop();
 
     void set_wake_context(etch::Context* wake_ctx) noexcept;
@@ -97,14 +182,11 @@ public:
     std::string base_url() const;
     std::string admin_token() const;
 
-    // Main-thread consumer API backed by InlayInbox.
     std::vector<DaemonEvent> poll_events(uint32_t max_events = 64u);
     uint32_t pending_events() const noexcept;
 
-    // Posts an immutable event directly through the InlayInbox + wake_up path.
     uint32_t post_event(DaemonEvent ev);
 
-    // Asynchronous daemon commands (return monotonic request_id).
     uint32_t refresh_bootstrap();
     uint32_t fetch_pages(int64_t work_id, bool only_needs_review = false);
     uint32_t fetch_page_full(int64_t page_id);
@@ -168,4 +250,4 @@ private:
     std::thread sse_thread_;
 };
 
-} // namespace prismt
+}

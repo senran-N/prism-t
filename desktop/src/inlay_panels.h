@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,23 +25,17 @@ public:
     void init(etch::Context* ctx) noexcept;
     void shutdown() noexcept;
 
-    // Rebuilds narrative Markdown (TeX invariants, Mermaid reading-order DAG,
-    // character-relation graph, and node audit table) ONLY when content changes.
     void sync_narrative_doc(
         const Work* work,
         const PageDomModel* page,
         const WorkPersonas* personas,
         UiLang lang = UiLang::Zh);
 
-    // Renders the narrative InlayDoc with comic-ink styling matched to `palette`.
-    // Pass avail_height == 0 for auto-height layout, or > 0 for fixed scrollable viewport.
     InlayDocResult render_narrative_doc(
         const MangaPalette& palette,
         float avail_width,
-        float avail_height = 0.0f) noexcept;
+        std::optional<float> fixed_height = std::nullopt) noexcept;
 
-    // Updates QuickJS-NG telemetry surface state JSON ONLY when domain telemetry changes
-    // (0 idle JS ticks on unchanged frames). Live Etch FrameStats update the zero-copy native slot.
     void sync_telemetry_state(
         const PageDomModel* page,
         const HealthInfo& health,
@@ -49,8 +44,6 @@ public:
         const etch::FrameStats& frame_stats,
         UiLang lang = UiLang::Zh);
 
-    // Renders the QuickJS-NG TSX Telemetry & Optical Invariants dashboard (including the
-    // bound native C++ `<Slot name="gpu-bars" />`) and optional F12 inspector overlay.
     void render_telemetry_surface(
         etch::Context* ctx,
         const MangaPalette& palette,
@@ -61,7 +54,6 @@ public:
     void set_inspector_open(bool open) noexcept;
     bool inspector_open() const noexcept;
 
-    // Thumbnail LRU cache helpers wrapping InlayImageLoader.
     bool request_thumb_memory(
         const std::string& key,
         const std::vector<uint8_t>& encoded_bytes,
@@ -76,7 +68,6 @@ public:
     InlayImageLoadStatus thumb_status(const std::string& key) const noexcept;
     uint32_t thumb_epoch() const noexcept;
 
-    // Diagnostic & test inspection accessors.
     InlaySurfaceStats telemetry_stats() const noexcept;
     std::string telemetry_error() const;
     uint32_t narrative_revision() const noexcept;
@@ -118,4 +109,4 @@ private:
     GpuSlotSnapshot slot_snapshot_ = {};
 };
 
-} // namespace prismt
+}

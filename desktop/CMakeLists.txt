@@ -20,8 +20,6 @@ function(prismt_configure_cpp target)
     target_compile_features(${target} PUBLIC cxx_std_20)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(MSVC)
-        # Inlay strips /EHsc from CMAKE_CXX_FLAGS in PARENT_SCOPE for its orthodox C++ target.
-        # Re-enable standard C++ exception handling and strict warning level on Prism-T targets.
         target_compile_options(${target} PRIVATE /EHsc /W4 /utf-8 /permissive-)
         target_compile_definitions(${target} PRIVATE
             NOMINMAX

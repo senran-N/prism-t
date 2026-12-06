@@ -70,7 +70,7 @@ uint16_t try_load_win_fonts(
 }
 #endif
 
-} // namespace
+}
 
 MangaPalette sakuga_paper_palette() noexcept {
     using etch::Color;
@@ -239,7 +239,6 @@ etch::Theme to_etch_theme(const MangaPalette& p) noexcept {
 ComicCardShadows comic_card_shadows(const MangaPalette& p, float lift) noexcept {
     const float k = (lift < 0.0f) ? 0.0f : lift;
     ComicCardShadows s;
-    // Crisp hard-offset Sakuga lavender/ink comic drop shadow.
     s.layers[0] = etch::ShadowLayer{
         .offset = {4.0f * k, 4.0f * k},
         .blur_px = 0.0f,
@@ -247,7 +246,6 @@ ComicCardShadows comic_card_shadows(const MangaPalette& p, float lift) noexcept 
         .color = p.offset_shadow,
         .inset = false,
     };
-    // Subtle ambient lift shadow underneath.
     s.layers[1] = etch::ShadowLayer{
         .offset = {0.0f, 6.0f * k},
         .blur_px = 16.0f * k,
@@ -272,7 +270,6 @@ StudioFonts init_studio_fonts(etch::Context* ctx) noexcept {
     if (!ctx) return fonts;
 
 #ifdef _WIN32
-    // Load crisp Latin Sans + Bold into slots 0 & 1.
     const uint16_t sans_id = try_load_win_fonts(
         ctx, {"NotoSans-Regular.ttf", "segoeui.ttf", "NotoSansSC-VF.ttf", "msyh.ttc"}, etch::kFontSans);
     if (sans_id != etch::kInvalidFont) {
@@ -284,7 +281,6 @@ StudioFonts init_studio_fonts(etch::Context* ctx) noexcept {
         fonts.bold = bold_id;
     }
 
-    // Load Mono font into slot 2 (prefer CascadiaMono / CascadiaCode / Consolas).
     const uint16_t mono_id = try_load_win_fonts(
         ctx, {"CascadiaMono.ttf", "CascadiaCode.ttf", "JetBrainsMono-Regular.ttf", "consola.ttf"}, etch::kFontMono);
     if (mono_id != etch::kInvalidFont) {
@@ -312,7 +308,6 @@ StudioFonts init_studio_fonts(etch::Context* ctx) noexcept {
     fonts.loaded_mono = (fonts.mono != etch::kInvalidFont);
 #endif
 
-    // Enforce tabular numerals for telemetry readouts (L_inf, analyze_ms, render_ms, page counts).
     if (etch::is_font_loaded(ctx, fonts.mono)) {
         etch::set_font_tabular_numbers(ctx, fonts.mono, true);
     }
@@ -332,7 +327,6 @@ StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
     stroke.cap = etch::StrokeCap::Round;
     stroke.join = etch::StrokeJoin::Round;
 
-    // 1. prism_logo: Faceted optical prism with refracted Sakuga ray.
     {
         const etch::SvgIconLayer layers[2] = {
             {
@@ -353,49 +347,41 @@ StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
         ic.prism_logo = etch::register_svg_layered_icon(ctx, layers);
     }
 
-    // 2. manga_page: Comic page frame with dynamic diagonal panel gutters.
     ic.manga_page = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 4 3 L 20 3 A 1.5 1.5 0 0 1 21.5 4.5 L 21.5 19.5 A 1.5 1.5 0 0 1 20 21 L 4 21 A 1.5 1.5 0 0 1 2.5 19.5 L 2.5 4.5 A 1.5 1.5 0 0 1 4 3 Z M 2.5 10.5 L 21.5 8.5 M 11.5 9.5 L 10 21"),
         stroke);
 
-    // 3. slash_split: Sakuga diagonal split-blade comparison icon.
     ic.slash_split = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 16 3 L 8 21 M 3 7 L 10 7 L 7 17 L 3 17 Z M 17 7 L 21 7 L 21 17 L 14 17 Z"),
         stroke);
 
-    // 4. loupe: Optical pixel magnifier with precision crosshair.
     ic.loupe = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 18 10.5 A 7.5 7.5 0 1 0 3 10.5 A 7.5 7.5 0 1 0 18 10.5 Z M 21 21 L 16 16 M 10.5 7 L 10.5 14 M 7 10.5 L 14 10.5"),
         stroke);
 
-    // 5. spark_vfx: Sakuga impact starburst with motion sparks.
     ic.spark_vfx = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 12 2 L 14.4 9.6 L 22 12 L 14.4 14.4 L 12 22 L 9.6 14.4 L 2 12 L 9.6 9.6 Z M 5 4 L 7 6 M 19 4 L 17 6 M 5 20 L 7 18 M 19 20 L 17 18"),
         stroke);
 
-    // 6. shield_exact: Bit-exact L_inf == 0 preservation shield + check seal.
     ic.shield_exact = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 12 2.5 L 20 5.5 L 20 11.5 C 20 16.5 16.5 20 12 21.5 C 7.5 20 4 16.5 4 11.5 L 4 5.5 Z M 8.5 12 L 11 14.5 L 16 9.5"),
         stroke);
 
-    // 7. layers_z: Z0/Z1/Z2 optical plane stack.
     ic.layers_z = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 12 3 L 21 7.5 L 12 12 L 3 7.5 Z M 3 12.2 L 12 16.7 L 21 12.2 M 3 16.8 L 12 21.3 L 21 16.8"),
         stroke);
 
-    // 8. flow_dag: Reading-order DAG nodes and directed edge arrows.
     ic.flow_dag = etch::register_svg_stroke_icon(
         ctx,
         etch::str_lit("M 20 5 A 2.5 2.5 0 1 0 15 5 A 2.5 2.5 0 1 0 20 5 Z M 9 12 A 2.5 2.5 0 1 0 4 12 A 2.5 2.5 0 1 0 9 12 Z M 20 19 A 2.5 2.5 0 1 0 15 19 A 2.5 2.5 0 1 0 20 19 Z M 15.2 6.4 L 8.8 10.6 M 8.8 13.4 L 15.2 17.6"),
         stroke);
 
-    // Built-in Etch Lucide icons
     ic.search = etch::builtin_icon(ctx, etch::str_lit("search"));
     ic.plus = etch::builtin_icon(ctx, etch::str_lit("plus"));
     ic.minus = etch::builtin_icon(ctx, etch::str_lit("minus"));
@@ -476,4 +462,4 @@ etch::ShaderSurfaceCreateDesc sakuga_fx_shader_desc(bool continuous_time, float 
     return desc;
 }
 
-} // namespace prismt
+}

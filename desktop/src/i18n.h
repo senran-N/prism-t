@@ -1,5 +1,7 @@
 #pragma once
 
+#include "domain.h"
+
 #include <etch/etch.h>
 
 #include <cstddef>
@@ -100,8 +102,8 @@ inline std::string_view tr_fusion_mode(UiLang lang, std::string_view mode) noexc
     return mode;
 }
 
-inline std::string_view tr_track(UiLang lang, std::string_view track) noexcept {
-    if (track == "aside") return (lang == UiLang::Zh) ? "旁注" : "Aside";
+inline std::string_view tr_track(UiLang lang, TextTrack track) noexcept {
+    if (track == TextTrack::Aside) return (lang == UiLang::Zh) ? "旁注" : "Aside";
     return (lang == UiLang::Zh) ? "主轨" : "Primary";
 }
 
@@ -151,4 +153,4 @@ inline etch::Str tr_font_category(UiLang lang, size_t idx) noexcept {
     }
 }
 
-} // namespace prismt
+}
