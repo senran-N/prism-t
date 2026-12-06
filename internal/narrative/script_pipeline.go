@@ -163,9 +163,10 @@ type ScriptTurnResult struct {
 // so batch chapter translation skips redundant per-page Stage-1/Stage-2 work and
 // receives cross-page lookahead context.
 type PageCompileOptions struct {
-	AlreadyPerceived bool
-	SkipChapterPlan  bool
-	NextPagePreview  []NextPagePreviewLine
+	AlreadyPerceived  bool
+	SkipChapterPlan   bool
+	PrecedingDialogue []store.DialogueTurn
+	NextPagePreview   []NextPagePreviewLine
 }
 
 type compileOptionsKey struct{}
@@ -178,6 +179,44 @@ func WithPageCompileOptions(ctx context.Context, opts PageCompileOptions) contex
 func pageCompileOptionsFromContext(ctx context.Context) PageCompileOptions {
 	opts, _ := ctx.Value(compileOptionsKey{}).(PageCompileOptions)
 	return opts
+}
+
+// BuildWindowPrecedingDialogue extracts trailing Stage-1 perceived dialogue lines
+// from an immediately preceding page in the same concurrent chapter window so
+// parallel Stage-3 localization preserves cross-page dialogue continuity.
+func BuildWindowPrecedingDialogue(pageDOM *dom.PageDOM, maxTurns int) []store.DialogueTurn {
+	if pageDOM == nil || len(pageDOM.Nodes) == 0 {
+		return nil
+	}
+	if maxTurns <= 0 {
+		maxTurns = 6
+	}
+	ordered := slices.Clone(pageDOM.Nodes)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].ReadingOrder < ordered[j].ReadingOrder })
+	turns := make([]store.DialogueTurn, 0, len(ordered))
+	for _, n := range ordered {
+		src := strings.TrimSpace(n.SourceText)
+		if src == "" {
+			continue
+		}
+		role := effectiveVisualRole(n.BubbleKind, n.VisualRole)
+		if role == "sfx" || role == "non_text" {
+			continue
+		}
+		spk := strings.TrimSpace(n.SpeakerCue)
+		if spk == "" {
+			spk = strings.TrimSpace(n.SpeakerClusterID)
+		}
+		turns = append(turns, store.DialogueTurn{
+			Speaker:    spk,
+			SourceText: src,
+			TargetText: strings.TrimSpace(n.TargetText),
+		})
+	}
+	if len(turns) > maxTurns {
+		turns = turns[len(turns)-maxTurns:]
+	}
+	return turns
 }
 
 // BuildNextPagePreview extracts the leading readable source lines of a perceived
@@ -860,6 +899,18 @@ func (c *Compiler) compilePageScriptPipeline(
 		prevNames, err = st.PreviousNameSpellings(ctx, workID, chapterTitle, pageIndex, targetLang)
 		if err != nil {
 			return fmt.Errorf("load previous name spellings: %w", err)
+		}
+	}
+	if len(opts.PrecedingDialogue) > 0 {
+		seen := make(map[string]bool, len(priorTurns))
+		for _, t := range priorTurns {
+			seen[strings.TrimSpace(t.SourceText)] = true
+		}
+		for _, t := range opts.PrecedingDialogue {
+			if src := strings.TrimSpace(t.SourceText); src != "" && !seen[src] {
+				seen[src] = true
+				priorTurns = append(priorTurns, t)
+			}
 		}
 	}
 
@@ -1910,7 +1961,7 @@ func (b *OpenAICompatibleBackend) LocalizeScript(
 		}
 		// Build scene overview callouts matching exact input.Nodes order (#1..#N).
 		if callouts, ok := ctx.Value(stage3CalloutsKey{}).([]NodeTranslationRequest); ok && len(callouts) == len(input.Nodes) {
-			overviewJPEG, err := buildSceneOverviewJPEG(source, callouts)
+			overviewJPEG, err := buildSceneOverviewJPEGWithLimit(source, callouts, stage3OverviewMaxDim, stage3OverviewJPEGQuality)
 			if err != nil {
 				return nil, fmt.Errorf("build Stage-3 overview: %w", err)
 			}

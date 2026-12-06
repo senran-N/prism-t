@@ -77,6 +77,15 @@ def recover_screen_lettering(rgb, known, detect):
         max_dot = max(stats[dots, cv2.CC_STAT_AREA].max(), q3 + 1.5 * (q3-q1))
         screen_hull = cv2.convexHull((stats[dots, :2] + stats[dots, 2:4] / 2).astype(np.float32))
         ink = (local != 0) & (stats[local, cv2.CC_STAT_AREA] > max_dot)
+        if not ink.any():
+            continue
+        if observed:
+            known_mask = np.zeros(ink.shape, np.uint8)
+            offset = np.array([x0, y0], np.float32)
+            for hull in observed:
+                cv2.fillConvexPoly(known_mask, np.rint(hull - offset).astype(np.int32), 1)
+            if not np.any(ink & (known_mask == 0)):
+                continue
         # A binary view removes dot fringes as well as their interiors. Only
         # the detector sees this view. Its output is mapped back to raw ink.
         view = np.where(ink, 0, 255).astype(np.uint8)

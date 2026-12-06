@@ -478,17 +478,30 @@ def _compute_layout_state(
     all_region_bboxes = [r["bbox"] for r in regions]
     ordinal_groups = Counter(r["caption_group"] for r in regions if r.get("caption_group") and r.get("protected_caption_ordinal"))
     numbered_caption_page = any(count >= 3 for count in ordinal_groups.values())
-    bubble_infos: list[list] = []
-    for region_index, reg in enumerate(regions):
+
+    def _raw_bubble_for(reg: dict):
         if reg.get("paper_substrate") is not None or reg.get("detached_ink_measured"):
-            bubble_infos.append([[], "floating_sfx", None, None])
-            continue
-        b_poly, b_kind, t_tip, t_dir = analyze_bubble_contour_and_tail(
+            return None
+        return analyze_bubble_contour_and_tail(
             raw_rgb,
             reg["bbox"],
             reg.get("ink_mask_roi"),
             sibling_text_boxes=all_region_bboxes,
         )
+
+    if len(regions) <= 1:
+        raw_bubbles = [_raw_bubble_for(r) for r in regions]
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(regions), 4)) as bpool:
+            raw_bubbles = list(bpool.map(_raw_bubble_for, regions))
+
+    bubble_infos: list[list] = []
+    for region_index, reg in enumerate(regions):
+        rb = raw_bubbles[region_index]
+        if rb is None:
+            bubble_infos.append([[], "floating_sfx", None, None])
+            continue
+        b_poly, b_kind, t_tip, t_dir = rb
         lines = reg.get("line_polygons") or []
         if (
             not is_color
@@ -621,7 +634,6 @@ def _compute_layout_state(
             reg = dict(reg, bbox=box, polygon=polygon, column_boxes=[box], line_polygons=[polygon],
                        ink_mask_roi=ink, detached_ink_measured=True, spine_points=[])
             if req.recognize_text:
-                from .ocr_tps import recognize_region_crop
                 text, entropy = recognize_region_crop(rectify_source_line(raw_rgb, polygon, False), vertical=False, prefer_japanese=True)
                 if text:
                     reg.update(source_text=text, ocr_entropy=entropy)
@@ -1288,9 +1300,10 @@ def _compute_layout_state(
         rx0_m, ry0_m, rw_m, rh_m = m["_roi"]
         stroke_owners[ry0_m : ry0_m + rh_m, rx0_m : rx0_m + rw_m] += m["_orig_ink_roi"] > 0
 
-    skip_source_ocr = (not req.recognize_text) and os.environ.get(
-        "PRISM_T_SKIP_SOURCE_OCR", ""
-    ).strip().lower() in ("1", "true", "yes", "on")
+    skip_source_ocr = (not req.recognize_text) and (
+        req.skip_source_ocr
+        or os.environ.get("PRISM_T_SKIP_SOURCE_OCR", "").strip().lower() in ("1", "true", "yes", "on")
+    )
     if pre_detected_regions is None and stage1_meta and not skip_source_ocr:
         auto_vertical_manga = (
             req.format_profile == "auto"

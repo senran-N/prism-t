@@ -234,6 +234,7 @@ class AnalyzeRequest(BaseModel):
     reference_edition_png_b64: str | None = None
     format_profile: FormatProfile = "auto"
     recognize_text: bool = True
+    skip_source_ocr: bool = False
     seam_slices: NonNullList[SeamSlice] = Field(default_factory=list)
     is_spread: bool = False
     gutter_x: int | None = None

@@ -145,15 +145,33 @@ def estimate_noise_sigma(gray: np.ndarray) -> float:
 
 def otsu_threshold_and_eta(values: np.ndarray) -> tuple[float, float]:
     """Compute exact Otsu threshold and global separability eta = sigma_B^2 / sigma_T^2 in [0, 1]."""
-    flat = values.ravel().astype(np.float64)
-    if flat.size < 2:
+    flat = values.ravel()
+    n = flat.size
+    if n < 2:
         return 0.0, 0.0
-    vmin, vmax = float(flat.min()), float(flat.max())
-    if vmax - vmin <= 1e-9:
-        return vmin, 0.0
-    bins = min(256, max(16, int(np.sqrt(flat.size))))
-    hist, bin_edges = np.histogram(flat, bins=bins, range=(vmin, vmax))
-    prob = hist.astype(np.float64) / flat.size
+    bins = min(256, max(16, int(np.sqrt(n))))
+    if flat.dtype == np.uint8:
+        vmin = float(flat.min())
+        vmax = float(flat.max())
+        if vmax - vmin <= 1e-9:
+            return vmin, 0.0
+        if bins == 256 and vmin == 0.0 and vmax == 255.0:
+            hist = np.bincount(flat, minlength=256).astype(np.float64)
+        else:
+            scale = bins / (vmax - vmin)
+            idx = np.clip(((flat.astype(np.float32) - vmin) * scale).astype(np.int32), 0, bins - 1)
+            hist = np.bincount(idx, minlength=bins).astype(np.float64)
+    else:
+        flat32 = flat.astype(np.float32, copy=False)
+        vmin = float(flat32.min())
+        vmax = float(flat32.max())
+        if vmax - vmin <= 1e-9:
+            return vmin, 0.0
+        scale = bins / (vmax - vmin)
+        idx = np.clip(((flat32 - vmin) * scale).astype(np.int32), 0, bins - 1)
+        hist = np.bincount(idx, minlength=bins).astype(np.float64)
+    bin_edges = np.linspace(vmin, vmax, bins + 1)
+    prob = hist / n
     centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
 
     omega = np.cumsum(prob)

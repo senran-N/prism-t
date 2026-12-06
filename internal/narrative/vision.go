@@ -22,6 +22,8 @@ import (
 const (
 	sceneOverviewMaxDim         = 1440
 	sceneOverviewJPEGQuality    = 85
+	stage3OverviewMaxDim        = 1024
+	stage3OverviewJPEGQuality   = 80
 	nodeCropSheetJPEGQuality    = 90
 	nodeCropContextPaddingPx    = 4
 	nodeCropSheetCellGapPx      = 6
@@ -95,6 +97,10 @@ func scaleBBox(b []int, scale float64, bounds image.Rectangle) (image.Rectangle,
 }
 
 func buildSceneOverviewJPEG(source image.Image, nodes []NodeTranslationRequest) ([]byte, error) {
+	return buildSceneOverviewJPEGWithLimit(source, nodes, sceneOverviewMaxDim, sceneOverviewJPEGQuality)
+}
+
+func buildSceneOverviewJPEGWithLimit(source image.Image, nodes []NodeTranslationRequest, maxDimLimit, quality int) ([]byte, error) {
 	srcBounds := source.Bounds()
 	srcW, srcH := srcBounds.Dx(), srcBounds.Dy()
 	if srcW <= 0 || srcH <= 0 {
@@ -103,8 +109,8 @@ func buildSceneOverviewJPEG(source image.Image, nodes []NodeTranslationRequest) 
 
 	scale := 1.0
 	dstW, dstH := srcW, srcH
-	if maxDim := max(srcW, srcH); maxDim > sceneOverviewMaxDim {
-		scale = float64(sceneOverviewMaxDim) / float64(maxDim)
+	if maxDim := max(srcW, srcH); maxDimLimit > 0 && maxDim > maxDimLimit {
+		scale = float64(maxDimLimit) / float64(maxDim)
 		dstW = max(1, int(math.Round(float64(srcW)*scale)))
 		dstH = max(1, int(math.Round(float64(srcH)*scale)))
 	}
@@ -194,7 +200,10 @@ func buildSceneOverviewJPEG(source image.Image, nodes []NodeTranslationRequest) 
 	}
 
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, overview, &jpeg.Options{Quality: sceneOverviewJPEGQuality}); err != nil {
+	if quality <= 0 {
+		quality = sceneOverviewJPEGQuality
+	}
+	if err := jpeg.Encode(&buf, overview, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

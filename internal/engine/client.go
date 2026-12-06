@@ -77,6 +77,7 @@ type AnalyzeRequest struct {
 	ReferenceEditionPNGB64 string          `json:"reference_edition_png_b64,omitempty"`
 	FormatProfile          string          `json:"format_profile"`
 	RecognizeText          bool            `json:"recognize_text"`
+	SkipSourceOCR          bool            `json:"skip_source_ocr,omitempty"`
 	SeamSlices             []dom.SeamSlice `json:"seam_slices,omitempty"`
 	IsSpread               bool            `json:"is_spread"`
 	GutterX                *int            `json:"gutter_x,omitempty"`
@@ -171,8 +172,11 @@ func (c *Client) Analyze(ctx context.Context, rawPNG []byte, refPNG []byte, prof
 	return out, nil
 }
 
-func (c *Client) DetectLayout(ctx context.Context, rawPNG []byte, refPNG []byte, profile string, slices []dom.SeamSlice, recognizeText bool) (DetectLayoutResponse, error) {
+func (c *Client) DetectLayout(ctx context.Context, rawPNG []byte, refPNG []byte, profile string, slices []dom.SeamSlice, recognizeText bool, skipSourceOCR ...bool) (DetectLayoutResponse, error) {
 	reqPayload := buildAnalyzeRequest(rawPNG, refPNG, profile, slices, recognizeText)
+	if len(skipSourceOCR) > 0 && skipSourceOCR[0] && !recognizeText {
+		reqPayload.SkipSourceOCR = true
+	}
 	var out DetectLayoutResponse
 	path := "/v1/detect_layout"
 	if c.stagedAnalyze.Load() {

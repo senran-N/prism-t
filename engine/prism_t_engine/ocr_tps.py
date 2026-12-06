@@ -620,8 +620,8 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
         dtype=np.float64,
     )
     page_norm = page_lab.astype(np.float64) / page_sigma
-    completed = []
-    for track in tracks:
+
+    def _extend_track(track: np.ndarray) -> np.ndarray:
         corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(track, np.float32)))
         edges = np.roll(corners, -1, axis=0)-corners
         lengths = np.linalg.norm(edges, axis=1)
@@ -640,8 +640,7 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
         cv2.fillPoly(inside, [np.rint(corners-[x0,y0]).astype(np.int32)], 1)
         seeds = (inside>0)&(probability[y0:y1,x0:x1]>cut)
         if not seeds.any() or not np.any(inside==0):
-            completed.append(track)
-            continue
+            return track
         lab_cache = (page_lab[y0:y1, x0:x1], page_sigma, page_norm[y0:y1, x0:x1])
         _, palette_labels = stroke_palette(raw, seeds, lab_cache=lab_cache)
         yy, xx = np.indices(inside.shape)
@@ -723,11 +722,15 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
             # Preserve the original axes and cross extent; adding an endpoint
             # must not rotate the entire line or absorb a neighboring column.
             lo, hi = min(lo,(points@axis).min()), max(hi,(points@axis).max())
-            completed.append(np.array([axis*a+normal*b for a,b in
-                              ((lo,left),(hi,left),(hi,right),(lo,right))],np.float32))
-        else:
-            completed.append(track)
-    return completed
+            return np.array([axis*a+normal*b for a,b in
+                             ((lo,left),(hi,left),(hi,right),(lo,right))],np.float32)
+        return track
+
+    if len(tracks) <= 1:
+        return [_extend_track(t) for t in tracks]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(len(tracks), 4)) as pool:
+        return list(pool.map(_extend_track, tracks))
 
 
 def observed_background_contrast(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
