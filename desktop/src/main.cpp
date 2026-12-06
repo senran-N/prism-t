@@ -1,0 +1,361 @@
+#include "studio_app.h"
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace {
+
+void print_usage() {
+    std::printf(
+        "Prism-T Native GPU Studio\n"
+        "Usage: prismt-desktop [options]\n"
+        "  --server <url>        Control plane URL (default: http://127.0.0.1:3090)\n"
+        "  --token <tok>         Admin token override (default: PRISM_T_ADMIN_TOKEN or data/admin.key)\n"
+        "  --demo                Launch with interactive synthetic optical demo workspace\n"
+        "  --headless <png>      Render headless PNG screenshot and exit\n"
+        "  --width <px>          Viewport width (default: 1440)\n"
+        "  --height <px>         Viewport height (default: 900)\n"
+        "  --dark / --light      Initial theme (default: --light Sakuga Paper)\n"
+        "  --view <mode>         Stage view mode: final | raw | split | diff\n"
+        "  --tab <name>          Right inspector tab: bubble | narrative | telemetry\n"
+        "  --left-tab <name>     Left dock tab: works | pages | sources\n"
+        "  --palette             Open Command Palette on launch\n"
+        "  --jobs                Open Jobs & Live SSE drawer on launch\n"
+        "  --burst               Trigger Sakuga VFX CommitImpact burst (ideal for --headless)\n"
+        "  --autostart           Auto-launch local prismtd.exe if not already running\n"
+        "  --renderer <driver>   Force SDL3 GPU driver: vulkan | direct3d12 | metal\n"
+        "  -h, --help            Print this help message\n");
+}
+
+std::string detect_repo_root(const char* argv0) {
+    std::error_code ec;
+    std::filesystem::path start = std::filesystem::current_path(ec);
+    if (argv0 && argv0[0] != '\0') {
+        std::filesystem::path exe_p(argv0);
+        if (exe_p.is_relative()) exe_p = std::filesystem::absolute(exe_p, ec);
+        if (exe_p.has_parent_path()) start = exe_p.parent_path();
+    }
+    std::filesystem::path cur = start;
+    for (int depth = 0; depth < 6; ++depth) {
+        if (std::filesystem::exists(cur / "prismtd.exe", ec) ||
+            std::filesystem::exists(cur / "go.mod", ec)) {
+            return cur.string();
+        }
+        if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+        cur = cur.parent_path();
+    }
+    return std::filesystem::current_path(ec).string();
+}
+
+bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_show_help) {
+    out_show_help = false;
+    opts.repo_root = detect_repo_root(argc > 0 ? argv[0] : nullptr);
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        auto next_val = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", flag);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "-h" || arg == "--help") {
+            out_show_help = true;
+            return true;
+        } else if (arg == "--server") {
+            const char* v = next_val("--server");
+            if (!v) return false;
+            opts.server_url = v;
+        } else if (arg == "--token") {
+            const char* v = next_val("--token");
+            if (!v) return false;
+            opts.admin_token = v;
+        } else if (arg == "--demo") {
+            opts.demo_mode = true;
+        } else if (arg == "--headless") {
+            const char* v = next_val("--headless");
+            if (!v) return false;
+            opts.headless_png = v;
+        } else if (arg == "--width") {
+            const char* v = next_val("--width");
+            if (!v) return false;
+            opts.width = static_cast<uint32_t>(std::clamp(std::atoi(v), 640, 4096));
+        } else if (arg == "--height") {
+            const char* v = next_val("--height");
+            if (!v) return false;
+            opts.height = static_cast<uint32_t>(std::clamp(std::atoi(v), 480, 2560));
+        } else if (arg == "--dark") {
+            opts.dark_mode = true;
+        } else if (arg == "--light") {
+            opts.dark_mode = false;
+        } else if (arg == "--view") {
+            const char* v = next_val("--view");
+            if (!v) return false;
+            const std::string_view sv(v);
+            if (sv == "final") opts.initial_view = prismt::StageViewMode::Final;
+            else if (sv == "raw") opts.initial_view = prismt::StageViewMode::Raw;
+            else if (sv == "split") opts.initial_view = prismt::StageViewMode::Split;
+            else if (sv == "diff") opts.initial_view = prismt::StageViewMode::OpticalDiff;
+            else {
+                std::fprintf(stderr, "Unknown --view mode '%s' (expected final|raw|split|diff)\n", v);
+                return false;
+            }
+        } else if (arg == "--tab") {
+            const char* v = next_val("--tab");
+            if (!v) return false;
+            const std::string_view sv(v);
+            if (sv == "bubble") opts.initial_right_tab = prismt::RightDockTab::Bubble;
+            else if (sv == "narrative") opts.initial_right_tab = prismt::RightDockTab::Narrative;
+            else if (sv == "telemetry") opts.initial_right_tab = prismt::RightDockTab::Telemetry;
+            else {
+                std::fprintf(stderr, "Unknown --tab '%s' (expected bubble|narrative|telemetry)\n", v);
+                return false;
+            }
+        } else if (arg == "--left-tab") {
+            const char* v = next_val("--left-tab");
+            if (!v) return false;
+            const std::string_view sv(v);
+            if (sv == "works") opts.initial_left_tab = prismt::LeftDockTab::Works;
+            else if (sv == "pages") opts.initial_left_tab = prismt::LeftDockTab::Pages;
+            else if (sv == "sources") opts.initial_left_tab = prismt::LeftDockTab::Sources;
+            else {
+                std::fprintf(stderr, "Unknown --left-tab '%s' (expected works|pages|sources)\n", v);
+                return false;
+            }
+        } else if (arg == "--palette") {
+            opts.open_palette = true;
+        } else if (arg == "--jobs") {
+            opts.open_jobs = true;
+        } else if (arg == "--burst") {
+            opts.trigger_burst = true;
+        } else if (arg == "--autostart") {
+            opts.autostart_daemon = true;
+        } else if (arg == "--renderer") {
+            const char* v = next_val("--renderer");
+            if (!v) return false;
+            opts.gpu_driver = v;
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+int run_headless_mode(const prismt::LaunchOptions& opts) {
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .gpu_driver = opts.gpu_driver.empty() ? nullptr : opts.gpu_driver.c_str(),
+        .respect_reduced_motion = false,
+    });
+    if (!ctx) {
+        std::fprintf(stderr, "Failed to create headless Etch GPU context.\n");
+        return 1;
+    }
+
+    prismt::StudioApp app;
+    app.init(ctx, nullptr, opts);
+
+    const float dt = 1.0f / 60.0f;
+    const etch::Vec2 vp{static_cast<float>(opts.width), static_cast<float>(opts.height)};
+
+    // When connected to a live server without --demo, briefly pump events so bootstrap & first page land.
+    if (!opts.demo_mode) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
+        while (std::chrono::steady_clock::now() < deadline && !app.state().active_dom.has_value()) {
+            etch::begin_frame(ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
+            app.tick_and_render(dt, vp);
+            etch::end_frame(ctx);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+
+    // Settle layout bounds, split dimensions, hero pill tabs, and modal presence springs.
+    for (int f = 0; f < 24; ++f) {
+        etch::begin_frame(ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
+        app.tick_and_render(dt, vp);
+        etch::end_frame(ctx);
+    }
+
+    // Optional peak Sakuga anime impact burst frame capture!
+    if (opts.trigger_burst) {
+        app.trigger_demo_burst("ドン!");
+        for (int f = 0; f < 8; ++f) {
+            etch::begin_frame(ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
+            app.tick_and_render(dt, vp);
+            etch::end_frame(ctx);
+        }
+    }
+
+    // Ensure parent directory exists for output PNG.
+    std::error_code ec;
+    const std::filesystem::path out_p(opts.headless_png);
+    if (out_p.has_parent_path()) {
+        std::filesystem::create_directories(out_p.parent_path(), ec);
+    }
+
+    const bool ok = etch::render_headless_png(ctx, opts.width, opts.height, opts.headless_png.c_str(), app.palette().canvas);
+    const etch::FrameStats st = etch::frame_stats(ctx);
+    if (ok) {
+        std::printf("Headless PNG saved: %s (%ux%u, %u DC, %u prims)\n",
+                    opts.headless_png.c_str(), opts.width, opts.height, st.draw_call_count, st.prim_count);
+    } else {
+        std::fprintf(stderr, "Failed to render headless PNG: %s\n", opts.headless_png.c_str());
+    }
+
+    // Mandatory shutdown order: destroy Inlay panels & bridge BEFORE destroying Etch context!
+    app.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+    return ok ? 0 : 1;
+}
+
+struct WindowRunner {
+    etch::Context* ctx = nullptr;
+    SDL_Window* window = nullptr;
+    prismt::StudioApp* app = nullptr;
+    bool rendering = false;
+};
+
+void render_one_window_frame(WindowRunner* r, float dt) noexcept {
+    if (!r || !r->ctx || !r->window || !r->app || r->rendering) return;
+    int px_w = 0, px_h = 0;
+    SDL_GetWindowSizeInPixels(r->window, &px_w, &px_h);
+    if (px_w <= 0 || px_h <= 0) return;
+
+    r->rendering = true;
+    etch::begin_window_frame(r->ctx, r->window, dt);
+    const float scale = std::max(0.5f, etch::dpi_scale(r->ctx));
+    const etch::Vec2 logical_vp{
+        static_cast<float>(px_w) / scale,
+        static_cast<float>(px_h) / scale,
+    };
+    r->app->tick_and_render(dt, logical_vp);
+    etch::end_window_frame(r->ctx);
+    etch::render_window(r->ctx, r->app->palette().canvas, r->window);
+    r->rendering = false;
+}
+
+void on_window_refresh(etch::Context* /*ctx*/, SDL_Window* win, float dt_seconds, void* userdata) noexcept {
+    auto* r = static_cast<WindowRunner*>(userdata);
+    if (!r || win != r->window) return;
+    render_one_window_frame(r, dt_seconds);
+}
+
+int run_windowed_mode(const prismt::LaunchOptions& opts) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    const Uint64 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    SDL_Window* window = etch::create_desktop_window(
+        "Prism-T Studio",
+        static_cast<float>(opts.width),
+        static_cast<float>(opts.height),
+        win_flags);
+    if (!window) {
+        std::fprintf(stderr, "Failed to create desktop window: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    etch::set_desktop_window_min_size(window, 1024.0f, 640.0f);
+
+    etch::Context* ctx = etch::create_context({
+        .window = window,
+        .max_prims_per_frame = 4096u,
+        .gpu_driver = opts.gpu_driver.empty() ? nullptr : opts.gpu_driver.c_str(),
+        .respect_reduced_motion = true,
+    });
+    if (!ctx) {
+        std::fprintf(stderr, "Failed to create Etch GPU context.\n");
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    etch::set_window_chrome({
+        .enabled = true,
+        .resizable = true,
+        .border_thickness = 6.0f,
+        .corner_size = 12.0f,
+    }, window);
+
+    prismt::StudioApp app;
+    app.init(ctx, window, opts);
+
+    if (opts.trigger_burst) {
+        app.trigger_demo_burst("起動!");
+    }
+
+    WindowRunner runner{ctx, window, &app, false};
+    etch::set_window_refresh_callback(ctx, &on_window_refresh, &runner);
+
+    // Initial paint
+    render_one_window_frame(&runner, 0.0f);
+
+    Uint64 prev_ns = SDL_GetTicksNS();
+    bool running = true;
+    while (running && !app.should_quit()) {
+        SDL_Event ev;
+        const int32_t wait_ms = app.next_wait_timeout_ms();
+        if (etch::wait_events(ctx, &ev, wait_ms)) {
+            do {
+                etch::process_event(ctx, ev);
+                if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                    running = false;
+                }
+            } while (SDL_PollEvent(&ev));
+        }
+        if (!running || app.should_quit()) break;
+
+        const Uint64 now_ns = SDL_GetTicksNS();
+        float dt = static_cast<float>(now_ns - prev_ns) * 1e-9f;
+        prev_ns = now_ns;
+        dt = std::clamp(dt, 0.0f, 0.05f);
+
+        render_one_window_frame(&runner, dt);
+    }
+
+    // Strict shutdown order: unbind/destroy Inlay panels & bridge BEFORE destroying Etch context!
+    etch::set_window_refresh_callback(ctx, nullptr, nullptr);
+    app.shutdown();
+    etch::release_window(ctx, window);
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    prismt::LaunchOptions opts;
+    bool show_help = false;
+    if (!parse_args(argc, argv, opts, show_help)) {
+        print_usage();
+        return 2;
+    }
+    if (show_help) {
+        print_usage();
+        return 0;
+    }
+    if (!opts.headless_png.empty()) {
+        return run_headless_mode(opts);
+    }
+    return run_windowed_mode(opts);
+}

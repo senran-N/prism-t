@@ -292,15 +292,18 @@ StudioFonts init_studio_fonts(etch::Context* ctx) noexcept {
         fonts.loaded_mono = true;
     }
 
-    // Dedicated CJK fallback covering Chinese + Japanese Kana/Kanji cleanly.
-    const uint16_t cjk_id = try_load_win_fonts(
-        ctx, {"NotoSansSC-VF.ttf", "YuGothM.ttc", "msyh.ttc", "YuGothR.ttc"}, etch::kInvalidFont);
-    if (cjk_id != etch::kInvalidFont) {
-        fonts.cjk = cjk_id;
+    // Dedicated CJK fallbacks covering Chinese + Japanese Kana/Kanji at proper Regular & Bold weights
+    // (prefer static Regular/Bold faces over NotoSansSC-VF whose default VF instance is Thin/100).
+    const uint16_t cjk_reg_id = try_load_win_fonts(
+        ctx, {"msyh.ttc", "YuGothM.ttc", "YuGothR.ttc", "NotoSansSC-VF.ttf"}, etch::kInvalidFont);
+    const uint16_t cjk_bold_id = try_load_win_fonts(
+        ctx, {"msyhbd.ttc", "YuGothB.ttc", "msyh.ttc", "NotoSansSC-VF.ttf"}, etch::kInvalidFont);
+    if (cjk_reg_id != etch::kInvalidFont) {
+        fonts.cjk = cjk_reg_id;
         fonts.loaded_cjk = true;
-        etch::set_font_fallback(ctx, fonts.sans, cjk_id);
-        etch::set_font_fallback(ctx, fonts.bold, cjk_id);
-        etch::set_font_fallback(ctx, fonts.mono, cjk_id);
+        etch::set_font_fallback(ctx, fonts.sans, cjk_reg_id);
+        etch::set_font_fallback(ctx, fonts.mono, cjk_reg_id);
+        etch::set_font_fallback(ctx, fonts.bold, (cjk_bold_id != etch::kInvalidFont) ? cjk_bold_id : cjk_reg_id);
     }
 #else
     fonts.sans = etch::load_system_font(ctx, etch::str_lit("Noto Sans"), etch::FontWeight::Regular, etch::kFontSans);

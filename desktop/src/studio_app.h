@@ -1,0 +1,141 @@
+#pragma once
+
+#include "daemon_bridge.h"
+#include "inlay_panels.h"
+#include "manga_canvas.h"
+#include "studio_state.h"
+#include "theme.h"
+#include "vfx.h"
+
+#include <etch/etch.h>
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+struct SDL_Window;
+
+namespace prismt {
+
+class StudioApp {
+public:
+    StudioApp() = default;
+    ~StudioApp() noexcept;
+
+    StudioApp(const StudioApp&) = delete;
+    StudioApp& operator=(const StudioApp&) = delete;
+
+    void init(etch::Context* ctx, SDL_Window* window, const LaunchOptions& opts);
+    void shutdown();
+
+    void load_demo_workspace();
+    void tick_and_render(float dt, etch::Vec2 viewport_size);
+
+    int32_t next_wait_timeout_ms() const noexcept;
+    bool should_quit() const noexcept { return state_.should_quit; }
+
+    const MangaPalette& palette() const noexcept { return palette_; }
+    const StudioState& state() const noexcept { return state_; }
+    StudioState& state() noexcept { return state_; }
+    const StudioFonts& fonts() const noexcept { return fonts_; }
+    const StudioIcons& icons() const noexcept { return icons_; }
+    const StudioInlayPanels& inlay_panels() const noexcept { return inlay_panels_; }
+    MangaCanvas& canvas() noexcept { return canvas_; }
+    SakugaFxEngine& fx() noexcept { return fx_; }
+
+    void trigger_demo_burst(const char* custom_sfx = nullptr) noexcept;
+    void open_modal(ActiveModal modal) noexcept;
+    void close_modal() noexcept;
+    void set_view_mode(StageViewMode mode, bool trigger_fx = true) noexcept;
+    void toggle_theme() noexcept;
+
+private:
+    // Lifecycle & event polling
+    void register_commands_();
+    void handle_triggered_commands_();
+    void drain_daemon_events_();
+    void handle_daemon_event_(DaemonEvent&& ev);
+    void poll_file_dialogs_();
+    void poll_dropped_files_();
+    void tick_toasts_(float dt) noexcept;
+    void sync_node_draft_if_needed_() noexcept;
+
+    // Domain actions
+    void select_work_(int64_t work_id, bool auto_load_first_page = true);
+    void select_page_(int64_t page_id);
+    void step_page_(int delta);
+    void select_node_(int node_idx) noexcept;
+    void commit_node_edit_(bool mark_reviewed = false);
+    void delete_selected_node_();
+    void vision_ocr_selected_node_();
+    void retranslate_active_page_();
+    void start_export_dialog_(PendingDialogKind kind);
+    void launch_daemon_now_();
+    void trigger_source_probe_(const std::string& manga_id_override = {});
+    void start_source_chapter_translate_(const SourceChapterEntry& ch);
+    void push_toast_(std::string title, std::string detail, ToastLevel level, float life = 4.2f);
+    void update_window_progress_() noexcept;
+
+    // Lookup helpers
+    const Work* current_work_() const noexcept;
+    const PageSummary* current_page_summary_() const noexcept;
+    TextNodeView* current_node_mut_() noexcept;
+    const TextNodeView* current_node_() const noexcept;
+
+    // Top-level chrome & overlays (studio_app.cpp)
+    void render_title_bar_();
+    void render_workspace_();
+    void render_center_column_();
+    void render_status_bar_();
+    void render_toasts_();
+    void render_drag_drop_overlay_();
+
+    // Workspace panels (studio_panels.cpp)
+    void render_left_dock_();
+    void render_works_tab_();
+    void render_pages_tab_();
+    void render_sources_tab_();
+    void render_stage_toolbar_();
+    void render_welcome_stage_();
+    void render_right_dock_();
+    void render_bubble_tab_();
+    void render_narrative_tab_();
+    void render_telemetry_tab_();
+    void render_jobs_drawer_();
+
+    // Modals (studio_modals.cpp)
+    void render_modals_();
+    void render_command_palette_(float opacity);
+    void render_import_modal_(float opacity);
+    void render_settings_modal_(float opacity);
+
+    // Command palette dispatch helper
+    struct PaletteEntry {
+        uint32_t kind = 0u; // 0 = command, 1 = work, 2 = page
+        uint32_t cmd_id = 0u;
+        int64_t entity_id = 0;
+        std::string title;
+        std::string category;
+        std::string shortcut;
+        uint16_t icon_id = etch::kInvalidIcon;
+        int32_t score = 0;
+    };
+    void execute_command_id_(uint32_t cmd_id);
+    std::string format_shortcut_hint_(uint16_t mods, uint32_t keycode) const;
+
+    etch::Context* ctx_ = nullptr;
+    SDL_Window* window_ = nullptr;
+    bool initialized_ = false;
+
+    StudioState state_;
+    DaemonBridge bridge_;
+    SakugaFxEngine fx_;
+    MangaCanvas canvas_;
+    StudioInlayPanels inlay_panels_;
+
+    StudioFonts fonts_ = {};
+    StudioIcons icons_ = {};
+    MangaPalette palette_ = sakuga_paper_palette();
+};
+
+} // namespace prismt

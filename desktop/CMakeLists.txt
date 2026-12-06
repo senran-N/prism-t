@@ -54,6 +54,9 @@ add_library(prismt_core STATIC
     src/vfx.cpp
     src/manga_canvas.cpp
     src/inlay_panels.cpp
+    src/studio_app.cpp
+    src/studio_panels.cpp
+    src/studio_modals.cpp
 )
 prismt_configure_cpp(prismt_core)
 target_include_directories(prismt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -61,6 +64,13 @@ target_link_libraries(prismt_core PUBLIC Inlay::inlay)
 if(WIN32)
     target_link_libraries(prismt_core PRIVATE winhttp shell32)
 endif()
+
+add_executable(prismt-desktop
+    src/main.cpp
+)
+prismt_configure_cpp(prismt-desktop)
+target_link_libraries(prismt-desktop PRIVATE prismt_core)
+prismt_copy_runtime_dlls(prismt-desktop)
 
 if(NOT COMMAND etch_compile_hlsl_surface)
     message(FATAL_ERROR "Etch must export etch_compile_hlsl_surface")

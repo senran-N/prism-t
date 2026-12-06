@@ -4,8 +4,11 @@
 #include "inlay_panels.h"
 #include "json.h"
 #include "manga_canvas.h"
+#include "studio_app.h"
 #include "theme.h"
 #include "vfx.h"
+
+#include <SDL3/SDL_keycode.h>
 
 #include <chrono>
 #include <cmath>
@@ -1247,6 +1250,128 @@ void test_studio_inlay_panels() {
     etch::set_current_context(nullptr);
 }
 
+// ============================================================================
+// 7. Full StudioApp Headless Demo, Shortcuts, Command Palette & A11y Test
+// ============================================================================
+
+void test_studio_app_end_to_end() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = false,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    LaunchOptions opts;
+    opts.demo_mode = true;
+    opts.dark_mode = false;
+    opts.initial_view = StageViewMode::Split;
+    opts.initial_right_tab = RightDockTab::Bubble;
+    opts.width = 1440u;
+    opts.height = 900u;
+
+    StudioApp app;
+    app.init(ctx, nullptr, opts);
+
+    CHECK(app.state().demo_mode);
+    CHECK(app.state().works.size() == 3u);
+    CHECK(app.state().pages.size() == 4u);
+    CHECK(app.state().active_dom.has_value());
+    CHECK(app.state().active_dom->nodes.size() == 4u);
+    CHECK(app.state().active_dom->metrics.unmasked_linf == 0);
+    CHECK(app.inlay_panels().telemetry_error().empty());
+
+    constexpr uint32_t kW = 1440u;
+    constexpr uint32_t kH = 900u;
+    const etch::Vec2 vp{static_cast<float>(kW), static_cast<float>(kH)};
+    const float dt = 1.0f / 60.0f;
+
+    auto step_frame = [&](uint16_t mods = etch::Mod_None, uint32_t key = 0u) {
+        etch::begin_frame(ctx, {
+            .viewport_w = kW,
+            .viewport_h = kH,
+            .dt_seconds = dt,
+            .key_mods = mods,
+            .key_pressed_code = key,
+        });
+        app.tick_and_render(dt, vp);
+        etch::end_frame(ctx);
+    };
+
+    // Settle initial workspace layout
+    for (int i = 0; i < 6; ++i) step_frame();
+
+    // Verify key Studio A11y landmarks exist in Etch A11y tree!
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Window,  .label_contains = etch::str_lit("Prism-T Studio")}));
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Toolbar, .label_contains = etch::str_lit("Studio Title Bar")}));
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Toolbar, .label_contains = etch::str_lit("Manga Stage Toolbar")}));
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Region,  .label_contains = etch::str_lit("Works and Pages Catalog Dock")}));
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Region,  .label_contains = etch::str_lit("Right Inspector Dock")}));
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Status,  .label_contains = etch::str_lit("Studio Telemetry Status Bar")}));
+
+    // Stage view mode keyboard shortcuts ('1', '2', '4', '3')
+    step_frame(etch::Mod_None, SDLK_1);
+    CHECK(app.state().view_mode == StageViewMode::Final);
+    step_frame(etch::Mod_None, SDLK_2);
+    CHECK(app.state().view_mode == StageViewMode::Raw);
+    step_frame(etch::Mod_None, SDLK_4);
+    CHECK(app.state().view_mode == StageViewMode::OpticalDiff);
+    step_frame(etch::Mod_None, SDLK_3);
+    CHECK(app.state().view_mode == StageViewMode::Split);
+
+    // Ctrl+K opens Command Palette + A11y modal dialog landmark + fuzzy search check
+    step_frame(etch::Mod_Primary, SDLK_K);
+    CHECK(app.state().active_modal == ActiveModal::CommandPalette);
+    step_frame();
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Dialog, .label_contains = etch::str_lit("Command Palette")}));
+
+    // Verify fuzzy matching against registered command titles & demo works
+    CHECK(etch::fuzzy_match(etch::str_lit("psd"), etch::str_lit("Export Export Layered Photoshop (.psd)")).matched);
+    CHECK(etch::fuzzy_match(etch::str_lit("prism"), etch::str_lit("Work プリズム戦線 · Prism Frontline")).matched);
+
+    // Escape closes Command Palette cleanly
+    step_frame(etch::Mod_None, SDLK_ESCAPE);
+    CHECK(app.state().active_modal == ActiveModal::None);
+
+    // Ctrl+Shift+L toggles Midnight Ink dark theme and crossfades palette via Oklab
+    const uint32_t light_canvas_rgba = app.palette().canvas.pack_rgba8();
+    step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L);
+    CHECK(app.state().dark_mode);
+    for (int i = 0; i < 30; ++i) step_frame();
+    CHECK(app.palette().canvas.pack_rgba8() != light_canvas_rgba);
+
+    // Switch back to Paper Light, verify headless pixel capture has non-trivial UI rendering
+    step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L);
+    CHECK(!app.state().dark_mode);
+    for (int i = 0; i < 30; ++i) step_frame();
+
+    PixelCapture cap;
+    CHECK(etch::render_headless_pixels(ctx, {
+        .frame_width = kW,
+        .frame_height = kH,
+        .clear_color = app.palette().canvas,
+        .receive = capture_callback,
+        .user_data = &cap,
+    }));
+    CHECK(cap.width == kW && cap.height == kH);
+    uint64_t dark_ink_px = 0u;
+    uint64_t bright_paper_px = 0u;
+    for (size_t i = 0u; i < cap.rgba.size(); i += 4u) {
+        if (cap.rgba[i] < 70 && cap.rgba[i + 1] < 70 && cap.rgba[i + 2] < 120) ++dark_ink_px;
+        if (cap.rgba[i] > 235 && cap.rgba[i + 1] > 235 && cap.rgba[i + 2] > 240) ++bright_paper_px;
+    }
+    CHECK(dark_ink_px > 6000u);
+    CHECK(bright_paper_px > 50000u);
+
+    // Mandatory shutdown order: app before Etch context
+    app.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -1256,6 +1381,7 @@ int main() {
     test_theme_gpu_shaders_and_inbox();
     test_sakuga_vfx_and_canvas_stage();
     test_studio_inlay_panels();
+    test_studio_app_end_to_end();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);

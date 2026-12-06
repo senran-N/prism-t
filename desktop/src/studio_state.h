@@ -1,0 +1,446 @@
+#pragma once
+
+#include "domain.h"
+#include "manga_canvas.h"
+
+#include <etch/etch.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace prismt {
+
+enum class LeftDockTab : uint8_t {
+    Works = 0,
+    Pages = 1,
+    Sources = 2,
+};
+
+enum class RightDockTab : uint8_t {
+    Bubble = 0,
+    Narrative = 1,
+    Telemetry = 2,
+};
+
+enum class ActiveModal : uint8_t {
+    None = 0,
+    CommandPalette = 1,
+    ImportTranslate = 2,
+    Settings = 3,
+};
+
+enum class PendingDialogKind : uint8_t {
+    None = 0,
+    ImportFiles = 1,
+    ImportRefFiles = 2,
+    SavePsd = 3,
+    SaveCbz = 4,
+    SaveCompositePng = 5,
+};
+
+enum class ToastLevel : uint8_t {
+    Info = 0,
+    Success = 1,
+    Warn = 2,
+    Error = 3,
+};
+
+struct LaunchOptions {
+    std::string server_url = "http://127.0.0.1:3090";
+    std::string admin_token;
+    std::string repo_root;
+    bool demo_mode = false;
+    std::string headless_png;
+    uint32_t width = 1440u;
+    uint32_t height = 900u;
+    bool dark_mode = false;
+    StageViewMode initial_view = StageViewMode::Split;
+    RightDockTab initial_right_tab = RightDockTab::Bubble;
+    LeftDockTab initial_left_tab = LeftDockTab::Works;
+    bool open_palette = false;
+    bool open_jobs = false;
+    bool trigger_burst = false;
+    bool autostart_daemon = false;
+    std::string gpu_driver;
+};
+
+struct StudioToast {
+    uint32_t id = 0u;
+    std::string title;
+    std::string detail;
+    ToastLevel level = ToastLevel::Info;
+    float age = 0.0f;
+    float life = 4.2f;
+};
+
+struct ColorSwatch {
+    const char* name;
+    std::array<int, 4> rgba;
+};
+
+inline constexpr std::array<ColorSwatch, 6> kFgColorPresets = {{
+    {"Ink Black",      {15,  14,  28,  255}},
+    {"Deep Indigo",    {29,  26,  74,  255}},
+    {"Pure White",     {255, 255, 255, 255}},
+    {"Sakuga Magenta", {229, 46,  125, 255}},
+    {"Electric Blue",  {52,  92,  235, 255}},
+    {"Crimson",        {214, 40,  57,  255}},
+}};
+
+inline constexpr std::array<ColorSwatch, 4> kOutlineColorPresets = {{
+    {"White Halo",  {255, 255, 255, 255}},
+    {"Ink Stroke",  {15,  14,  28,  255}},
+    {"Paper Lilac", {242, 240, 250, 255}},
+    {"None",        {0,   0,   0,   0}},
+}};
+
+inline constexpr std::array<const char*, 5> kFontCategories = {
+    "gothic", "mincho", "rounded", "brush", "comic",
+};
+
+inline constexpr std::array<const char*, 5> kFontCategoryLabels = {
+    "Gothic", "Mincho", "Rounded", "Brush", "Comic",
+};
+
+inline constexpr std::array<const char*, 2> kOrientations = {
+    "vertical", "horizontal",
+};
+
+inline constexpr std::array<const char*, 3> kNodeTracks = {
+    "dialogue", "aside", "sfx",
+};
+
+inline constexpr std::array<const char*, 4> kFormatProfiles = {
+    "auto", "manga", "webtoon", "comic",
+};
+
+inline constexpr std::array<const char*, 4> kDeviceOptions = {
+    "auto", "cuda", "dml", "cpu",
+};
+
+inline constexpr std::array<const char*, 4> kReasoningEfforts = {
+    "omit", "low", "medium", "high",
+};
+
+inline constexpr std::array<const char*, 3> kSourceProbeKinds = {
+    "mangadex", "opds", "direct",
+};
+
+inline constexpr std::array<const char*, 3> kSavedSourceKinds = {
+    "opds", "mangadex", "json_manifest",
+};
+
+inline void copy_str_to_buf(std::string_view src, char* dst, size_t cap) noexcept {
+    if (!dst || cap == 0u) return;
+    const size_t n = std::min(src.size(), cap - 1u);
+    if (n > 0u) {
+        std::memcpy(dst, src.data(), n);
+    }
+    dst[n] = '\0';
+}
+
+inline int count_utf8_codepoints(std::string_view s) noexcept {
+    int count = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+inline int find_cstr_index(const char* const* arr, size_t count, std::string_view value, int fallback = 0) noexcept {
+    for (size_t i = 0u; i < count; ++i) {
+        if (value == arr[i]) return static_cast<int>(i);
+    }
+    return fallback;
+}
+
+inline int match_color_preset(const std::array<int, 4>& rgba, const ColorSwatch* presets, size_t count) noexcept {
+    int best_idx = 0;
+    int best_dist = 1000000;
+    for (size_t i = 0u; i < count; ++i) {
+        const auto& p = presets[i].rgba;
+        const int d = std::abs(rgba[0] - p[0]) + std::abs(rgba[1] - p[1]) +
+                      std::abs(rgba[2] - p[2]) + std::abs(rgba[3] - p[3]);
+        if (d < best_dist) {
+            best_dist = d;
+            best_idx = static_cast<int>(i);
+        }
+    }
+    return best_idx;
+}
+
+struct NodeDraft {
+    char target_text[4096] = {};
+    char speaker[128] = {};
+    int font_category_idx = 0;
+    int orientation_idx = 0;
+    int track_idx = 0;
+    float outline_width = 0.0f;
+    float blend_alpha = 1.0f;
+    int fg_color_preset = 0;
+    int outline_color_preset = 0;
+    bool dirty = false;
+    int synced_node_idx = -1;
+    int64_t synced_page_id = -1;
+
+    void clear() noexcept {
+        target_text[0] = '\0';
+        speaker[0] = '\0';
+        font_category_idx = 0;
+        orientation_idx = 0;
+        track_idx = 0;
+        outline_width = 0.0f;
+        blend_alpha = 1.0f;
+        fg_color_preset = 0;
+        outline_color_preset = 0;
+        dirty = false;
+        synced_node_idx = -1;
+        synced_page_id = -1;
+    }
+
+    void sync_from(int64_t page_id, int node_idx, const TextNodeView& node) noexcept {
+        copy_str_to_buf(node.target_text, target_text, sizeof(target_text));
+        copy_str_to_buf(node.speaker_cluster_id, speaker, sizeof(speaker));
+        font_category_idx = find_cstr_index(kFontCategories.data(), kFontCategories.size(), node.style.font_category, 0);
+        orientation_idx = find_cstr_index(kOrientations.data(), kOrientations.size(), node.style.orientation, 0);
+        track_idx = find_cstr_index(kNodeTracks.data(), kNodeTracks.size(), node.track, 0);
+        outline_width = static_cast<float>(std::clamp(node.style.outline_width_px, 0.0, 12.0));
+        blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.05, 1.0));
+        fg_color_preset = match_color_preset(node.style.fg_color_rgba, kFgColorPresets.data(), kFgColorPresets.size());
+        outline_color_preset = match_color_preset(node.style.outline_color_rgba, kOutlineColorPresets.data(), kOutlineColorPresets.size());
+        dirty = false;
+        synced_node_idx = node_idx;
+        synced_page_id = page_id;
+    }
+
+    void apply_to(TextNodeView& node) const {
+        node.target_text = target_text;
+        node.speaker_cluster_id = speaker;
+        node.style.font_category = kFontCategories[static_cast<size_t>(std::clamp(font_category_idx, 0, static_cast<int>(kFontCategories.size()) - 1))];
+        node.style.orientation = kOrientations[static_cast<size_t>(std::clamp(orientation_idx, 0, static_cast<int>(kOrientations.size()) - 1))];
+        node.track = kNodeTracks[static_cast<size_t>(std::clamp(track_idx, 0, static_cast<int>(kNodeTracks.size()) - 1))];
+        node.style.outline_width_px = static_cast<double>(outline_width);
+        node.style.blend_alpha = static_cast<double>(blend_alpha);
+        node.style.fg_color_rgba = kFgColorPresets[static_cast<size_t>(std::clamp(fg_color_preset, 0, static_cast<int>(kFgColorPresets.size()) - 1))].rgba;
+        node.style.outline_color_rgba = kOutlineColorPresets[static_cast<size_t>(std::clamp(outline_color_preset, 0, static_cast<int>(kOutlineColorPresets.size()) - 1))].rgba;
+    }
+};
+
+struct ImportDraft {
+    std::vector<std::string> files;
+    std::vector<std::string> ref_files;
+    char work_title[256] = {};
+    char chapter_title[256] = {};
+    int format_profile_idx = 0;
+    char target_lang[32] = "zh-CN";
+    bool analyze_only = false;
+    bool submitting = false;
+};
+
+struct SettingsDraft {
+    int device_idx = 0;
+    int max_concurrency = 1;
+    char target_lang[32] = "zh-CN";
+    char llm_base_url[512] = {};
+    char llm_api_key[256] = {};
+    char llm_model[256] = {};
+    int reasoning_effort_idx = 0;
+    int timeout_s = 300;
+    int batch_size = 32;
+    bool llm_vision = false;
+    bool llm_prepass = false;
+    bool llm_audit = false;
+    bool clear_api_key = false;
+    char server_url[256] = "http://127.0.0.1:3090";
+    char admin_token[256] = {};
+    int preset_idx = -1;
+    bool loaded = false;
+    bool saving = false;
+    bool testing = false;
+    std::optional<TestLlmOutcome> test_result;
+    SettingsBundle bundle;
+
+    void sync_from_bundle(const SettingsBundle& b) {
+        bundle = b;
+        device_idx = find_cstr_index(kDeviceOptions.data(), kDeviceOptions.size(), b.settings.device, 0);
+        max_concurrency = std::clamp(b.settings.max_concurrency, 1, 8);
+        copy_str_to_buf(b.settings.target_lang.empty() ? std::string_view("zh-CN") : std::string_view(b.settings.target_lang),
+                        target_lang, sizeof(target_lang));
+        copy_str_to_buf(b.settings.llm_base_url, llm_base_url, sizeof(llm_base_url));
+        llm_api_key[0] = '\0';
+        copy_str_to_buf(b.settings.llm_model, llm_model, sizeof(llm_model));
+        reasoning_effort_idx = find_cstr_index(kReasoningEfforts.data(), kReasoningEfforts.size(), b.settings.llm_reasoning_effort, 0);
+        timeout_s = std::clamp(b.settings.llm_timeout_seconds, 15, 1800);
+        batch_size = std::clamp(b.settings.llm_batch_size, 1, 128);
+        llm_vision = b.settings.llm_vision;
+        llm_prepass = b.settings.llm_source_prepass;
+        llm_audit = b.settings.llm_vision_audit;
+        clear_api_key = false;
+        preset_idx = -1;
+        loaded = true;
+    }
+
+    JsonValue build_payload() const {
+        JsonValue j = JsonValue::object();
+        j.set("device", kDeviceOptions[static_cast<size_t>(std::clamp(device_idx, 0, static_cast<int>(kDeviceOptions.size()) - 1))]);
+        j.set("max_concurrency", std::clamp(max_concurrency, 1, 8));
+        j.set("target_lang", std::string(target_lang));
+        j.set("llm_base_url", std::string(llm_base_url));
+        if (llm_api_key[0] != '\0') {
+            j.set("llm_api_key", std::string(llm_api_key));
+        }
+        j.set("llm_model", std::string(llm_model));
+        j.set("llm_reasoning_effort", kReasoningEfforts[static_cast<size_t>(std::clamp(reasoning_effort_idx, 0, static_cast<int>(kReasoningEfforts.size()) - 1))]);
+        j.set("llm_timeout_seconds", std::clamp(timeout_s, 15, 1800));
+        j.set("llm_vision", llm_vision);
+        j.set("llm_source_prepass", llm_prepass);
+        j.set("llm_vision_audit", llm_audit);
+        j.set("llm_batch_size", std::clamp(batch_size, 1, 128));
+        j.set("clear_api_key", clear_api_key);
+        if (preset_idx >= 0 && static_cast<size_t>(preset_idx) < bundle.local_presets.size()) {
+            const auto& preset = bundle.local_presets[static_cast<size_t>(preset_idx)];
+            j.set("preset_provider", preset.provider);
+            j.set("preset_model", preset.model_id);
+        }
+        return j;
+    }
+};
+
+struct SourceProbeDraft {
+    int kind_idx = 0;
+    char query[256] = {};
+    char url[512] = {};
+    char language[32] = "ja";
+    bool data_saver = false;
+    bool probing = false;
+    SourceBrowseResult result;
+    std::string selected_manga_id;
+    std::string selected_manga_title;
+    char new_src_name[128] = {};
+    char new_src_url[256] = {};
+    int new_src_kind_idx = 0;
+    bool show_add_source = false;
+};
+
+struct PersonasDraft {
+    char glossary_src[128] = {};
+    char glossary_dst[128] = {};
+    char glossary_ruby[64] = {};
+    char char_raw[128] = {};
+    char char_target[128] = {};
+    char char_style[128] = {};
+    bool glossary_form_open = false;
+    bool char_form_open = false;
+};
+
+struct CommandPaletteState {
+    char query[256] = {};
+    int selected_row = 0;
+    bool focus_input_next = false;
+};
+
+struct WorkRenameState {
+    int64_t work_id = 0;
+    char title_buf[256] = {};
+    bool focus_next = false;
+};
+
+struct StudioState {
+    // Theme, motion & layout state
+    bool dark_mode = false;
+    float theme_blend = 0.0f;
+    bool vfx_enabled = true;
+    bool reduced_motion = false;
+    bool headless_mode = false;
+    bool should_quit = false;
+
+    bool left_dock_open = true;
+    bool right_dock_open = true;
+    bool jobs_drawer_open = false;
+    float left_dock_width = 276.0f;
+    float right_dock_width = 356.0f;
+    float jobs_drawer_height = 196.0f;
+
+    LeftDockTab left_tab = LeftDockTab::Works;
+    RightDockTab right_tab = RightDockTab::Bubble;
+    ActiveModal active_modal = ActiveModal::None;
+    PendingDialogKind pending_dialog = PendingDialogKind::None;
+
+    // Stage viewport & tools
+    StageViewMode view_mode = StageViewMode::Split;
+    bool slash_diagonal = true;
+    CanvasTool tool = CanvasTool::Select;
+    bool show_boxes = true;
+    bool show_flow_dag = true;
+    bool loupe_enabled = false;
+    float last_canvas_zoom = 1.0f;
+
+    // Connection & domain catalog state
+    bool demo_mode = false;
+    bool daemon_online = false;
+    bool sse_connected = false;
+    std::string sse_status_text = "Connecting...";
+    std::string repo_root;
+    std::string server_url = "http://127.0.0.1:3090";
+    std::string admin_token;
+    float reconnect_cooldown_s = 0.0f;
+
+    HealthInfo health;
+    StoreStats stats;
+    std::vector<Work> works;
+    std::vector<PageSummary> pages;
+    std::optional<PageDomModel> active_dom;
+    std::vector<uint8_t> active_raw_png;
+    std::vector<uint8_t> active_comp_png;
+    WorkPersonas personas;
+    std::vector<ComicSource> sources;
+    std::vector<BuiltinSourceKind> builtin_sources;
+    std::vector<JobSnapshot> jobs;
+    std::optional<JobSnapshot> active_job;
+    std::string last_active_job_id;
+    std::string last_active_job_status;
+
+    // Active selection & busy flags
+    int64_t selected_work_id = 0;
+    int64_t selected_page_id = 0;
+    int selected_node_idx = -1;
+    char works_filter[128] = {};
+    bool pages_review_only = false;
+
+    bool busy_rerender = false;
+    bool busy_retranslate = false;
+    bool busy_translate_box = false;
+    bool busy_export = false;
+    int pending_box_node_idx = -1;
+
+    // Typed modal & panel drafts
+    NodeDraft node_draft;
+    ImportDraft import_draft;
+    SettingsDraft settings_draft;
+    SourceProbeDraft source_draft;
+    PersonasDraft personas_draft;
+    CommandPaletteState palette_state;
+    WorkRenameState work_rename;
+
+    // Animated toast notifications
+    std::vector<StudioToast> toasts;
+    uint32_t next_toast_id = 1u;
+
+    // Live frame stats & viewport telemetry
+    etch::FrameStats last_frame_stats = {};
+    etch::Vec2 viewport = {1440.0f, 900.0f};
+    etch::Vec2 last_canvas_size = {0.0f, 0.0f};
+    std::string gpu_driver_label = "GPU";
+};
+
+} // namespace prismt
