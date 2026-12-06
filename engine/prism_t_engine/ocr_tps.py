@@ -576,6 +576,25 @@ def observed_line_is_vertical(polygons: list[np.ndarray], default_vertical: bool
     return moment > 0 if moment != 0 else default_vertical
 
 
+def _medial_stroke_radii_and_dist(ink: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute medial-axis stroke radii and interior EDT in one pass."""
+    from scipy.ndimage import distance_transform_edt
+    padded = np.pad(ink, 1).astype(np.uint8)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    center = distance[1:-1, 1:-1]
+    h, w = ink.shape
+    ridge = np.zeros((h, w), dtype=bool)
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        forward = distance[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+        backward = distance[1 - dy : 1 - dy + h, 1 - dx : 1 - dx + w]
+        ridge |= (center >= forward) & (center >= backward) & ((center > forward) | (center > backward))
+    ridge &= ink
+    if not ridge.any():
+        return np.zeros((h, w), dtype=np.float32), center
+    _, nearest = distance_transform_edt(~ridge, return_indices=True)
+    return np.where(ink, center[nearest[0], nearest[1]], 0.0), center
+
+
 def medial_stroke_radii(ink: np.ndarray) -> np.ndarray:
     """Lift medial-axis radii to stroke pixels, instead of measuring the edge.
 
@@ -584,20 +603,7 @@ def medial_stroke_radii(ink: np.ndarray) -> np.ndarray:
     transport assigns that width to its boundary and stops narrow connections
     from claiming the interior and edge of a wider artwork region.
     """
-    from scipy.ndimage import distance_transform_edt
-    padded = np.pad(ink, 1)
-    distance = distance_transform_edt(padded)
-    center = distance[1:-1,1:-1]
-    ridge = np.zeros(ink.shape,bool)
-    for dy, dx in ((0,1),(1,0),(1,1),(1,-1)):
-        forward = distance[1+dy:1+dy+ink.shape[0],1+dx:1+dx+ink.shape[1]]
-        backward = distance[1-dy:1-dy+ink.shape[0],1-dx:1-dx+ink.shape[1]]
-        ridge |= (center>=forward)&(center>=backward)&((center>forward)|(center>backward))
-    ridge &= ink
-    if not ridge.any():
-        return np.zeros(ink.shape,float)
-    _, nearest = distance_transform_edt(~ridge,return_indices=True)
-    return np.where(ink,center[nearest[0],nearest[1]],0)
+    return _medial_stroke_radii_and_dist(ink)[0]
 
 
 def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
@@ -609,7 +615,6 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
     cross an existing end and retain the observed stroke scale can extend it.
     This supplies evidence of geometry, not a claim that every mark is text.
     """
-    from scipy.ndimage import distance_transform_edt
     from .learned import stroke_palette, stroke_pigment_distance
     from .preprocess import estimate_noise_sigma
     height, width = probability.shape
@@ -623,114 +628,125 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
 
     def _extend_track(track: np.ndarray) -> np.ndarray:
         corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(track, np.float32)))
-        edges = np.roll(corners, -1, axis=0)-corners
+        edges = np.roll(corners, -1, axis=0) - corners
         lengths = np.linalg.norm(edges, axis=1)
-        axis = edges[np.argmax(lengths)]/np.max(lengths)
+        axis = edges[np.argmax(lengths)] / np.max(lengths)
         normal = np.array([-axis[1], axis[0]])
-        along, cross = corners@axis, corners@normal
+        along, cross = corners @ axis, corners @ normal
         lo, hi, left, right = along.min(), along.max(), cross.min(), cross.max()
-        em = right-left
-        envelope = np.array([axis*a+normal*b for a, b in
-                             ((lo-em,left-em/2), (hi+em,left-em/2),
-                              (hi+em,right+em/2), (lo-em,right+em/2))])
+        em = right - left
+        envelope = np.array([axis * a + normal * b for a, b in
+                             ((lo - em, left - em / 2), (hi + em, left - em / 2),
+                              (hi + em, right + em / 2), (lo - em, right + em / 2))])
         x0, y0 = np.maximum(0, np.floor(envelope.min(axis=0))).astype(int)
-        x1, y1 = np.minimum([width,height], np.ceil(envelope.max(axis=0))+1).astype(int)
+        x1, y1 = np.minimum([width, height], np.ceil(envelope.max(axis=0)) + 1).astype(int)
         raw = rgb[y0:y1, x0:x1]
         inside = np.zeros(raw.shape[:2], np.uint8)
-        cv2.fillPoly(inside, [np.rint(corners-[x0,y0]).astype(np.int32)], 1)
-        seeds = (inside>0)&(probability[y0:y1,x0:x1]>cut)
-        if not seeds.any() or not np.any(inside==0):
+        cv2.fillPoly(inside, [np.rint(corners - [x0, y0]).astype(np.int32)], 1)
+        seeds = (inside > 0) & (probability[y0:y1, x0:x1] > cut)
+        if not seeds.any() or not np.any(inside == 0):
             return track
         lab_cache = (page_lab[y0:y1, x0:x1], page_sigma, page_norm[y0:y1, x0:x1])
         _, palette_labels = stroke_palette(raw, seeds, lab_cache=lab_cache)
-        yy, xx = np.indices(inside.shape)
-        xy = np.stack((xx+x0, yy+y0), axis=-1)
-        t, c = xy@axis, xy@normal
+        xs = np.arange(x0, x1, dtype=np.float64)[None, :]
+        ys = np.arange(y0, y1, dtype=np.float64)[:, None]
+        t = xs * axis[0] + ys * axis[1]
+        c = xs * normal[0] + ys * normal[1]
         # Inspect the complete component in a flanking envelope. Clipping it
         # to the line width first turns a crossing panel edge into a seemingly
         # short, narrow terminal stroke.
-        window = ((c>=left-em/2)&(c<=right+em/2)
-                  &(t>=lo-em)&(t<=hi+em))
-        along_pixel = np.abs(axis).sum()/2
-        cross_pixel = np.abs(normal).sum()/2
-        interior = ((t>lo+along_pixel)&(t<hi-along_pixel)
-                    &(c>left+cross_pixel)&(c<right-cross_pixel))
+        window = ((c >= left - em / 2) & (c <= right + em / 2)
+                  & (t >= lo - em) & (t <= hi + em))
+        along_pixel = np.abs(axis).sum() / 2
+        cross_pixel = np.abs(normal).sum() / 2
+        interior = ((t > lo + along_pixel) & (t < hi - along_pixel)
+                    & (c > left + cross_pixel) & (c < right - cross_pixel))
         extensions = []
+        win_count = max(1, int(np.count_nonzero(window)))
+        chi2_cut = float(chi2.isf(0.05 / win_count, 3))
         for label in np.unique(palette_labels[seeds]):
-            source = palette_labels==label
-            _, distance = stroke_pigment_distance(raw, source, inside==0, lab_cache=lab_cache)
-            ink = window & (distance<=chi2.isf(.05/max(1,int(window.sum())),3))
-            measured = ink & (inside>0)
+            source = palette_labels == label
+            _, distance = stroke_pigment_distance(raw, source, inside == 0, lab_cache=lab_cache)
+            ink = window & (distance <= chi2_cut)
+            measured = ink & (inside > 0)
             if not measured.any():
                 continue
-            local_radius = medial_stroke_radii(ink)
+            local_radius, ink_dist = _medial_stroke_radii_and_dist(ink)
             # Source palette samples are neural observations inside the
             # detected line; common-color artwork elsewhere cannot set width.
             radii = local_radius[ink & source]
             if not radii.size:
                 continue
-            q1, q3 = np.quantile(radii, [.25,.75])
-            upper_radius = q3+1.5*(q3-q1)
+            q1, q3 = np.quantile(radii, [0.25, 0.75])
+            upper_radius = q3 + 1.5 * (q3 - q1)
             # A wide patch has narrow medial branches at its corners too.
             # Remove the opening supported by genuinely wider disks, including
             # their boundary, rather than retaining those corners as strokes.
-            wide_core = distance_transform_edt(np.pad(ink,1))[1:-1,1:-1] > upper_radius
+            wide_core = ink_dist > upper_radius
             wide_parent = np.zeros_like(ink)
             if wide_core.any():
-                _, parent_labels = cv2.connectedComponents(ink.astype(np.uint8),connectivity=8)
-                wide_parent = np.isin(parent_labels,np.unique(parent_labels[wide_core]))
-                ink &= distance_transform_edt(~wide_core) > upper_radius
+                n_par, parent_labels = cv2.connectedComponents(ink.astype(np.uint8), connectivity=8)
+                lut = np.zeros(n_par, dtype=bool)
+                lut[parent_labels[wide_core]] = True
+                lut[0] = False
+                wide_parent = lut[parent_labels]
+                ink &= cv2.distanceTransform((~wide_core).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) > upper_radius
             measured &= ink
             anchor = measured & source & interior
-            anchor_distance = distance_transform_edt(~anchor) if anchor.any() else None
+            anchor_distance = None
+            has_anchor = bool(anchor.any())
             count, components, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
-            for component in range(1,count):
+            for component in range(1, count):
                 x, y, w, h, _ = stats[component]
+                # Fast 4-corner bounding-box pre-filter: skip components wholly inside [lo, hi].
+                bx0, by0 = x0 + x, y0 + y
+                bx1, by1 = bx0 + w - 1, by0 + h - 1
+                t00 = bx0 * axis[0] + by0 * axis[1]
+                t10 = bx1 * axis[0] + by0 * axis[1]
+                t01 = bx0 * axis[0] + by1 * axis[1]
+                t11 = bx1 * axis[0] + by1 * axis[1]
+                if min(t00, t10, t01, t11) >= lo and max(t00, t10, t01, t11) <= hi:
+                    continue
                 # Keep a background sample where one exists so a local EDT
                 # measures the same edge distance as the full track canvas.
-                area = np.s_[max(0,y-1):y+h+1, max(0,x-1):x+w+1]
+                ay0, ay1 = max(0, y - 1), y + h + 1
+                ax0, ax1 = max(0, x - 1), x + w + 1
+                area = np.s_[ay0:ay1, ax0:ax1]
                 hit = components[area] == component
                 component_t = t[area][hit]
                 if component_t.min() >= lo and component_t.max() <= hi:
                     continue
                 component_c = c[area][hit]
-                crosses_end = np.any(hit & measured[area] & interior[area])
-                # A clipped bracket can be wholly detached from the last dot
-                # or letter. Require the whole component beyond one endpoint,
-                # within a measured radius of that plane and one observed
-                # character width of source pigment, inside the owned column.
-                # A boundary-touching
-                # artwork corner does not satisfy this detached-mark contract.
-                detached_end = (anchor_distance is not None and
-                    not np.any(hit & wide_parent[area]) and
-                    ((component_t.max()<lo+along_pixel and lo-component_t.max()<=upper_radius)
-                     or (component_t.min()>hi-along_pixel and component_t.min()-hi<=upper_radius))
-                    and component_c.min()>=left-cross_pixel
-                    and component_c.max()<=right+cross_pixel
-                    and np.min(anchor_distance[area][hit])<=em)
+                crosses_end = bool(np.any(hit & measured[area] & interior[area]))
+                detached_end = False
+                if not crosses_end and has_anchor and not np.any(hit & wide_parent[area]):
+                    if ((component_t.max() < lo + along_pixel and lo - component_t.max() <= upper_radius)
+                            or (component_t.min() > hi - along_pixel and component_t.min() - hi <= upper_radius)) \
+                            and component_c.min() >= left - cross_pixel \
+                            and component_c.max() <= right + cross_pixel:
+                        if anchor_distance is None:
+                            anchor_distance = cv2.distanceTransform((~anchor).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+                        detached_end = bool(np.min(anchor_distance[area][hit]) <= em)
                 if not crosses_end and not detached_end:
                     continue
                 # Reject broad artwork and structures continuing beyond the
                 # terminal search window, rather than truncating and claiming it.
-                if (component_t.min()<=lo-em+along_pixel or component_t.max()>=hi+em-along_pixel
-                    or component_c.min()<=left-em/2+cross_pixel or component_c.max()>=right+em/2-cross_pixel
-                    or np.quantile(distance_transform_edt(hit)[hit],.75)>upper_radius):
+                if (component_t.min() <= lo - em + along_pixel or component_t.max() >= hi + em - along_pixel
+                    or component_c.min() <= left - em / 2 + cross_pixel or component_c.max() >= right + em / 2 - cross_pixel
+                    or float(np.quantile(cv2.distanceTransform(hit.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[hit], 0.75)) > upper_radius):
                     continue
-                extensions.append(xy[area][hit])
+                hy, hx = np.nonzero(hit)
+                extensions.append(np.column_stack((hx + ax0 + x0, hy + ay0 + y0)))
         if extensions:
-            points = np.vstack([np.asarray(track)]+extensions)
+            points = np.vstack([np.asarray(track)] + extensions)
             # Preserve the original axes and cross extent; adding an endpoint
             # must not rotate the entire line or absorb a neighboring column.
-            lo, hi = min(lo,(points@axis).min()), max(hi,(points@axis).max())
-            return np.array([axis*a+normal*b for a,b in
-                             ((lo,left),(hi,left),(hi,right),(lo,right))],np.float32)
+            lo, hi = min(lo, (points @ axis).min()), max(hi, (points @ axis).max())
+            return np.array([axis * a + normal * b for a, b in
+                             ((lo, left), (hi, left), (hi, right), (lo, right))], np.float32)
         return track
 
-    if len(tracks) <= 1:
-        return [_extend_track(t) for t in tracks]
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(len(tracks), 4)) as pool:
-        return list(pool.map(_extend_track, tracks))
+    return [_extend_track(t) for t in tracks]
 
 
 def observed_background_contrast(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:

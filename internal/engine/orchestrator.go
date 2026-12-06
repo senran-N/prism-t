@@ -487,10 +487,11 @@ func (o *Orchestrator) translatePagesWindowed(
 		close(detectCh)
 		restoreCh := make(chan restoreJob, wLen)
 
-		// Decouple CPU-heavy DetectLayout workers (up to 4 concurrent; CTD ONNX locks internally)
-		// from CUDA-VRAM-bound RestorePage workers (bounded by gpuConc = max_concurrency).
+		// Keep DetectLayout concurrency bounded by gpuConc so single-concurrency
+		// runs dispatch page 0 immediately to Stage-1 LLM without Python GIL / ONNX
+		// thread-pool convoy contention.
 		var detectWg sync.WaitGroup
-		detectWorkers := min(wLen, max(gpuConc, 4))
+		detectWorkers := min(wLen, gpuConc)
 		for w := 0; w < detectWorkers; w++ {
 			detectWg.Add(1)
 			go func() {
