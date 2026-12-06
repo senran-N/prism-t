@@ -263,10 +263,6 @@ def comic_text_evidence(rgb: np.ndarray) -> tuple[np.ndarray, list[np.ndarray], 
     return result, text_line_polygons(result, line_probability, line_threshold), blocks
 
 
-def comic_text_probability(rgb: np.ndarray) -> np.ndarray:
-    return comic_text_evidence(rgb)[0]
-
-
 def dark_texture_radius(gray: np.ndarray, dark_cut: float) -> int:
     """Measure the negative correlation lobe of mixed Haar differences in dark areas."""
     pixels = gray.astype(np.float32)
