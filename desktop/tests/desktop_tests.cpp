@@ -1,8 +1,11 @@
 #include "daemon_bridge.h"
 #include "domain.h"
 #include "http_client.h"
+#include "inlay_panels.h"
 #include "json.h"
+#include "manga_canvas.h"
 #include "theme.h"
+#include "vfx.h"
 
 #include <chrono>
 #include <cmath>
@@ -874,6 +877,376 @@ void test_theme_gpu_shaders_and_inbox() {
     etch::set_current_context(nullptr);
 }
 
+// ============================================================================
+// 5. SakugaFxEngine + MangaCanvas Stage + Comic UI Headless Visual Test
+// ============================================================================
+
+std::string build_artifact_path(const char* filename) {
+#ifdef PRISMT_BUILD_DIR
+    return (std::filesystem::path(PRISMT_BUILD_DIR) / filename).string();
+#else
+    return std::string(filename);
+#endif
+}
+
+void test_sakuga_vfx_and_canvas_stage() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({.headless = true, .respect_reduced_motion = false});
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    const MangaPalette palette = sakuga_paper_palette();
+    etch::set_theme(to_etch_theme(palette), ctx);
+    const StudioFonts fonts = init_studio_fonts(ctx);
+    const StudioIcons icons = init_studio_icons(ctx);
+
+    SakugaFxEngine fx;
+    fx.init(ctx);
+    CHECK(fx.enabled());
+    CHECK(!fx.is_active());
+
+    // 1. Trigger CommitImpact -> active immediately; ticking 2.0s settles strictly to inactive (0% idle CPU).
+    fx.trigger(SakugaBurstKind::CommitImpact, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
+    CHECK(fx.is_active());
+
+    for (int step = 0; step < 120; ++step) {
+        fx.tick(1.0f / 60.0f, ctx);
+    }
+    CHECK(!fx.is_active());
+    CHECK(fx.shake_offset().x == 0.0f && fx.shake_offset().y == 0.0f);
+
+    // 2. Reduced motion suppresses triggers immediately and keeps is_active() == false.
+    fx.set_reduced_motion(true);
+    fx.trigger(SakugaBurstKind::CommitImpact, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
+    CHECK(!fx.is_active());
+    fx.trigger(SakugaBurstKind::JobComplete, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
+    CHECK(!fx.is_active());
+
+    // Re-enable motion and verify toggling reduced_motion mid-burst clears immediately.
+    fx.set_reduced_motion(false);
+    fx.trigger(SakugaBurstKind::ExportFlash, {640.0f, 360.0f}, {1280.0f, 720.0f}, palette);
+    CHECK(fx.is_active());
+    fx.set_reduced_motion(true);
+    CHECK(!fx.is_active());
+    fx.set_reduced_motion(false);
+
+    // 3. MangaCanvas synthetic demo page + Split diagonal + bubble boxes + Flow DAG + active Sakuga burst!
+    MangaCanvas canvas;
+    canvas.init(ctx);
+    canvas.set_synthetic_demo_page(ctx);
+    CHECK(canvas.has_images());
+    CHECK(canvas.page_width() == 768u && canvas.page_height() == 1080u);
+
+    const PageDomModel demo_dom = MangaCanvas::make_demo_dom();
+    CHECK(demo_dom.nodes.size() == 4u);
+    canvas.set_split_pos(0.50f);
+    canvas.trigger_scan_sweep();
+    canvas.trigger_border_flash();
+
+    // Trigger a vivid CommitImpact burst right near the split blade and advance 0.14s to peak anime frame!
+    fx.trigger(SakugaBurstKind::CommitImpact, {640.0f, 355.0f}, {1280.0f, 720.0f}, palette, "ドン!");
+    for (int i = 0; i < 8; ++i) {
+        fx.tick(1.0f / 60.0f, ctx);
+    }
+    CHECK(fx.is_active());
+
+    constexpr uint32_t kW = 1280u;
+    constexpr uint32_t kH = 720u;
+    auto build_stage_frame = [&](float dt) {
+        etch::begin_frame(ctx, {
+            .viewport_w = kW,
+            .viewport_h = kH,
+            .dt_seconds = dt,
+            .pointer_pos = {680.0f, 290.0f},
+        });
+        etch::begin_box({
+            .axis = etch::Axis::Col,
+            .width = etch::Sizing::fixed(static_cast<float>(kW)),
+            .height = etch::Sizing::fixed(static_cast<float>(kH)),
+            .background = palette.canvas,
+        });
+
+        // Compact Zed/Sakuga top stage bar exercising reusable comic controls.
+        etch::begin_box({
+            .axis = etch::Axis::Row,
+            .width = etch::Sizing::grow(),
+            .height = etch::Sizing::fixed(44.0f),
+            .padding = etch::Padding::xy(14.0f, 0.0f),
+            .gap = 8.0f,
+            .align_y = etch::AlignY::Center,
+            .background = palette.surface,
+            .border_color = palette.border,
+            .border_sides = {0.0f, 0.0f, 0.0f, 1.0f},
+        });
+        const uint32_t tab_hero = etch::id("test_stage_mode_hero");
+        comic_pill_tab(etch::id("t_final"), tab_hero, etch::str_lit("Final"), icons.manga_page, false, palette, fonts);
+        comic_pill_tab(etch::id("t_raw"), tab_hero, etch::str_lit("Raw"), icons.eye, false, palette, fonts);
+        comic_pill_tab(etch::id("t_split"), tab_hero, etch::str_lit("Sakuga Split"), icons.slash_split, true, palette, fonts, 4);
+        comic_pill_tab(etch::id("t_diff"), tab_hero, etch::str_lit("Optical Diff"), icons.shield_exact, false, palette, fonts);
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        comic_badge(etch::str_lit("L_inf == 0"), palette.subtle_tint, palette.emerald, palette.emerald, fonts, icons.shield_exact);
+        comic_button(etch::id("b_rerender"), etch::str_lit("Rerender Z1"), icons.spark_vfx,
+                     ComicBtnStyle::Primary, palette, fonts, &fx, {static_cast<float>(kW), static_cast<float>(kH)},
+                     false, 30.0f, etch::str_lit("Ctrl+R"));
+        comic_button(etch::id("b_export"), etch::str_lit("Export PSD"), icons.download,
+                     ComicBtnStyle::Secondary, palette, fonts, &fx, {static_cast<float>(kW), static_cast<float>(kH)});
+        etch::end_box();
+
+        // Main Manga Stage Canvas (Split diagonal + boxes + Flow DAG + Loupe).
+        const MangaCanvasInteraction inter = canvas.render(
+            ctx,
+            {0.0f, 44.0f, static_cast<float>(kW), static_cast<float>(kH - 44u)},
+            &demo_dom,
+            /*selected_node_idx=*/0,
+            StageViewMode::Split,
+            /*slash_diagonal=*/true,
+            CanvasTool::Select,
+            /*show_boxes=*/true,
+            /*show_flow_dag=*/true,
+            /*loupe_enabled=*/false,
+            /*job_busy=*/false,
+            palette,
+            fonts,
+            icons,
+            &fx,
+            dt);
+        CHECK(inter.current_zoom > 0.2f && inter.current_zoom < 3.0f);
+
+        // Fullscreen Sakuga VFX overlay (shockwave + speedlines + star4/shards + rotated "ドン!").
+        fx.render_overlay(ctx, {0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH)}, palette, &fonts);
+
+        etch::end_box();
+        etch::end_frame(ctx);
+    };
+
+    // Frame 1 primes layout bounds; Frame 2 renders with exact solved bounds and captures headless PNG.
+    build_stage_frame(0.016f);
+    build_stage_frame(0.016f);
+
+    const std::string canvas_png = build_artifact_path("canvas-stage-check.png");
+    PixelCapture cap;
+    CHECK(etch::render_headless_pixels(ctx, {
+        .frame_width = kW,
+        .frame_height = kH,
+        .clear_color = palette.canvas,
+        .receive = capture_callback,
+        .user_data = &cap,
+    }));
+    CHECK(etch::render_headless_png(ctx, kW, kH, canvas_png.c_str(), palette.canvas));
+
+    std::error_code ec;
+    CHECK(std::filesystem::exists(canvas_png, ec));
+    CHECK(std::filesystem::file_size(canvas_png, ec) > 8000u);
+
+    // Verify real non-trivial pixel content: dark ink, vivid magenta accents, and crisp paper pixels present.
+    uint64_t dark_ink_px = 0u;
+    uint64_t vivid_accent_px = 0u;
+    uint64_t bright_paper_px = 0u;
+    for (size_t i = 0u; i < cap.rgba.size(); i += 4u) {
+        const uint8_t r = cap.rgba[i + 0];
+        const uint8_t g = cap.rgba[i + 1];
+        const uint8_t b = cap.rgba[i + 2];
+        if (r < 65 && g < 65 && b < 110) ++dark_ink_px;
+        if (r > 190 && b > 120 && r > static_cast<int>(g) + 45) ++vivid_accent_px;
+        if (r > 235 && g > 235 && b > 240) ++bright_paper_px;
+    }
+    CHECK(dark_ink_px > 4000u);
+    CHECK(vivid_accent_px > 500u);
+    CHECK(bright_paper_px > 20000u);
+
+    canvas.shutdown(ctx);
+    fx.shutdown(ctx);
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
+// ============================================================================
+// 6. StudioInlayPanels (InlayDoc + InlaySurface TSX + InlayImageLoader) Test
+// ============================================================================
+
+void test_studio_inlay_panels() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({.headless = true, .respect_reduced_motion = false});
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    const MangaPalette palette = sakuga_paper_palette();
+    etch::set_theme(to_etch_theme(palette), ctx);
+    const StudioFonts fonts = init_studio_fonts(ctx);
+
+    StudioInlayPanels panels;
+    panels.init(ctx);
+    CHECK(panels.narrative_doc() != nullptr);
+    CHECK(panels.telemetry_surface() != nullptr);
+    CHECK(panels.thumb_loader() != nullptr);
+    CHECK(panels.telemetry_error().empty());
+    CHECK(!panels.telemetry_stats().has_error);
+
+    Work work;
+    work.id = 1;
+    work.title = "プリズム戦線 · Prism Frontline";
+    work.source_lang = "ja";
+    work.target_lang = "zh-CN";
+    work.format_profile = "manga_rtl";
+    work.page_count = 12;
+
+    const PageDomModel demo_dom = MangaCanvas::make_demo_dom();
+
+    WorkPersonas personas;
+    personas.characters = {
+        {.id = 1, .work_id = 1, .cluster_key = "spk_0", .name_raw = "アキラ", .name_target = "明", .first_person = "俺"},
+        {.id = 2, .work_id = 1, .cluster_key = "spk_1", .name_raw = "ユナ", .name_target = "由奈", .first_person = "私"},
+    };
+    personas.relations = {
+        {.work_id = 1, .from_char_id = 2, .to_char_id = 1, .honorific_target = "前辈", .register_note = "搭档"},
+    };
+
+    HealthInfo health;
+    health.engine_connected = true;
+    health.active_device = "cuda:0";
+    health.gpu_name = "RTX 4090 (24GB)";
+    health.llm_configured = true;
+    health.llm_model = "gpt-4.1-mini";
+
+    StoreStats stats;
+    stats.works = 4;
+    stats.pages = 68;
+    stats.needs_review = 3;
+    stats.characters = 12;
+    stats.glossary_size = 29;
+
+    etch::FrameStats fstats;
+    fstats.draw_call_count = 9u;
+    fstats.prim_count = 342u;
+    fstats.arena_used_bytes = 54u * 1024u;
+    fstats.layout_ms = 0.65;
+    fstats.gpu_submit_ms = 0.48;
+
+    panels.sync_narrative_doc(&work, &demo_dom, &personas);
+    CHECK(panels.narrative_block_count() >= 6u);
+    const uint32_t doc_rev_1 = panels.narrative_revision();
+    // Unchanged sync must be a strict no-op (revision stays identical).
+    panels.sync_narrative_doc(&work, &demo_dom, &personas);
+    CHECK(panels.narrative_revision() == doc_rev_1);
+
+    panels.sync_telemetry_state(&demo_dom, health, stats, palette, fstats);
+    CHECK(panels.telemetry_error().empty());
+    CHECK(!panels.telemetry_stats().has_error);
+
+    constexpr uint32_t kW = 640u;
+    constexpr uint32_t kH = 720u;
+    auto render_inlay_frame = [&]() {
+        etch::begin_frame(ctx, {.viewport_w = kW, .viewport_h = kH, .dt_seconds = 0.016f});
+        etch::begin_box({
+            .axis = etch::Axis::Row,
+            .width = etch::Sizing::fixed(static_cast<float>(kW)),
+            .height = etch::Sizing::fixed(static_cast<float>(kH)),
+            .background = palette.canvas,
+        });
+
+        // Left pane (315px): QuickJS-NG TSX Telemetry & Optical Invariants + Native `<Slot name="gpu-bars" />`.
+        etch::begin_box({
+            .axis = etch::Axis::Col,
+            .width = etch::Sizing::fixed(315.0f),
+            .height = etch::Sizing::grow(),
+            .background = palette.canvas,
+            .border_color = palette.border,
+            .border_sides = {0.0f, 1.0f, 0.0f, 0.0f},
+        });
+        zed_section_header(etch::str_lit("OPTICAL TELEMETRY"), etch::str_lit("TSX + SLOT"), palette, fonts, palette.impact);
+        panels.render_telemetry_surface(ctx, palette, fonts, 314.0f, static_cast<float>(kH - 28u));
+        etch::end_box();
+
+        // Right pane (325px): Rich Markdown Narrative Dossier (TeX Math + Mermaid DAG + Node Table).
+        etch::begin_box({
+            .axis = etch::Axis::Col,
+            .width = etch::Sizing::grow(),
+            .height = etch::Sizing::grow(),
+            .background = palette.surface,
+        });
+        zed_section_header(etch::str_lit("NARRATIVE DOSSIER"), etch::str_lit("INLAY DOC"), palette, fonts, palette.primary);
+        panels.render_narrative_doc(palette, 325.0f, static_cast<float>(kH - 28u));
+        etch::end_box();
+
+        etch::end_box();
+        etch::end_frame(ctx);
+    };
+
+    // Frame 1: evaluates initial TSX tree & renders both panels.
+    render_inlay_frame();
+    const InlaySurfaceStats stats_f1 = panels.telemetry_stats();
+    CHECK(!stats_f1.has_error);
+    CHECK(panels.telemetry_error().empty());
+    CHECK(stats_f1.node_count > 10u);
+
+    // Frame 2 (unchanged domain state, even with varying live Etch FrameStats): MUST run ZERO idle JS ticks!
+    fstats.layout_ms = 0.72;
+    fstats.prim_count = 358u;
+    panels.sync_telemetry_state(&demo_dom, health, stats, palette, fstats);
+    render_inlay_frame();
+    const InlaySurfaceStats stats_f2 = panels.telemetry_stats();
+    CHECK(!stats_f2.has_error);
+    CHECK(stats_f2.js_ticks == stats_f1.js_ticks);
+
+    // Render and verify headless PNG for StudioInlayPanels at 640x720.
+    const std::string inlay_png = build_artifact_path("inlay-panels-check.png");
+    PixelCapture cap;
+    CHECK(etch::render_headless_pixels(ctx, {
+        .frame_width = kW,
+        .frame_height = kH,
+        .clear_color = palette.canvas,
+        .receive = capture_callback,
+        .user_data = &cap,
+    }));
+    CHECK(etch::render_headless_png(ctx, kW, kH, inlay_png.c_str(), palette.canvas));
+
+    std::error_code ec;
+    CHECK(std::filesystem::exists(inlay_png, ec));
+    CHECK(std::filesystem::file_size(inlay_png, ec) > 8000u);
+
+    uint64_t dark_text_px = 0u;
+    uint64_t colored_accent_px = 0u;
+    for (size_t i = 0u; i < cap.rgba.size(); i += 4u) {
+        const uint8_t r = cap.rgba[i + 0];
+        const uint8_t g = cap.rgba[i + 1];
+        const uint8_t b = cap.rgba[i + 2];
+        if (r < 90 && g < 90 && b < 130) ++dark_text_px;
+        if (std::abs(static_cast<int>(r) - static_cast<int>(g)) > 40 ||
+            std::abs(static_cast<int>(b) - static_cast<int>(g)) > 40) {
+            ++colored_accent_px;
+        }
+    }
+    CHECK(dark_text_px > 2000u);
+    CHECK(colored_accent_px > 2500u);
+
+    // Exercise InlayImageLoader thumbnail memory cache using the just-written valid PNG bytes.
+    {
+        std::ifstream ifs(inlay_png, std::ios::binary);
+        std::vector<uint8_t> png_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(!png_bytes.empty());
+        CHECK(panels.request_thumb_memory("page:101", png_bytes, true));
+        bool resolved = false;
+        InlayImageResult img_res = {};
+        for (int tries = 0; tries < 50 && !resolved; ++tries) {
+            panels.poll_thumbs(4u);
+            if (panels.resolve_thumb("page:101", &img_res)) {
+                resolved = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(resolved);
+        CHECK(img_res.texture != nullptr && img_res.width_px == static_cast<float>(kW));
+        CHECK(panels.thumb_status("page:101") == INLAY_IMAGE_STATUS_READY);
+    }
+
+    panels.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -881,6 +1254,8 @@ int main() {
     test_page_dom_lossless_mutation();
     test_domain_fixtures();
     test_theme_gpu_shaders_and_inbox();
+    test_sakuga_vfx_and_canvas_stage();
+    test_studio_inlay_panels();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);

@@ -51,6 +51,9 @@ add_library(prismt_core STATIC
     src/http_client.cpp
     src/daemon_bridge.cpp
     src/theme.cpp
+    src/vfx.cpp
+    src/manga_canvas.cpp
+    src/inlay_panels.cpp
 )
 prismt_configure_cpp(prismt_core)
 target_include_directories(prismt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -79,6 +82,7 @@ if(BUILD_TESTING)
         tests/desktop_tests.cpp
     )
     prismt_configure_cpp(prismt_desktop_tests)
+    target_compile_definitions(prismt_desktop_tests PRIVATE PRISMT_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(prismt_desktop_tests PRIVATE prismt_core)
     prismt_copy_runtime_dlls(prismt_desktop_tests)
     add_test(NAME desktop_core_tests COMMAND prismt_desktop_tests)
