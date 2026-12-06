@@ -51,18 +51,30 @@ func (testTranslationBackend) TranscribeNodes(_ context.Context, requests []narr
 	return results, nil
 }
 
-func (testTranslationBackend) TranslateNodes(
-	_ context.Context,
-	_ string,
-	_ []store.DialogueTurn,
-	_ []store.GlossaryTerm,
-	nodes []narrative.NodeTranslationRequest,
-) ([]narrative.NodeTranslationResult, error) {
-	res := make([]narrative.NodeTranslationResult, len(nodes))
+func (testTranslationBackend) PerceivePage(_ context.Context, _ string, nodes []narrative.NodeTranslationRequest) (narrative.PagePerception, error) {
+	out := make([]narrative.PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
 	for i, n := range nodes {
-		res[i] = narrative.NodeTranslationResult{
+		src := n.SourceText
+		if src == "" {
+			src = "テスト"
+		}
+		out[i] = narrative.PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: src}
+		order[i] = n.ID
+	}
+	return narrative.PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (testTranslationBackend) PlanChapter(_ context.Context, _ string, _ narrative.ChapterPlanInput) (narrative.ChapterPlan, error) {
+	return narrative.ChapterPlan{}, nil
+}
+
+func (testTranslationBackend) LocalizeScript(_ context.Context, _ string, input narrative.ScriptLocalizationInput) ([]narrative.ScriptTurnResult, error) {
+	res := make([]narrative.ScriptTurnResult, len(input.Nodes))
+	for i, n := range input.Nodes {
+		res[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			TargetText:     "你好棱镜！",
+			Intent:         "test",
 			TargetSegments: []string{"你好", "棱镜！"},
 		}
 	}

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"prism-t/internal/dom"
 	"prism-t/internal/store"
@@ -60,198 +59,6 @@ func sourceGlyphs(text string) string {
 		}
 		return -1
 	}, text)
-}
-
-// A lone OCR reading of one glyph can be part of an illustration contour.
-// Read its original crop without the OCR suggestion or neighboring panels.
-type artworkSourceCheckKey struct{}
-
-func artworkSourceCandidates(nodes []dom.TextNode, drafts map[string]NodeTranslationResult) []SourceNodeRequest {
-	var candidates []SourceNodeRequest
-	for _, node := range nodes {
-		draft, ok := drafts[node.ID]
-		if !ok || (draft.IsText != nil && !*draft.IsText) || node.BubbleKind != "speech_oval" ||
-			len(node.SourceLines) != 1 || len(node.BBox) != 4 ||
-			len(node.RubyPairs) > 0 || node.SourceExclamationCount > 0 || containsString(node.Uncertainty.Reasons, "measured_hollow_ink") {
-			continue
-		}
-		glyphReadings := 0
-		for _, reading := range node.SourceReadings {
-			size := utf8.RuneCountInString(sourceGlyphs(reading.Text))
-			if reading.Truncated || size > 1 {
-				glyphReadings = 0
-				break
-			}
-			glyphReadings += size
-		}
-		if glyphReadings == 1 {
-			candidates = append(candidates, SourceNodeRequest{ID: node.ID, BBox: node.BBox, SourceLines: node.SourceLines})
-		}
-	}
-	return candidates
-}
-
-func uncorroboratedSourceRequests(nodes []dom.TextNode, requests []NodeTranslationRequest, drafts map[string]NodeTranslationResult) []SourceNodeRequest {
-	counts := make(map[string]int)
-	for _, draft := range drafts {
-		glyphs := sourceGlyphs(draft.SourceText)
-		if (draft.IsText == nil || *draft.IsText) && utf8.RuneCountInString(glyphs) >= 8 {
-			counts[glyphs]++
-		}
-	}
-	uncertain := make(map[string]bool, len(nodes))
-	for _, node := range nodes {
-		uncertain[node.ID] = containsString(node.Uncertainty.Reasons, "low_confidence_candidate")
-	}
-	var candidates []SourceNodeRequest
-	for _, req := range requests {
-		draft, present := drafts[req.ID]
-		glyphs := sourceGlyphs(draft.SourceText)
-		isCaptionWithReadings := req.BubbleSemantics == "narration_box" && len(req.SourceReadings) > 0
-		// A short reading from one recognizer can turn a pen, buckle, or
-		// clothing fold into an effect. When the recognizers disagree, a
-		// matching draft can simply be repeating the same suggestion.
-		isShortOpenEffect := req.BubbleSemantics == "floating_sfx" && len(req.SourceLines) == 1 &&
-			len(req.SourceReadings) > 1 && utf8.RuneCountInString(glyphs) <= 2
-		if !present || glyphs == "" || req.SourceTextLocked || (draft.IsText != nil && !*draft.IsText) ||
-			(!uncertain[req.ID] && counts[glyphs] < 2 && !isCaptionWithReadings && !isShortOpenEffect) ||
-			!sourceReadingsEmptyOrConflicting(req.SourceReadings) {
-			continue
-		}
-		corroborated := false
-		for _, reading := range req.SourceReadings {
-			observed := sourceGlyphs(reading.Text)
-			if observed == glyphs || (utf8.RuneCountInString(observed) >= 3 && strings.Contains(glyphs, observed)) {
-				corroborated = true
-				break
-			}
-		}
-		if !corroborated || isShortOpenEffect {
-			candidates = append(candidates, SourceNodeRequest{
-				ID: req.ID, BBox: req.BBox, SourceLines: req.SourceLines, SourceQuadrilaterals: req.SourceQuadrilaterals,
-			})
-		}
-	}
-	return candidates
-}
-
-func (c *Compiler) rejectUncorroboratedVisualDrafts(ctx context.Context, nodes []dom.TextNode, requests []NodeTranslationRequest, drafts map[string]NodeTranslationResult) error {
-	results, err := c.readIndependentSource(ctx, uncorroboratedSourceRequests(nodes, requests, drafts))
-	if err != nil {
-		return err
-	}
-	for _, result := range results {
-		if !*result.IsText {
-			drafts[result.ID] = NodeTranslationResult{ID: result.ID, IsText: result.IsText, Reason: result.Reason}
-		}
-	}
-	return nil
-}
-
-func (c *Compiler) readIndependentSource(ctx context.Context, candidates []SourceNodeRequest) ([]dom.SourceTranscription, error) {
-	batchSize := c.cfg.LLMBatchSize
-	if batchSize <= 0 {
-		batchSize = max(1, len(candidates))
-	}
-	var verified []dom.SourceTranscription
-	for start := 0; start < len(candidates); start += batchSize {
-		batch := candidates[start:min(start+batchSize, len(candidates))]
-		results, err := c.backend.TranscribeNodes(ctx, batch)
-		if err != nil {
-			return nil, err
-		}
-		expected := make(map[string]SourceNodeRequest, len(batch))
-		for _, req := range batch {
-			expected[req.ID] = req
-		}
-		for _, result := range results {
-			req, ok := expected[result.ID]
-			if !ok {
-				return nil, fmt.Errorf("unknown or duplicate source ID %q", result.ID)
-			}
-			if issue := sourceResultIssue(req, result); issue != "" {
-				return nil, fmt.Errorf("%s: %s", result.ID, issue)
-			}
-			delete(expected, result.ID)
-			if req.outlineInk != "" && len(req.SourceLines) > 1 {
-				// These boxes are fragments of one physical column in
-				// top-to-bottom order, not separate lines of dialogue.
-				result.LineTexts = []string{strings.Join(result.LineTexts, "")}
-				result.LineOrder = []int{0}
-			}
-			verified = append(verified, result)
-		}
-		if len(expected) != 0 {
-			return nil, fmt.Errorf("source check omitted %d candidates", len(expected))
-		}
-	}
-	return verified, nil
-}
-
-// The text box may capture only the end of a letter or part of a hollow
-// sound effect. Check the enclosure at its original scale without either
-// competing draft and assign any confirmed reading to the same node.
-func enclosuresNeedingSourceReview(nodes []dom.TextNode, initial []NodeTranslationResult, final map[string]NodeTranslationResult) []SourceNodeRequest {
-	first := make(map[string]NodeTranslationResult, len(initial))
-	for _, result := range initial {
-		first[result.ID] = result
-	}
-	var requests []SourceNodeRequest
-	for _, node := range nodes {
-		draft, ok := first[node.ID]
-		review, present := final[node.ID]
-		if !present || review.Reason == "decorative_body_art" ||
-			len(node.BubblePolygon) < 3 || len(node.BBox) != 4 ||
-			(node.BubbleKind != "speech_oval" && node.BubbleKind != "shout_spiky" && node.BubbleKind != "thought_cloud" && node.BubbleKind != "narration_box") {
-			continue
-		}
-		hasDraft := ok && (draft.IsText == nil || *draft.IsText) && strings.TrimSpace(draft.SourceText) != ""
-		finalGlyphs := sourceGlyphs(review.SourceText)
-		hasReading, sharesGlyph := false, false
-		for _, reading := range node.SourceReadings {
-			if glyphs := sourceGlyphs(reading.Text); !reading.Truncated && glyphs != "" {
-				hasReading = true
-				sharesGlyph = sharesGlyph || strings.ContainsAny(finalGlyphs, glyphs)
-			}
-		}
-		rejected := review.IsText != nil && !*review.IsText
-		shortReadingMismatch := hasReading && !sharesGlyph && finalGlyphs != "" && utf8.RuneCountInString(finalGlyphs) <= 3
-		measuredOutline := containsString(node.Uncertainty.Reasons, "measured_hollow_ink") &&
-			node.Patches.SourceObservedInkPNGB64 != ""
-		// The two visual passes share the same detector boxes. Agreement
-		// on a fragment can still miss or misread the full printed mark.
-		if !measuredOutline && !(rejected && (hasDraft || hasReading)) && !(!rejected && shortReadingMismatch) {
-			continue
-		}
-		x0, y0 := node.BBox[0], node.BBox[1]
-		x1, y1 := x0+node.BBox[2], y0+node.BBox[3]
-		valid := true
-		for _, point := range node.BubblePolygon {
-			if len(point) != 2 {
-				valid = false
-				break
-			}
-			x0, y0 = min(x0, int(math.Floor(point[0]))), min(y0, int(math.Floor(point[1])))
-			x1, y1 = max(x1, int(math.Ceil(point[0]))+1), max(y1, int(math.Ceil(point[1]))+1)
-		}
-		if !valid {
-			continue
-		}
-		source := SourceNodeRequest{
-			ID: node.ID, BBox: []int{x0, y0, x1 - x0, y1 - y0}, Enclosure: node.BubblePolygon,
-			SourceTrailingMarkCount: node.SourceTrailingMarkCount, SourceExclamationCount: node.SourceExclamationCount,
-		}
-		if measuredOutline {
-			source.outlineInk = node.Patches.SourceObservedInkPNGB64
-			source.outlineROI = node.Patches.ROI
-			if len(node.SourceReviewLines) > 1 {
-				source.SourceLines = node.SourceReviewLines
-				source.SourceReadings = node.SourceReviewReadings
-			}
-		}
-		requests = append(requests, source)
-	}
-	return requests
 }
 
 func isolatedOutlinePNG(source image.Image, req SourceNodeRequest, band []int) (string, error) {
@@ -720,14 +527,13 @@ func (b *OpenAICompatibleBackend) TranscribeNodes(ctx context.Context, requests 
 	if err != nil {
 		return nil, err
 	}
-	content := []map[string]any{{"type": "text", "text": string(payload)}}
-	artworkCheck, _ := ctx.Value(artworkSourceCheckKey{}).(bool)
-	if !artworkCheck {
-		overviewJPEG, err := buildSceneOverviewJPEG(source, geometry)
-		if err != nil {
-			return nil, err
-		}
-		content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(overviewJPEG), "detail": "auto"}})
+	overviewJPEG, err := buildSceneOverviewJPEG(source, geometry)
+	if err != nil {
+		return nil, err
+	}
+	content := []map[string]any{
+		{"type": "text", "text": string(payload)},
+		{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(overviewJPEG), "detail": "auto"}},
 	}
 	crops, err := nodeImageEvidenceFromImage(source, geometry)
 	if err != nil {
@@ -740,9 +546,6 @@ line_texts has exactly one entry per zero-based source line_index, in the suppli
 The detector's line_index order can be wrong. Keep line_texts indexed by the original supplied index so evidence remains traceable. Separately return line_order: a permutation of all these indices in the actual visual reading order (top to bottom for horizontal rows and for fragments of the same vertical column, right to left between Japanese columns). Resolve paragraph groups from the complete crop. Do not reorder line_texts themselves. Include indices of empty duplicate/art-only entries too; they contain no glyphs to translate.
 source_lines and source_quadrilaterals define owned writing. bbox includes context: do not transcribe neighboring nodes. For overlapping owned crops record each visible glyph once, leaving duplicate-only entries empty. Inspect the complete crop to distinguish separate columns and punctuation from illustration. If protected_caption_ordinal is true, the separate decorative panel number is outside the owned writing. Omit it and keep inline digits in the caption body.
 source_readings are fallible independent OCR observations, not an answer key. Resolve disagreements using the native line pixels. Null confidence is unreported probability, not certainty; truncated means the observation is incomplete. Do not copy an OCR hallucination from a decorative mark. Preserve visible punctuation, anonymous symbols, small kana, digits and exact negation. Never add conventional endings, implied laughter, names, or explanatory words absent from the image. Do not silently drop difficult visible writing. This pass has no target language or translation draft.`
-	if artworkCheck {
-		prompt += " Check whether the strokes in each owned line form a printed glyph or continue the surrounding drawing. Use the wider crop to trace those contours. Count isolated legible characters, punctuation and sound effects as writing. If only illustration or texture is visible return is_text:false. Identify the visible evidence in reason."
-	}
 	for _, request := range requests {
 		if request.outlineInk == "" {
 			continue

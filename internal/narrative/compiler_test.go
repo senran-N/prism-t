@@ -17,7 +17,7 @@ import (
 type stubBackend struct {
 	fixtureSourceOrdering
 	calls int
-	last  []NodeTranslationRequest
+	last  []ScriptNodeInput
 }
 
 // Explicit source fixtures belong only to mocked protocol tests.
@@ -51,30 +51,39 @@ func (*stubBackend) TranscribeNodes(_ context.Context, requests []SourceNodeRequ
 	return fixtureSources(requests, nil), nil
 }
 
-func (sb *stubBackend) TranslateNodes(
-	_ context.Context,
-	_ string,
-	_ []store.DialogueTurn,
-	_ []store.GlossaryTerm,
-	nodes []NodeTranslationRequest,
-) ([]NodeTranslationResult, error) {
-	sb.calls++
-	sb.last = nodes
-	out := make([]NodeTranslationResult, len(nodes))
+func (*stubBackend) PerceivePage(_ context.Context, _ string, nodes []NodeTranslationRequest) (PagePerception, error) {
+	out := make([]PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
 	for i, n := range nodes {
+		order[i] = n.ID
+		out[i] = PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: n.SourceText}
+	}
+	return PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (*stubBackend) PlanChapter(_ context.Context, _ string, _ ChapterPlanInput) (ChapterPlan, error) {
+	return ChapterPlan{}, nil
+}
+
+func (sb *stubBackend) LocalizeScript(_ context.Context, _ string, input ScriptLocalizationInput) ([]ScriptTurnResult, error) {
+	sb.calls++
+	sb.last = input.Nodes
+	out := make([]ScriptTurnResult, len(input.Nodes))
+	for i, n := range input.Nodes {
 		if n.ID == "node_1" {
-			out[i] = NodeTranslationResult{
-				ID:         n.ID,
-				TargetText: "前辈小心！",
+			out[i] = ScriptTurnResult{
+				ID:             n.ID,
+				Intent:         "warn",
+				TargetSegments: []string{"前辈小心！"},
 			}
 		} else {
-			out[i] = NodeTranslationResult{
-				ID:         n.ID,
-				TargetText: "笨蛋宿敌！",
-				Rubies:     []RubyTranslation{{TargetBase: "宿敌", TargetRuby: "挚友"}},
+			out[i] = ScriptTurnResult{
+				ID:             n.ID,
+				Intent:         "tease",
+				TargetSegments: []string{"笨蛋宿敌！"},
+				Rubies:         []RubyTranslation{{TargetBase: "宿敌", TargetRuby: "挚友"}},
 			}
 		}
-		out[i].TargetSegments = []string{out[i].TargetText}
 	}
 	return out, nil
 }
@@ -200,24 +209,32 @@ func (*alwaysOverflowBackend) TranscribeNodes(_ context.Context, requests []Sour
 	return fixtureSources(requests, nil), nil
 }
 
-func (b *alwaysOverflowBackend) TranslateNodes(
-	ctx context.Context,
-	targetLang string,
-	priorTurns []store.DialogueTurn,
-	glossary []store.GlossaryTerm,
-	nodes []NodeTranslationRequest,
-) ([]NodeTranslationResult, error) {
-	out := make([]NodeTranslationResult, len(nodes))
+func (*alwaysOverflowBackend) PerceivePage(_ context.Context, _ string, nodes []NodeTranslationRequest) (PagePerception, error) {
+	out := make([]PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
 	for i, n := range nodes {
-		out[i] = NodeTranslationResult{
-			ID:         n.ID,
-			TargetText: "宿敌还是宿敌，太长无法压缩！",
+		order[i] = n.ID
+		out[i] = PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: n.SourceText}
+	}
+	return PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (*alwaysOverflowBackend) PlanChapter(_ context.Context, _ string, _ ChapterPlanInput) (ChapterPlan, error) {
+	return ChapterPlan{}, nil
+}
+
+func (b *alwaysOverflowBackend) LocalizeScript(_ context.Context, _ string, input ScriptLocalizationInput) ([]ScriptTurnResult, error) {
+	out := make([]ScriptTurnResult, len(input.Nodes))
+	for i, n := range input.Nodes {
+		out[i] = ScriptTurnResult{
+			ID:             n.ID,
+			Intent:         "overflow",
+			TargetSegments: []string{"宿敌还是宿敌，太长无法压缩！"},
 			Rubies: []RubyTranslation{
 				{TargetBase: "宿敌", TargetRuby: "对手A"},
 				{TargetBase: "宿敌", TargetRuby: "挚友B"},
 			},
 		}
-		out[i].TargetSegments = []string{out[i].TargetText}
 	}
 	return out, nil
 }

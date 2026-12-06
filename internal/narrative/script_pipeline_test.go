@@ -29,10 +29,6 @@ func (m *mockScriptBackend) TranscribeNodes(_ context.Context, reqs []SourceNode
 	return fixtureSources(reqs, nil), nil
 }
 
-func (m *mockScriptBackend) TranslateNodes(_ context.Context, _ string, _ []store.DialogueTurn, _ []store.GlossaryTerm, _ []NodeTranslationRequest) ([]NodeTranslationResult, error) {
-	return nil, nil
-}
-
 func (m *mockScriptBackend) PerceivePage(_ context.Context, formatProfile string, nodes []NodeTranslationRequest) (PagePerception, error) {
 	m.perceiveCalls = append(m.perceiveCalls, formatProfile)
 	return m.perception, nil

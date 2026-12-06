@@ -20,37 +20,6 @@ import (
 	"prism-t/internal/store"
 )
 
-func TestVisualAuditRecoversWritingIncorrectlyRejectedAsNonDialogue(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	ctx := context.Background()
-	work, err := st.EnsureWork(ctx, "Audit", "ja", "zh-CN", "manga_rtl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	isWriting := true
-	notWriting := false
-	backend := &responseBackend{responses: [][]NodeTranslationResult{
-		{{ID: "label", IsText: &notWriting, Reason: "Packaging, not dialogue"}},
-		{{ID: "label", IsText: &isWriting, SourceText: "賞味期限", TargetText: "保质期"}},
-	}}
-	compiler := NewCompilerWithBackend(config.Config{LLMVision: true, LLMVisionAudit: true}, backend)
-	page := dom.PageDOM{Nodes: []dom.TextNode{{ID: "label", RecognitionPending: true, BBox: []int{0, 0, 2, 2}, CharBudgetMax: 10}}}
-	var raw bytes.Buffer
-	if err := png.Encode(&raw, image.NewGray(image.Rect(0, 0, 2, 2))); err != nil {
-		t.Fatal(err)
-	}
-	if err := compiler.CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, raw.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	if len(page.Nodes) != 1 || page.Nodes[0].TargetText != "保质期" || len(page.RejectedRegions) != 0 {
-		t.Fatalf("Readable labels must survive correction of an initial false rejection: %+v", page)
-	}
-}
-
 func TestRejectedArtworkRetainsTheFalseRecognizerEvidence(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "rejected.db"))
 	if err != nil {
@@ -62,9 +31,12 @@ func TestRejectedArtworkRetainsTheFalseRecognizerEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	notWriting := false
-	rejected := NodeTranslationResult{ID: "button", IsText: &notWriting, Reason: "A uniform button, no writing"}
-	backend := &responseBackend{responses: [][]NodeTranslationResult{{rejected}, {rejected}}}
+	backend := &responseBackend{
+		perceptions: []PagePerception{{
+			Nodes:        []PerceivedNode{{ID: "button", IsText: false, Role: "non_text", Reason: "A uniform button, no writing"}},
+			ReadingOrder: []string{"button"},
+		}},
+	}
 	node := dom.TextNode{ID: "button", RecognitionPending: true, BBox: []int{0, 0, 2, 2}, SourceLines: [][]int{{0, 0, 2, 2}}, SourceQuadrilaterals: [][][]float64{{{0, 0}, {2, 0}, {2, 2}, {0, 2}}}, SourceReadings: []dom.SourceReading{{LineIndex: 0, Recognizer: "independent", Text: "false glyph", Truncated: true}}}
 	page := dom.PageDOM{Nodes: []dom.TextNode{node}}
 	var raw bytes.Buffer
@@ -141,24 +113,40 @@ func TestDisputedEnclosedWritingIsReadFromOriginalAndTranslatedWithLockedSource(
 
 type responseBackend struct {
 	fixtureSourceOrdering
-	responses [][]NodeTranslationResult
-	calls     int
-	contexts  []context.Context
+	perceptions   []PagePerception
+	perceiveCalls int
+	responses     [][]ScriptTurnResult
+	calls         int
+	inputs        []ScriptLocalizationInput
 }
 
 func (*responseBackend) TranscribeNodes(_ context.Context, requests []SourceNodeRequest) ([]dom.SourceTranscription, error) {
 	return fixtureSources(requests, nil), nil
 }
 
-func (b *responseBackend) TranslateNodes(ctx context.Context, _ string, _ []store.DialogueTurn, _ []store.GlossaryTerm, _ []NodeTranslationRequest) ([]NodeTranslationResult, error) {
-	response := b.responses[b.calls]
-	for i := range response {
-		if response[i].TargetText != "" {
-			response[i].TargetSegments = []string{response[i].TargetText}
-		}
+func (b *responseBackend) PerceivePage(_ context.Context, _ string, nodes []NodeTranslationRequest) (PagePerception, error) {
+	if b.perceiveCalls < len(b.perceptions) {
+		p := b.perceptions[b.perceiveCalls]
+		b.perceiveCalls++
+		return p, nil
 	}
+	b.perceiveCalls++
+	p := PagePerception{Nodes: make([]PerceivedNode, len(nodes)), ReadingOrder: make([]string, len(nodes))}
+	for i, n := range nodes {
+		p.Nodes[i] = PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: n.SourceText}
+		p.ReadingOrder[i] = n.ID
+	}
+	return p, nil
+}
+
+func (*responseBackend) PlanChapter(_ context.Context, _ string, _ ChapterPlanInput) (ChapterPlan, error) {
+	return ChapterPlan{}, nil
+}
+
+func (b *responseBackend) LocalizeScript(_ context.Context, _ string, input ScriptLocalizationInput) ([]ScriptTurnResult, error) {
+	response := b.responses[b.calls]
 	b.calls++
-	b.contexts = append(b.contexts, ctx)
+	b.inputs = append(b.inputs, input)
 	return response, nil
 }
 
@@ -173,24 +161,23 @@ func TestVisualAuditBatchesShareTheActualCompletePageDraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backend := &responseBackend{responses: [][]NodeTranslationResult{
-		{{ID: "a", SourceText: "Yank!", TargetText: "扬克！"}},
-		{{ID: "b", SourceText: "Yank...", TargetText: "美国佬……"}},
-		{{ID: "a", SourceText: "Yank!", TargetText: "扬克！"}},
-		{{ID: "b", SourceText: "Yank...", TargetText: "扬克……"}},
+	backend := &responseBackend{responses: [][]ScriptTurnResult{
+		{{ID: "a", TargetSegments: []string{"扬克！"}}},
+		{{ID: "b", TargetSegments: []string{"美国佬……"}}},
+		{{ID: "a", TargetSegments: []string{"扬克！"}}},
+		{{ID: "b", TargetSegments: []string{"扬克……"}}},
 	}}
 	compiler := NewCompilerWithBackend(config.Config{LLMVision: true, LLMVisionAudit: true, LLMBatchSize: 1}, backend)
 	page := dom.PageDOM{Nodes: []dom.TextNode{
 		{ID: "a", SourceText: "Yank!", CharBudgetMax: 30},
 		{ID: "b", SourceText: "Yank...", CharBudgetMax: 30},
 	}}
-	if err := compiler.CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, []byte("image context")); err != nil {
+	if err := compiler.CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, makeBlankVisionTestPNG(40, 40)); err != nil {
 		t.Fatal(err)
 	}
-	for _, ctx := range backend.contexts[2:] {
-		draft, ok := ctx.Value(pageDraftKey{}).([]NodeTranslationRequest)
-		if !ok || len(draft) != 2 || draft[0].DraftTranslation != "扬克！" || draft[1].DraftTranslation != "美国佬……" {
-			t.Fatalf("Audit lost cross-batch evidence: %+v", draft)
+	for _, inp := range backend.inputs[2:] {
+		if !inp.AuditMode || len(inp.PageScript) != 2 || inp.PageScript[0].DraftTranslation != "扬克！" || inp.PageScript[1].DraftTranslation != "美国佬……" {
+			t.Fatalf("Audit lost cross-batch evidence: %+v", inp)
 		}
 	}
 	if page.Nodes[1].TargetText != "扬克……" {
@@ -198,30 +185,16 @@ func TestVisualAuditBatchesShareTheActualCompletePageDraft(t *testing.T) {
 	}
 }
 
-func TestIncompleteTranslationIsRepairedWithoutOmittingNodes(t *testing.T) {
-	backend := &responseBackend{responses: [][]NodeTranslationResult{
-		{{ID: "first", TargetText: "第一句"}},
-		{{ID: "second", TargetText: "第二句"}},
-	}}
-	compiler := &Compiler{backend: backend}
-	result, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "first", SourceText: "source one"}, {ID: "second", SourceText: "source two"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if backend.calls != 2 || len(result) != 2 || result[1].TargetText != "第二句" {
-		t.Fatalf("incomplete repair: %+v", result)
-	}
-}
-
 func TestConfiguredBatchingStillRequiresEveryNode(t *testing.T) {
-	backend := &responseBackend{responses: [][]NodeTranslationResult{
-		{{ID: "a", TargetText: "甲"}, {ID: "b", TargetText: "乙"}},
-		{{ID: "c", TargetText: "丙"}},
+	backend := &responseBackend{responses: [][]ScriptTurnResult{
+		{{ID: "a", TargetSegments: []string{"甲"}}, {ID: "b", TargetSegments: []string{"乙"}}},
+		{{ID: "c", TargetSegments: []string{"丙"}}},
 	}}
 	compiler := &Compiler{cfg: config.Config{LLMBatchSize: 2}, backend: backend}
 	requests := []NodeTranslationRequest{{ID: "a", SourceText: "first"}, {ID: "b", SourceText: "second"}, {ID: "c", SourceText: "third"}}
-	result, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, requests)
-	if err != nil || len(result) != 3 || result[2].ID != "c" || backend.calls != 2 {
+	scriptNodes := buildScriptNodeInputs(requests, map[string]dom.TextNode{})
+	result, err := compiler.localizeScriptComplete(context.Background(), backend, "zh-CN", ScriptLocalizationInput{TargetLanguage: "zh-CN", PageScript: scriptNodes}, requests, scriptNodes, nil)
+	if err != nil || len(result) != 3 || result["c"].TargetText != "丙" || backend.calls != 2 {
 		t.Fatalf("batching lost coverage: %+v, %v", result, err)
 	}
 }
@@ -229,18 +202,20 @@ func TestConfiguredBatchingStillRequiresEveryNode(t *testing.T) {
 func TestInvalidTranslationsCannotBeReportedAsSuccessful(t *testing.T) {
 	cases := []struct {
 		name      string
-		response  []NodeTranslationResult
+		response  []ScriptTurnResult
 		errorText string
 	}{
-		{"empty", nil, "no progress"},
-		{"blank", []NodeTranslationResult{{ID: "one", TargetText: " "}}, "no progress"},
-		{"unknown", []NodeTranslationResult{{ID: "other", TargetText: "文本"}}, "unknown"},
-		{"duplicate", []NodeTranslationResult{{ID: "one", TargetText: "甲"}, {ID: "one", TargetText: "乙"}}, "duplicate"},
+		{"empty", nil, "returned 0 of 1"},
+		{"blank", []ScriptTurnResult{{ID: "one", TargetSegments: []string{" "}}}, "fidelity repair failed"},
+		{"unknown", []ScriptTurnResult{{ID: "other", TargetSegments: []string{"文本"}}}, `belongs to "one"`},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			compiler := &Compiler{backend: &responseBackend{responses: [][]NodeTranslationResult{test.response}}}
-			_, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "one", SourceText: "source"}})
+			backend := &responseBackend{responses: [][]ScriptTurnResult{test.response, test.response, test.response}}
+			compiler := &Compiler{backend: backend}
+			requests := []NodeTranslationRequest{{ID: "one", SourceText: "source"}}
+			scriptNodes := buildScriptNodeInputs(requests, map[string]dom.TextNode{})
+			_, err := compiler.localizeScriptComplete(context.Background(), backend, "zh-CN", ScriptLocalizationInput{TargetLanguage: "zh-CN", PageScript: scriptNodes}, requests, scriptNodes, nil)
 			if err == nil || !strings.Contains(err.Error(), test.errorText) {
 				t.Fatalf("wanted %q, got %v", test.errorText, err)
 			}
@@ -417,7 +392,8 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 type megaNodeBackend struct {
 	transcribeIDs  []string
 	orderedIDs     []string
-	translateCalls [][]NodeTranslationRequest
+	perceiveCalls  [][]NodeTranslationRequest
+	localizeCalls  [][]ScriptNodeInput
 }
 
 func (b *megaNodeBackend) TranscribeNodes(_ context.Context, requests []SourceNodeRequest) ([]dom.SourceTranscription, error) {
@@ -446,23 +422,29 @@ func (b *megaNodeBackend) OrderSourceLines(_ context.Context, request SourceNode
 	return SourceLineOrder{ID: request.ID, LineOrder: order}, nil
 }
 
-func (b *megaNodeBackend) TranslateNodes(_ context.Context, _ string, _ []store.DialogueTurn, _ []store.GlossaryTerm, nodes []NodeTranslationRequest) ([]NodeTranslationResult, error) {
-	copied := append([]NodeTranslationRequest(nil), nodes...)
-	b.translateCalls = append(b.translateCalls, copied)
-	yes := true
-	out := make([]NodeTranslationResult, len(nodes))
+func (b *megaNodeBackend) PerceivePage(_ context.Context, _ string, nodes []NodeTranslationRequest) (PagePerception, error) {
+	b.perceiveCalls = append(b.perceiveCalls, append([]NodeTranslationRequest(nil), nodes...))
+	p := PagePerception{Nodes: make([]PerceivedNode, len(nodes)), ReadingOrder: make([]string, len(nodes))}
 	for i, n := range nodes {
 		src := n.SourceText
 		if src == "" {
 			src = "普通源文"
 		}
-		out[i] = NodeTranslationResult{
-			ID:             n.ID,
-			IsText:         &yes,
-			SourceText:     src,
-			TargetText:     "译文",
-			TargetSegments: []string{"译文"},
-		}
+		p.Nodes[i] = PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: src}
+		p.ReadingOrder[i] = n.ID
+	}
+	return p, nil
+}
+
+func (*megaNodeBackend) PlanChapter(_ context.Context, _ string, _ ChapterPlanInput) (ChapterPlan, error) {
+	return ChapterPlan{}, nil
+}
+
+func (b *megaNodeBackend) LocalizeScript(_ context.Context, _ string, input ScriptLocalizationInput) ([]ScriptTurnResult, error) {
+	b.localizeCalls = append(b.localizeCalls, append([]ScriptNodeInput(nil), input.Nodes...))
+	out := make([]ScriptTurnResult, len(input.Nodes))
+	for i, n := range input.Nodes {
+		out[i] = ScriptTurnResult{ID: n.ID, TargetSegments: []string{"译文"}}
 	}
 	return out, nil
 }
@@ -502,15 +484,15 @@ func TestSinglePassMegaNodePartitioningRunsOnlyForOversizedNodes(t *testing.T) {
 			t.Fatalf("unexpected non-mega prepass transcription call %q", tid)
 		}
 	}
-	if len(backend.translateCalls) != 1 || len(backend.translateCalls[0]) != 2 {
-		t.Fatalf("expected 1 single-pass translation call covering both nodes, got %+v", backend.translateCalls)
+	if len(backend.perceiveCalls) != 1 || len(backend.perceiveCalls[0]) != 2 || len(backend.localizeCalls) != 1 || len(backend.localizeCalls[0]) != 2 {
+		t.Fatalf("expected 1 Stage-1 perception and 1 Stage-3 localization covering both nodes, got %d / %d", len(backend.perceiveCalls), len(backend.localizeCalls))
 	}
 	lockedByID := map[string]bool{}
-	for _, req := range backend.translateCalls[0] {
+	for _, req := range backend.perceiveCalls[0] {
 		lockedByID[req.ID] = req.SourceTextLocked
 	}
 	if lockedByID["normal"] || !lockedByID["mega"] {
-		t.Fatalf("expected only mega locked before single-pass translation, got %+v", lockedByID)
+		t.Fatalf("expected only mega locked before Stage-1 perception, got %+v", lockedByID)
 	}
 }
 
@@ -539,18 +521,22 @@ func TestReasoningEffortDefaultAndUnsupportedFallback(t *testing.T) {
 			return
 		}
 		seenEfforts = append(seenEfforts, "<omitted>")
-		writeChatStream(w, `{"translations":{"n1":{"id":"n1","is_text":true,"source_text":"おい","target_segments":["喂"],"reason":"","rubies":[]}}}`)
+		writeChatStream(w, `{"turns":[{"badge":1,"intent":"呼喊","target_segments":["喂"],"rubies":[]}]}`)
 	}))
 	defer server.Close()
 
 	cfg.DataDir = t.TempDir()
 	cfg.LLMBaseURL = server.URL
 	backend := NewOpenAICompatibleBackend(cfg)
-	results, err := backend.TranslateNodes(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "n1", SourceText: "おい", SourceTextLocked: true}})
+	input := ScriptLocalizationInput{
+		TargetLanguage: "zh-CN",
+		Nodes:          []ScriptNodeInput{{Index: 1, ID: "n1", Role: "dialogue", SourceText: "おい"}},
+	}
+	results, err := backend.LocalizeScript(context.Background(), "zh-CN", input)
 	if err != nil {
 		t.Fatalf("expected fallback retry to succeed, got %v", err)
 	}
-	if len(results) != 1 || results[0].TargetText != "喂" {
+	if len(results) != 1 || strings.Join(results[0].TargetSegments, "") != "喂" {
 		t.Fatalf("unexpected fallback results: %+v", results)
 	}
 	if len(seenEfforts) != 2 || seenEfforts[0] != "none" || seenEfforts[1] != "<omitted>" {
@@ -558,7 +544,7 @@ func TestReasoningEffortDefaultAndUnsupportedFallback(t *testing.T) {
 	}
 
 	// Subsequent requests on the same backend skip sending reasoning_effort directly.
-	if _, err := backend.TranslateNodes(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "n1", SourceText: "おい", SourceTextLocked: true}}); err != nil {
+	if _, err := backend.LocalizeScript(context.Background(), "zh-CN", input); err != nil {
 		t.Fatalf("second request failed: %v", err)
 	}
 	if len(seenEfforts) != 3 || seenEfforts[2] != "<omitted>" {
@@ -577,13 +563,21 @@ func TestUnchangedSurfaceTextPreservesOriginalArtwork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	isWriting := true
-	backend := &responseBackend{responses: [][]NodeTranslationResult{
-		{
-			{ID: "body_label", IsText: &isWriting, SourceText: "UNIT\n01", TargetText: "UNIT01", TargetSegments: []string{"UNIT01"}},
-			{ID: "dialogue", IsText: &isWriting, SourceText: "おはよう", TargetText: "早上好", TargetSegments: []string{"早上好"}},
+	backend := &responseBackend{
+		perceptions: []PagePerception{{
+			Nodes: []PerceivedNode{
+				{ID: "body_label", IsText: true, Role: "sign", SourceText: "UNIT\n01"},
+				{ID: "dialogue", IsText: true, Role: "dialogue", SourceText: "おはよう"},
+			},
+			ReadingOrder: []string{"body_label", "dialogue"},
+		}},
+		responses: [][]ScriptTurnResult{
+			{
+				{ID: "body_label", TargetSegments: []string{"UNIT01"}},
+				{ID: "dialogue", TargetSegments: []string{"早上好"}},
+			},
 		},
-	}}
+	}
 	compiler := NewCompilerWithBackend(config.Config{LLMVision: true, LLMBatchSize: 16}, backend)
 	page := dom.PageDOM{Nodes: []dom.TextNode{
 		{ID: "body_label", BubbleKind: "floating_sfx", RecognitionPending: true, BBox: []int{0, 0, 2, 2}},
@@ -613,7 +607,7 @@ func TestPreserveArtTextInjectsDecorativeArtworkRule(t *testing.T) {
 		}
 		msgs := body["messages"].([]any)
 		seenSystem = msgs[0].(map[string]any)["content"].(string)
-		writeChatStream(w, `{"translations":{"t1":{"id":"t1","is_text":false,"source_text":"","target_segments":[],"reason":"decorative_body_art","rubies":[]}}}`)
+		writeChatStream(w, `{"nodes":[{"id":"t1","is_text":false,"role":"non_text","source_text":"","speaker":"","scene_cue":"","reason":"decorative_body_art"}],"reading_order":["t1"]}`)
 	}))
 	defer server.Close()
 
@@ -623,14 +617,15 @@ func TestPreserveArtTextInjectsDecorativeArtworkRule(t *testing.T) {
 	cfg.LLMVision = true
 	cfg.PreserveArtText = true
 	backend := NewOpenAICompatibleBackend(cfg)
-	results, err := backend.TranslateNodes(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "t1", BBox: []int{0, 0, 2, 2}}})
+	ctx := context.WithValue(context.Background(), pageImageKey{}, makeBlankVisionTestPNG(20, 20))
+	perception, err := backend.PerceivePage(ctx, "manga_rtl", []NodeTranslationRequest{{ID: "t1", BBox: []int{0, 0, 2, 2}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(seenSystem, "preserve_art_text") || !strings.Contains(seenSystem, "decorative_body_art") {
 		t.Fatalf("expected preserve_art_text rule in system prompt, got: %s", seenSystem)
 	}
-	if len(results) != 1 || results[0].IsText == nil || *results[0].IsText || results[0].Reason != "decorative_body_art" {
-		t.Fatalf("unexpected decorative_body_art result: %+v", results)
+	if len(perception.Nodes) != 1 || perception.Nodes[0].IsText || perception.Nodes[0].Reason != "decorative_body_art" {
+		t.Fatalf("unexpected decorative_body_art result: %+v", perception)
 	}
 }

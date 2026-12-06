@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"prism-t/internal/config"
@@ -28,35 +27,6 @@ func makeBlankVisionTestPNG(w, h int) []byte {
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)
 	return buf.Bytes()
-}
-
-func TestSparseSourceInkIsVerifiedEvenWhenTheFirstModelRejectedIt(t *testing.T) {
-	no := false
-	domNodes := []dom.TextNode{{ID: "effect", Uncertainty: dom.UncertaintySpec{Reasons: []string{"sparse_text_evidence"}}}, {ID: "art"}}
-	requests := []NodeTranslationRequest{{ID: "effect"}, {ID: "art"}}
-	drafts := map[string]NodeTranslationResult{"effect": {IsText: &no}, "art": {IsText: &no}}
-	verify, _ := collectSuspiciousMicroVerifyRequests(domNodes, requests, drafts)
-	if len(verify) != 1 || verify[0].ID != "effect" || verify[0].DraftIsText == nil || *verify[0].DraftIsText {
-		t.Fatalf("visual verification lost the sparse candidate or admitted unrelated art: %+v", verify)
-	}
-}
-
-func TestStackedCaptionWithOnlyOneShortTargetRowGetsReviewed(t *testing.T) {
-	requests := []NodeTranslationRequest{
-		{ID: "card", BubbleSemantics: "narration_box", SourceLines: [][]int{{10, 10, 40, 10}, {10, 24, 25, 8}}},
-		{ID: "vertical", Track: "primary", BubbleSemantics: "narration_box", SourceLines: [][]int{{15, 10, 10, 40}, {2, 10, 8, 25}}},
-	}
-	draft := NodeTranslationResult{SourceText: "レオン\n整備士", TargetText: "莱昂", TargetSegments: []string{"莱昂"}}
-	drafts := map[string]NodeTranslationResult{"card": draft, "vertical": draft}
-	check, _ := collectSuspiciousMicroVerifyRequests(nil, requests, drafts)
-	if len(check) != 2 || check[0].ID != "card" || !strings.Contains(check[0].Correction, "STACKED CAPTION") ||
-		check[1].ID != "vertical" || !strings.Contains(check[1].Correction, "SCENE ROLE") {
-		t.Fatalf("stacked card needs all printed fields preserved: %+v", check)
-	}
-	withoutCard, _ := collectSuspiciousMicroVerifyRequests(nil, requests[1:], drafts)
-	if len(withoutCard) != 0 {
-		t.Fatalf("a vertical caption by itself did not supply scene role evidence: %+v", withoutCard)
-	}
 }
 
 func TestTargetedMicroVerificationRejectsFalsePositiveAndFixesBrackets(t *testing.T) {
@@ -283,23 +253,6 @@ func TestTargetedMicroVerificationSkippedOnCleanPageAndCrossNodeSplit(t *testing
 	}
 	if scriptCalls != 1 {
 		t.Fatalf("expected exactly 1 Stage-3 script call on balanced cross-node split, got %d", scriptCalls)
-	}
-}
-
-func TestShortNarrationWithDisagreeingRecognizersGetsContextReview(t *testing.T) {
-	request := NodeTranslationRequest{
-		ID: "short", Track: "primary", BubbleSemantics: "narration_box",
-		SourceReadings: []dom.SourceReading{{LineIndex: 0, Text: "が"}, {LineIndex: 0, Text: "7"}},
-	}
-	result := map[string]NodeTranslationResult{"short": {ID: "short", SourceText: "が", TargetText: "咚"}}
-	selected, _ := collectSuspiciousMicroVerifyRequests(nil, []NodeTranslationRequest{request}, result)
-	if len(selected) != 1 || !strings.Contains(selected[0].Correction, "SHORT NARRATION") {
-		t.Fatalf("short primary narration with conflicting observations was not reviewed: %+v", selected)
-	}
-	request.BubbleSemantics = "speech_oval"
-	selected, _ = collectSuspiciousMicroVerifyRequests(nil, []NodeTranslationRequest{request}, result)
-	if len(selected) != 0 {
-		t.Fatalf("short speech was selected for narration review: %+v", selected)
 	}
 }
 

@@ -76,7 +76,11 @@ func TestTranslationShrinksBatchAndRetriesInterruptedStream(t *testing.T) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		var user struct{ Nodes []NodeTranslationRequest }
+		var user struct {
+			Nodes []struct {
+				Badge int `json:"badge"`
+			} `json:"nodes"`
+		}
 		if err := json.Unmarshal([]byte(payload.Messages[1].Content), &user); err != nil || len(user.Nodes) == 0 {
 			t.Errorf("bad user payload: %v", err)
 			http.Error(w, "bad user payload", http.StatusBadRequest)
@@ -87,21 +91,29 @@ func TestTranslationShrinksBatchAndRetriesInterruptedStream(t *testing.T) {
 		call := len(counts)
 		mu.Unlock()
 		if len(user.Nodes) > 1 {
-			fmt.Fprint(w, streamEvent(map[string]string{"content": "{\"translations\":"}, "length"))
+			fmt.Fprint(w, streamEvent(map[string]string{"content": "{\"turns\":"}, "length"))
 			return
 		}
 		if call == 2 {
-			fmt.Fprint(w, streamEvent(map[string]string{"content": "{\"translations\":"}, nil))
+			fmt.Fprint(w, streamEvent(map[string]string{"content": "{\"turns\":"}, nil))
 			return
 		}
-		n := user.Nodes[0]
-		writeChatStream(w, fmt.Sprintf(`{"translations":{%q:{"id":%q,"is_text":true,"source_text":%q,"target_segments":["测试译文"],"reason":"","rubies":[]}}}`, n.ID, n.ID, n.SourceText))
+		text := "第一句译文"
+		if user.Nodes[0].Badge == 2 {
+			text = "第二句译文"
+		}
+		writeChatStream(w, fmt.Sprintf(`{"turns":[{"badge":%d,"intent":"ok","target_segments":[%q],"rubies":[]}]}`, user.Nodes[0].Badge, text))
 	}))
 	defer server.Close()
 	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
 	compiler := NewCompilerWithBackend(config.Config{}, backend)
-	got, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "a", SourceText: "first"}, {ID: "b", SourceText: "second"}})
-	if err != nil || len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" || got[1].TargetText == "" {
+	reqs := []NodeTranslationRequest{{ID: "a", SourceText: "first"}, {ID: "b", SourceText: "second"}}
+	scriptNodes := []ScriptNodeInput{
+		{Index: 1, ID: "a", Role: "dialogue", SourceText: "first"},
+		{Index: 2, ID: "b", Role: "dialogue", SourceText: "second"},
+	}
+	got, err := compiler.localizeScriptComplete(context.Background(), backend, "zh-CN", ScriptLocalizationInput{TargetLanguage: "zh-CN", PageScript: scriptNodes}, reqs, scriptNodes, nil)
+	if err != nil || len(got) != 2 || got["a"].TargetText == "" || got["b"].TargetText == "" {
 		t.Fatalf("failed to recover the whole translation: %+v, %v", got, err)
 	}
 	mu.Lock()

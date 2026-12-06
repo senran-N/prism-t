@@ -22,18 +22,8 @@ import (
 	"prism-t/internal/store"
 )
 
-// ScriptPipelineBackend implements the streamlined 3-stage comic localization architecture:
-//   Stage 1 (PerceivePage):        high-resolution visual transcription, false-positive filtering,
-//                                  role/speaker/action grounding, and visual reading-order correction.
-//   Stage 2 (PlanChapter):         text-only chapter/window director pass that establishes cast,
-//                                  speech registers, character relations, glossary, and story summary.
-//   Stage 3 (LocalizeScript):      ordered whole-page script localization & polish grounded in
-//                                  the full page artwork, cast/glossary, prior turns, and lookahead.
-type ScriptPipelineBackend interface {
-	PerceivePage(ctx context.Context, formatProfile string, nodes []NodeTranslationRequest) (PagePerception, error)
-	PlanChapter(ctx context.Context, targetLang string, input ChapterPlanInput) (ChapterPlan, error)
-	LocalizeScript(ctx context.Context, targetLang string, input ScriptLocalizationInput) ([]ScriptTurnResult, error)
-}
+// ScriptPipelineBackend is kept as a type alias to Backend.
+type ScriptPipelineBackend = Backend
 
 // PerceivedNode captures visual Stage-1 observations for a single candidate region.
 type PerceivedNode struct {
@@ -277,11 +267,7 @@ func effectiveVisualRole(bubbleKind, visualRole string) string {
 // 3-stage perception -> chapter planner -> ordered script localization architecture.
 func (c *Compiler) SupportsScriptPipeline() bool {
 	c = c.snapshot()
-	if c.backend == nil {
-		return false
-	}
-	_, ok := c.backend.(ScriptPipelineBackend)
-	return ok
+	return c.backend != nil
 }
 
 // PerceivePageDOM runs Stage 1 (visual perception, transcription, false-positive
@@ -303,10 +289,7 @@ func (c *Compiler) PerceivePageDOM(
 	if pageDOM == nil || len(pageDOM.Nodes) == 0 {
 		return nil
 	}
-	pipelineBackend, ok := c.backend.(ScriptPipelineBackend)
-	if !ok {
-		return nil
-	}
+	pipelineBackend := c.backend
 	if !c.cfg.LLMVision || len(rawPNG) == 0 {
 		return nil
 	}
@@ -381,38 +364,41 @@ func (c *Compiler) PerceivePageDOM(
 		}
 		// Persist Stage-1 checkpoint independently of translation so restarts never re-run OCR,
 		// keeping RecognitionProgress.Results strictly compatible with dom.SourceTranscription.
-		if encoded, mErr := json.Marshal(perception); mErr == nil {
-			if pageDOM.RecognitionProgress == nil || pageDOM.RecognitionProgress.ContextHash != perceptHash {
-				pageDOM.RecognitionProgress = &dom.RecognitionProgress{
-					ContextHash: perceptHash,
-					Results:     make(map[string]json.RawMessage, len(perception.Nodes)),
-				}
-			}
-			pageDOM.RecognitionProgress.Perception = encoded
-			for _, pn := range perception.Nodes {
-				isTxt := pn.IsText && pn.Role != "non_text" && strings.TrimSpace(pn.SourceText) != ""
-				lines := []string{}
-				lineOrder := []int{}
-				if isTxt {
-					lines = strings.Split(strings.TrimSpace(pn.SourceText), "\n")
-					lineOrder = make([]int, len(lines))
-					for li := range lines {
-						lineOrder[li] = li
+		// When LLMSourcePrepass already owns RecognitionProgress, keep its source-only checkpoint intact.
+		if !c.cfg.LLMSourcePrepass {
+			if encoded, mErr := json.Marshal(perception); mErr == nil {
+				if pageDOM.RecognitionProgress == nil || pageDOM.RecognitionProgress.ContextHash != perceptHash {
+					pageDOM.RecognitionProgress = &dom.RecognitionProgress{
+						ContextHash: perceptHash,
+						Results:     make(map[string]json.RawMessage, len(perception.Nodes)),
 					}
 				}
-				stEntry := dom.SourceTranscription{
-					ID:        pn.ID,
-					IsText:    &isTxt,
-					LineTexts: lines,
-					LineOrder: lineOrder,
-					Reason:    strings.TrimSpace(pn.Reason),
+				pageDOM.RecognitionProgress.Perception = encoded
+				for _, pn := range perception.Nodes {
+					isTxt := pn.IsText && pn.Role != "non_text" && strings.TrimSpace(pn.SourceText) != ""
+					lines := []string{}
+					lineOrder := []int{}
+					if isTxt {
+						lines = strings.Split(strings.TrimSpace(pn.SourceText), "\n")
+						lineOrder = make([]int, len(lines))
+						for li := range lines {
+							lineOrder[li] = li
+						}
+					}
+					stEntry := dom.SourceTranscription{
+						ID:        pn.ID,
+						IsText:    &isTxt,
+						LineTexts: lines,
+						LineOrder: lineOrder,
+						Reason:    strings.TrimSpace(pn.Reason),
+					}
+					if rawEntry, rErr := json.Marshal(stEntry); rErr == nil {
+						pageDOM.RecognitionProgress.Results[pn.ID] = rawEntry
+					}
 				}
-				if rawEntry, rErr := json.Marshal(stEntry); rErr == nil {
-					pageDOM.RecognitionProgress.Results[pn.ID] = rawEntry
+				if st != nil {
+					_ = st.SaveRecognitionProgress(ctx, workID, chapterTitle, pageIndex, pageDOM.RecognitionProgress)
 				}
-			}
-			if st != nil {
-				_ = st.SaveRecognitionProgress(ctx, workID, chapterTitle, pageIndex, pageDOM.RecognitionProgress)
 			}
 		}
 	}
@@ -1388,7 +1374,11 @@ func (c *Compiler) localizeScriptComplete(
 				}
 				repairAttempts[sn.ID] = attempts + 1
 				retryNode := sn
-				retryNode.DraftTranslation = res.TargetText
+				if attempts == 0 {
+					retryNode.DraftTranslation = res.TargetText
+				} else {
+					retryNode.DraftTranslation = ""
+				}
 				retryNode.Correction = issue
 				repairs[sn.ID] = retryNode
 				continue

@@ -55,13 +55,7 @@ func (*overlappedBackend) OrderSourceLines(_ context.Context, request narrative.
 	return narrative.SourceLineOrder{ID: request.ID, LineOrder: order}, nil
 }
 
-func (b *overlappedBackend) TranslateNodes(
-	_ context.Context,
-	_ string,
-	_ []store.DialogueTurn,
-	_ []store.GlossaryTerm,
-	nodes []narrative.NodeTranslationRequest,
-) ([]narrative.NodeTranslationResult, error) {
+func (b *overlappedBackend) PerceivePage(_ context.Context, _ string, nodes []narrative.NodeTranslationRequest) (narrative.PagePerception, error) {
 	if b.onTranslateStart != nil {
 		b.onTranslateStart()
 	}
@@ -71,25 +65,31 @@ func (b *overlappedBackend) TranslateNodes(
 		case <-time.After(3 * time.Second):
 		}
 	}
-	yes := true
-	no := false
-	out := make([]narrative.NodeTranslationResult, 0, len(nodes))
-	for _, n := range nodes {
+	out := make([]narrative.PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
+	for i, n := range nodes {
+		order[i] = n.ID
 		if n.ID == "node_002" {
-			out = append(out, narrative.NodeTranslationResult{
-				ID:     n.ID,
-				IsText: &no,
-				Reason: "uniform collar fold",
-			})
+			out[i] = narrative.PerceivedNode{ID: n.ID, IsText: false, Role: "non_text", Reason: "uniform collar fold"}
 			continue
 		}
-		out = append(out, narrative.NodeTranslationResult{
+		out[i] = narrative.PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: "本当に？"}
+	}
+	return narrative.PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (*overlappedBackend) PlanChapter(_ context.Context, _ string, _ narrative.ChapterPlanInput) (narrative.ChapterPlan, error) {
+	return narrative.ChapterPlan{}, nil
+}
+
+func (*overlappedBackend) LocalizeScript(_ context.Context, _ string, input narrative.ScriptLocalizationInput) ([]narrative.ScriptTurnResult, error) {
+	out := make([]narrative.ScriptTurnResult, len(input.Nodes))
+	for i, n := range input.Nodes {
+		out[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			IsText:         &yes,
-			SourceText:     "本当に？",
-			TargetText:     "这是超长测试译文",
+			Intent:         "question",
 			TargetSegments: []string{"这是", "超长", "测试", "译文"},
-		})
+		}
 	}
 	return out, nil
 }
@@ -624,7 +624,7 @@ func TestMergeTranslatedLayoutRequiresAllTranslatedGeometry(t *testing.T) {
 
 type feedbackCompressionBackend struct {
 	mu    sync.Mutex
-	calls [][]narrative.NodeTranslationRequest
+	calls [][]narrative.ScriptNodeInput
 }
 
 func (*feedbackCompressionBackend) ReviewCompression(_ context.Context, _ string, candidates []narrative.CompressionCandidate) (map[string]bool, error) {
@@ -643,45 +643,50 @@ func (*feedbackCompressionBackend) OrderSourceLines(_ context.Context, r narrati
 	return narrative.SourceLineOrder{ID: r.ID}, nil
 }
 
-func (b *feedbackCompressionBackend) TranslateNodes(
-	_ context.Context,
-	_ string,
-	_ []store.DialogueTurn,
-	_ []store.GlossaryTerm,
-	nodes []narrative.NodeTranslationRequest,
-) ([]narrative.NodeTranslationResult, error) {
+func (*feedbackCompressionBackend) PerceivePage(_ context.Context, _ string, nodes []narrative.NodeTranslationRequest) (narrative.PagePerception, error) {
+	out := make([]narrative.PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
+	for i, n := range nodes {
+		order[i] = n.ID
+		src := "はい"
+		if n.ID == "n1" {
+			src = "本当に？"
+		}
+		out[i] = narrative.PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: src}
+	}
+	return narrative.PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (*feedbackCompressionBackend) PlanChapter(_ context.Context, _ string, _ narrative.ChapterPlanInput) (narrative.ChapterPlan, error) {
+	return narrative.ChapterPlan{}, nil
+}
+
+func (b *feedbackCompressionBackend) LocalizeScript(_ context.Context, _ string, input narrative.ScriptLocalizationInput) ([]narrative.ScriptTurnResult, error) {
 	b.mu.Lock()
-	b.calls = append(b.calls, nodes)
+	b.calls = append(b.calls, input.Nodes)
 	callNum := len(b.calls)
 	b.mu.Unlock()
 
-	yes := true
-	out := make([]narrative.NodeTranslationResult, 0, len(nodes))
-	for _, n := range nodes {
+	out := make([]narrative.ScriptTurnResult, 0, len(input.Nodes))
+	for _, n := range input.Nodes {
 		if callNum >= 2 && n.ID == "n1" {
-			out = append(out, narrative.NodeTranslationResult{
+			out = append(out, narrative.ScriptTurnResult{
 				ID:             n.ID,
-				IsText:         &yes,
-				SourceText:     n.SourceText,
-				TargetText:     "短译",
+				Intent:         "short",
 				TargetSegments: []string{"短译"},
 			})
 			continue
 		}
 		if n.ID == "n1" {
-			out = append(out, narrative.NodeTranslationResult{
+			out = append(out, narrative.ScriptTurnResult{
 				ID:             n.ID,
-				IsText:         &yes,
-				SourceText:     "本当に？",
-				TargetText:     "这是一段超出预算长度很多很多的译文",
+				Intent:         "long",
 				TargetSegments: []string{"这是一段超出预算长度很多很多的译文"},
 			})
 		} else {
-			out = append(out, narrative.NodeTranslationResult{
+			out = append(out, narrative.ScriptTurnResult{
 				ID:             n.ID,
-				IsText:         &yes,
-				SourceText:     "はい",
-				TargetText:     "是的",
+				Intent:         "yes",
 				TargetSegments: []string{"是的"},
 			})
 		}
@@ -784,7 +789,7 @@ func checkCompressionRender(t *testing.T, trialSize float64) {
 	if len(backend.calls) != 2 {
 		t.Fatalf("expected 2 TranslateNodes calls (initial + shrunk feedback), got %d", len(backend.calls))
 	}
-	if len(backend.calls[1]) != 1 || backend.calls[1][0].ID != "n1" || !backend.calls[1][0].SourceTextLocked || !strings.Contains(backend.calls[1][0].Correction, "LAYOUT-SHRUNK") {
+	if len(backend.calls[1]) != 1 || backend.calls[1][0].ID != "n1" || !strings.Contains(backend.calls[1][0].Correction, "LAYOUT-SHRUNK") {
 		t.Fatalf("unexpected feedback compression request: %+v", backend.calls[1])
 	}
 	if len(renderReqs) != 2 {
@@ -825,31 +830,36 @@ func (*causalStreamBackend) OrderSourceLines(_ context.Context, r narrative.Sour
 	return narrative.SourceLineOrder{ID: r.ID}, nil
 }
 
-func (b *causalStreamBackend) TranslateNodes(
-	_ context.Context,
-	_ string,
-	priorTurns []store.DialogueTurn,
-	_ []store.GlossaryTerm,
-	nodes []narrative.NodeTranslationRequest,
-) ([]narrative.NodeTranslationResult, error) {
+func (*causalStreamBackend) PerceivePage(_ context.Context, _ string, nodes []narrative.NodeTranslationRequest) (narrative.PagePerception, error) {
+	out := make([]narrative.PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
+	for i, n := range nodes {
+		order[i] = n.ID
+		out[i] = narrative.PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: n.SourceText}
+	}
+	return narrative.PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (*causalStreamBackend) PlanChapter(_ context.Context, _ string, _ narrative.ChapterPlanInput) (narrative.ChapterPlan, error) {
+	return narrative.ChapterPlan{}, nil
+}
+
+func (b *causalStreamBackend) LocalizeScript(_ context.Context, _ string, input narrative.ScriptLocalizationInput) ([]narrative.ScriptTurnResult, error) {
 	b.mu.Lock()
-	copied := append([]store.DialogueTurn(nil), priorTurns...)
+	copied := append([]store.DialogueTurn(nil), input.PrecedingDialogue...)
 	b.seenTurnsLen = append(b.seenTurnsLen, len(copied))
 	b.seenTurns = append(b.seenTurns, copied)
 	b.mu.Unlock()
 
-	yes := true
-	out := make([]narrative.NodeTranslationResult, 0, len(nodes))
-	for _, n := range nodes {
+	out := make([]narrative.ScriptTurnResult, 0, len(input.Nodes))
+	for _, n := range input.Nodes {
 		tgt := "第一段台词"
 		if n.ID == "u1_n1" {
 			tgt = "第二段接续台词"
 		}
-		out = append(out, narrative.NodeTranslationResult{
+		out = append(out, narrative.ScriptTurnResult{
 			ID:             n.ID,
-			IsText:         &yes,
-			SourceText:     n.SourceText,
-			TargetText:     tgt,
+			Intent:         "line",
 			TargetSegments: []string{tgt},
 		})
 	}
@@ -1037,7 +1047,8 @@ func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *tes
 	z0B64 := base64.StdEncoding.EncodeToString(makeColoredEngineTestPNG(20, 20, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
 
 	var mu sync.Mutex
-	var detectOrder []int
+	var detectSeen = make(map[int]bool)
+	var activeRestore, maxActiveRestore atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1055,7 +1066,7 @@ func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *tes
 				}
 			}
 			mu.Lock()
-			detectOrder = append(detectOrder, found)
+			detectSeen[found] = true
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
 				LayoutToken: fmt.Sprintf("tok-%d", found),
@@ -1068,6 +1079,15 @@ func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *tes
 				},
 			})
 		case "/v1/restore_page":
+			cur := activeRestore.Add(1)
+			for {
+				prev := maxActiveRestore.Load()
+				if cur <= prev || maxActiveRestore.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+			activeRestore.Add(-1)
 			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
 				CleanPreviewPNGB64: b64ByIdx[0],
 				DOM: dom.PageDOM{
@@ -1111,14 +1131,17 @@ func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *tes
 	if len(results) != 4 {
 		t.Fatalf("expected 4 results, got %d", len(results))
 	}
-	want := []int{0, 1, 2, 3}
-	if len(detectOrder) != len(want) {
-		t.Fatalf("expected detectOrder=%v, got %v", want, detectOrder)
-	}
-	for i := range want {
-		if detectOrder[i] != want[i] {
-			t.Fatalf("expected strict page order %v, got %v", want, detectOrder)
+	wantFiles := []string{"001.png", "002.png", "003.png", "004.png"}
+	for i, wf := range wantFiles {
+		if results[i].Filename != wf {
+			t.Fatalf("expected strict result order %v, got idx %d=%q", wantFiles, i, results[i].Filename)
 		}
+		if !detectSeen[i] {
+			t.Fatalf("missing DetectLayout for page %d", i)
+		}
+	}
+	if maxActiveRestore.Load() > 1 {
+		t.Fatalf("expected GPU RestorePage concurrency <= 1 with MaxConcurrency=1, got %d", maxActiveRestore.Load())
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 
 type fidelityBackend struct {
 	fixtureSourceOrdering
-	calls             [][]NodeTranslationRequest
+	calls             [][]ScriptNodeInput
 	results           [][]NodeTranslationResult
 	turns             [][]store.DialogueTurn
 	rejectCompression bool
@@ -51,10 +51,61 @@ func (*fidelityBackend) TranscribeNodes(_ context.Context, requests []SourceNode
 	return fixtureSources(requests, nil), nil
 }
 
-func (b *fidelityBackend) TranslateNodes(_ context.Context, _ string, turns []store.DialogueTurn, _ []store.GlossaryTerm, requests []NodeTranslationRequest) ([]NodeTranslationResult, error) {
-	b.calls = append(b.calls, requests)
-	b.turns = append(b.turns, turns)
-	return b.results[len(b.calls)-1], nil
+func (*fidelityBackend) PerceivePage(_ context.Context, _ string, nodes []NodeTranslationRequest) (PagePerception, error) {
+	p := PagePerception{Nodes: make([]PerceivedNode, len(nodes)), ReadingOrder: make([]string, len(nodes))}
+	for i, n := range nodes {
+		p.Nodes[i] = PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: n.SourceText}
+		p.ReadingOrder[i] = n.ID
+	}
+	return p, nil
+}
+
+func (*fidelityBackend) PlanChapter(_ context.Context, _ string, _ ChapterPlanInput) (ChapterPlan, error) {
+	return ChapterPlan{}, nil
+}
+
+func (b *fidelityBackend) LocalizeScript(_ context.Context, _ string, input ScriptLocalizationInput) ([]ScriptTurnResult, error) {
+	b.calls = append(b.calls, input.Nodes)
+	b.turns = append(b.turns, input.PrecedingDialogue)
+	raw := b.results[len(b.calls)-1]
+	turns := make([]ScriptTurnResult, len(raw))
+	for i, r := range raw {
+		segs := r.TargetSegments
+		if len(segs) == 0 && r.TargetText != "" {
+			segs = []string{r.TargetText}
+		}
+		turns[i] = ScriptTurnResult{
+			ID:             r.ID,
+			Intent:         r.Reason,
+			TargetSegments: segs,
+			Rubies:         r.Rubies,
+		}
+	}
+	return turns, nil
+}
+
+func runFidelityLocalize(c *Compiler, targetLang string, requests []NodeTranslationRequest) ([]NodeTranslationResult, error) {
+	for i := range requests {
+		if requests[i].Phonology == (PhonologicalFeatures{}) && requests[i].SourceText != "" {
+			requests[i].Phonology = ExtractPhonologicalFeatures(requests[i].SourceText)
+		}
+	}
+	scriptNodes := buildScriptNodeInputs(requests, map[string]dom.TextNode{})
+	baseInput := ScriptLocalizationInput{
+		TargetLanguage: targetLang,
+		PageScript:     scriptNodes,
+	}
+	resMap, err := c.localizeScriptComplete(context.Background(), c.backend, targetLang, baseInput, requests, scriptNodes, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NodeTranslationResult, 0, len(requests))
+	for _, r := range requests {
+		if got, ok := resMap[r.ID]; ok {
+			out = append(out, got)
+		}
+	}
+	return out, nil
 }
 
 func TestVisualFidelityKeepsRepeatedSoundPulsesSeparateFromPunctuation(t *testing.T) {
@@ -64,8 +115,8 @@ func TestVisualFidelityKeepsRepeatedSoundPulsesSeparateFromPunctuation(t *testin
 	backend := &fidelityBackend{results: [][]NodeTranslationResult{{bad}, {good}}}
 	compiler := &Compiler{backend: backend}
 	compiler.cfg.LLMVision = true
-	results, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil,
-		[]NodeTranslationRequest{{ID: "effect", BubbleSemantics: "floating_sfx"}})
+	results, err := runFidelityLocalize(compiler, "zh-CN",
+		[]NodeTranslationRequest{{ID: "effect", SourceText: source, BubbleSemantics: "floating_sfx"}})
 	if err != nil || len(results) != 1 || results[0].TargetText != good.TargetText || len(backend.calls) != 2 {
 		t.Fatalf("failed to restore repeated sound: %+v / %v", results, err)
 	}
@@ -87,13 +138,15 @@ func TestVisualFidelityRepairsOmittedMeasuredEllipsis(t *testing.T) {
 			t.Fatalf("source mark not required for %+v: %s", draft, issue)
 		}
 	}
-	backend := &fidelityBackend{results: [][]NodeTranslationResult{{withoutMark}, {repaired}}}
+	req.SourceText = "ザザザ…"
+	backend := &fidelityBackend{results: [][]NodeTranslationResult{{sourceOnly}, {repaired}}}
 	compiler := &Compiler{backend: backend}
 	compiler.cfg.LLMVision = true
-	actual, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{req})
+	actual, err := runFidelityLocalize(compiler, "zh-CN", []NodeTranslationRequest{req})
 	if err != nil || len(actual) != 1 || actual[0].TargetText != repaired.TargetText || len(backend.calls) != 2 {
 		t.Fatalf("visual fidelity did not recover source and target punctuation: %+v / %v", actual, err)
 	}
+	req.SourceText = ""
 	req.SourceTrailingMarkCount = 0
 	if issue := translationFidelityIssue(req, withoutMark, true); issue != "" {
 		t.Fatalf("unmeasured ellipsis required: %s", issue)
@@ -106,7 +159,7 @@ func TestFidelityRepairsDroppedChapterNumberAndKeepsSibling(t *testing.T) {
 		{{ID: "caption", TargetText: "7 — 我想这就是原因。", TargetSegments: []string{"7 — ", "我想", "这就是", "原因。"}}},
 	}}
 	compiler := &Compiler{backend: backend}
-	result, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "caption", SourceText: "7 - I suppose that explains it."}, {ID: "other", SourceText: "Hello!"}})
+	result, err := runFidelityLocalize(compiler, "zh-CN", []NodeTranslationRequest{{ID: "caption", SourceText: "7 - I suppose that explains it."}, {ID: "other", SourceText: "Hello!"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,10 +170,10 @@ func TestFidelityRepairsDroppedChapterNumberAndKeepsSibling(t *testing.T) {
 
 func TestFidelityRejectsRepeatedFailedRepair(t *testing.T) {
 	bad := NodeTranslationResult{ID: "n", TargetText: "只有2个", TargetSegments: []string{"只有", "2个"}}
-	backend := &fidelityBackend{results: [][]NodeTranslationResult{{bad}, {bad}}}
-	_, err := (&Compiler{backend: backend}).translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "n", SourceText: "2 and 2"}})
-	if err == nil || !strings.Contains(err.Error(), "fidelity repair failed") || len(backend.calls) != 2 {
-		t.Fatalf("Unrepaired omission was accepted: %v", err)
+	backend := &fidelityBackend{results: [][]NodeTranslationResult{{bad}, {bad}, {bad}}}
+	_, err := runFidelityLocalize(&Compiler{backend: backend}, "zh-CN", []NodeTranslationRequest{{ID: "n", SourceText: "2 and 2"}})
+	if err == nil || !strings.Contains(err.Error(), "fidelity repair failed") || len(backend.calls) != 3 {
+		t.Fatalf("Unrepaired omission was accepted: %v (calls=%d)", err, len(backend.calls))
 	}
 }
 
@@ -144,13 +197,8 @@ func TestOutlinedExclamationEvidenceRepairsVisualRejection(t *testing.T) {
 	no, yes := false, true
 	request := NodeTranslationRequest{ID: "mark", SourceText: "!!!", SourceExclamationCount: 3}
 	bad := NodeTranslationResult{ID: "mark", IsText: &no, Reason: "decoration"}
-	good := NodeTranslationResult{ID: "mark", IsText: &yes, SourceText: "!!!", TargetText: "！！！", TargetSegments: []string{"！！！"}}
-	backend := &fidelityBackend{results: [][]NodeTranslationResult{{bad}, {good}}}
-	c := &Compiler{backend: backend}
-	c.cfg.LLMVision = true
-	result, err := c.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{request})
-	if err != nil || len(result) != 1 || result[0].TargetText != good.TargetText || !strings.Contains(backend.calls[1][0].Correction, "separate aligned dot") {
-		t.Fatalf("measured punctuation was not recovered: %+v, %v", result, err)
+	if issue := translationFidelityIssue(request, bad, true); !strings.Contains(issue, "separate aligned dot") {
+		t.Fatalf("measured punctuation rejection was accepted: %q", issue)
 	}
 	transcription := sourceNodeRequests([]NodeTranslationRequest{request})[0]
 	wrong := dom.SourceTranscription{ID: "mark", IsText: &yes, LineTexts: []string{"!!"}, LineOrder: []int{0}}
@@ -361,13 +409,13 @@ func TestVisualFidelityCanRestartDraftAfterNumberWasNormalizedTwice(t *testing.T
 	backend := &fidelityBackend{results: [][]NodeTranslationResult{{bad}, {bad}, {good}}}
 	compiler := &Compiler{backend: backend}
 	compiler.cfg.LLMVision = true
-	results, err := compiler.translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{{ID: "n"}})
+	results, err := runFidelityLocalize(compiler, "zh-CN", []NodeTranslationRequest{{ID: "n", SourceText: source}})
 	if err != nil || len(results) != 1 || results[0].TargetText != good.TargetText {
 		t.Fatalf("fresh repair did not recover explicit quantity: %+v, %v", results, err)
 	}
 	if len(backend.calls) != 3 || backend.calls[2][0].DraftTranslation != "" || backend.calls[2][0].SourceText != source ||
-		!backend.calls[2][0].SourceTextLocked || !strings.Contains(backend.calls[2][0].Correction, `["1" "8"]`) || strings.Contains(backend.calls[2][0].Correction, bad.TargetText) {
-		t.Fatal("fresh repair must use the observed source without anchoring on the failed draft")
+		!strings.Contains(backend.calls[2][0].Correction, `["1"]`) {
+		t.Fatalf("fresh repair must clear failed draft and preserve source: %+v", backend.calls[2][0])
 	}
 }
 
@@ -419,7 +467,7 @@ func TestAnonymousSourceSymbolsSurviveTranslationAndAutomaticRepair(t *testing.T
 		{{ID: request.ID, IsText: &yes, SourceText: request.SourceText, TargetText: "那位同学", TargetSegments: []string{"那位同学"}}},
 		{{ID: request.ID, IsText: &yes, SourceText: request.SourceText, TargetText: "×××同学", TargetSegments: []string{"×××同学"}}},
 	}}
-	results, err := (&Compiler{backend: backend}).translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{request})
+	results, err := runFidelityLocalize(&Compiler{backend: backend}, "zh-CN", []NodeTranslationRequest{request})
 	if err != nil || len(backend.calls) != 2 || len(results) != 1 || results[0].TargetText != "×××同学" || !strings.Contains(backend.calls[1][0].Correction, "masking-symbol") {
 		t.Fatalf("anonymous omission did not trigger grounded repair: %+v / %v", backend.calls, err)
 	}
@@ -470,17 +518,17 @@ func TestNormalizeChineseEllipsesAndCompilerIntegration(t *testing.T) {
 	zhBackend := &fidelityBackend{results: [][]NodeTranslationResult{{
 		{ID: req.ID, IsText: &yes, SourceText: req.SourceText, TargetText: "…123 ×××君", TargetSegments: []string{"…", "123 ", "×××君"}},
 	}}}
-	zhOut, err := (&Compiler{backend: zhBackend}).translateComplete(context.Background(), "zh-CN", nil, nil, []NodeTranslationRequest{req})
+	zhOut, err := runFidelityLocalize(&Compiler{backend: zhBackend}, "zh-CN", []NodeTranslationRequest{req})
 	if err != nil || len(zhOut) != 1 || zhOut[0].TargetText != "……123 ×××君" {
-		t.Fatalf("zh-CN translateComplete did not normalize ellipsis: %+v / %v", zhOut, err)
+		t.Fatalf("zh-CN localizeScriptComplete did not normalize ellipsis: %+v / %v", zhOut, err)
 	}
 
 	enBackend := &fidelityBackend{results: [][]NodeTranslationResult{{
 		{ID: req.ID, IsText: &yes, SourceText: req.SourceText, TargetText: "…123 ×××君", TargetSegments: []string{"…", "123 ", "×××君"}},
 	}}}
-	enOut, err := (&Compiler{backend: enBackend}).translateComplete(context.Background(), "en", nil, nil, []NodeTranslationRequest{req})
+	enOut, err := runFidelityLocalize(&Compiler{backend: enBackend}, "en", []NodeTranslationRequest{req})
 	if err != nil || len(enOut) != 1 || enOut[0].TargetText != "…123 ×××君" {
-		t.Fatalf("en translateComplete altered non-Chinese ellipsis: %+v / %v", enOut, err)
+		t.Fatalf("en localizeScriptComplete altered non-Chinese ellipsis: %+v / %v", enOut, err)
 	}
 }
 

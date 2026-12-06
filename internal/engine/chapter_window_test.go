@@ -38,10 +38,6 @@ func (*chapterWindowMockBackend) OrderSourceLines(_ context.Context, r narrative
 	return narrative.SourceLineOrder{ID: r.ID}, nil
 }
 
-func (*chapterWindowMockBackend) TranslateNodes(_ context.Context, _ string, _ []store.DialogueTurn, _ []store.GlossaryTerm, _ []narrative.NodeTranslationRequest) ([]narrative.NodeTranslationResult, error) {
-	return nil, nil
-}
-
 func (b *chapterWindowMockBackend) PerceivePage(_ context.Context, _ string, nodes []narrative.NodeTranslationRequest) (narrative.PagePerception, error) {
 	b.mu.Lock()
 	b.perceiveCalls++

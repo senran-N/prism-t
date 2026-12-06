@@ -729,6 +729,31 @@ type CompressionCandidate struct {
 	Candidate string `json:"shorter_translation"`
 }
 
+func bindNames(requests []NodeTranslationRequest, names []dom.NameBinding) {
+	for i := range requests {
+		r := &requests[i]
+		r.Names = nil
+		r.Referents = nil
+		for _, n := range names {
+			local := dom.NameBinding{Source: n.Source, Target: n.Target, Kind: n.Kind}
+			if slices.Contains(n.Nodes, r.ID) {
+				r.Names = append(r.Names, local)
+			} else if slices.Contains(n.References, r.ID) {
+				r.Referents = append(r.Referents, local)
+			}
+		}
+	}
+}
+
+func nameIssue(req NodeTranslationRequest, target string) string {
+	for _, n := range req.Names {
+		if !dom.ContainsName(target, n.Target) {
+			return fmt.Sprintf("The source explicitly names %q. Use the full established spelling %q in this speaker's translated line; retain the title, surrounding meaning and literal quantities.", n.Source, n.Target)
+		}
+	}
+	return ""
+}
+
 func (b *OpenAICompatibleBackend) ReviewCompression(ctx context.Context, lang string, candidates []CompressionCandidate) (map[string]bool, error) {
 	ids := make([]string, 0, len(candidates))
 	properties := make(map[string]any, len(candidates))

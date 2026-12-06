@@ -13,7 +13,7 @@ import (
 
 type interruptedBackend struct {
 	fixtureSourceOrdering
-	calls  [][]NodeTranslationRequest
+	calls  [][]ScriptNodeInput
 	failOn int
 }
 
@@ -21,15 +21,40 @@ func (*interruptedBackend) TranscribeNodes(_ context.Context, requests []SourceN
 	return fixtureSources(requests, map[string]string{"a": "first", "b": "second"}), nil
 }
 
-func (b *interruptedBackend) TranslateNodes(_ context.Context, _ string, _ []store.DialogueTurn, _ []store.GlossaryTerm, nodes []NodeTranslationRequest) ([]NodeTranslationResult, error) {
-	b.calls = append(b.calls, nodes)
+func (*interruptedBackend) PerceivePage(_ context.Context, _ string, nodes []NodeTranslationRequest) (PagePerception, error) {
+	out := make([]PerceivedNode, len(nodes))
+	order := make([]string, len(nodes))
+	for i, n := range nodes {
+		order[i] = n.ID
+		src := n.SourceText
+		if src == "" {
+			if n.ID == "a" {
+				src = "first"
+			} else {
+				src = "second"
+			}
+		}
+		out[i] = PerceivedNode{ID: n.ID, IsText: true, Role: "dialogue", SourceText: src}
+	}
+	return PagePerception{Nodes: out, ReadingOrder: order}, nil
+}
+
+func (*interruptedBackend) PlanChapter(_ context.Context, _ string, _ ChapterPlanInput) (ChapterPlan, error) {
+	return ChapterPlan{}, nil
+}
+
+func (b *interruptedBackend) LocalizeScript(_ context.Context, _ string, input ScriptLocalizationInput) ([]ScriptTurnResult, error) {
+	b.calls = append(b.calls, input.Nodes)
 	if b.failOn == len(b.calls) {
 		return nil, errors.New("upstream interrupted")
 	}
-	results := make([]NodeTranslationResult, len(nodes))
-	for i, n := range nodes {
-		isText := true
-		results[i] = NodeTranslationResult{ID: n.ID, IsText: &isText, SourceText: n.SourceText, TargetText: "实际测试响应", TargetSegments: []string{"实际", "测试", "响应"}}
+	results := make([]ScriptTurnResult, len(input.Nodes))
+	for i, n := range input.Nodes {
+		label := "甲"
+		if n.ID != "a" {
+			label = "乙"
+		}
+		results[i] = ScriptTurnResult{ID: n.ID, Intent: "ok", TargetSegments: []string{"实际", label, "响应"}}
 	}
 	return results, nil
 }
