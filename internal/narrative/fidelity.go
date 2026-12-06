@@ -294,6 +294,87 @@ func captionBodyStartsAfterOrdinal(readings []dom.SourceReading, body string) bo
 }
 
 func translationFidelityIssue(request NodeTranslationRequest, result NodeTranslationResult, vision bool) string {
+	return translationFidelityIssueForLang(request, result, vision, "")
+}
+
+func isStandaloneSpokenDigit(source string, start, end int) bool {
+	if end-start != 1 {
+		return false
+	}
+	ch := source[start]
+	if ch < '1' || ch > '9' {
+		return false
+	}
+	// Protect structured prefixes/codes/times/dates/ratios like "7 - ", "16:45", "16/4", "1.5"
+	if start > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(source[:start])
+		if prev == ':' || prev == '/' || prev == '-' || prev == '.' || prev == '#' || prev == '№' {
+			return false
+		}
+	}
+	if end < len(source) {
+		next, _ := utf8.DecodeRuneInString(source[end:])
+		if next == ':' || next == '/' || next == '-' || next == '.' || next == '%' {
+			return false
+		}
+		// Chapter/panel ordinal heading like "7 - Title" or "7 — Title"
+		rest := strings.TrimLeftFunc(source[end:], unicode.IsSpace)
+		if start == 0 && (strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, "—") || strings.HasPrefix(rest, "–")) {
+			return false
+		}
+	}
+	return true
+}
+
+func chineseNumeralMatches(digit string, target string) int {
+	var runes []rune
+	switch digit {
+	case "1":
+		runes = []rune{'一', '壹'}
+	case "2":
+		runes = []rune{'二', '两', '兩', '贰'}
+	case "3":
+		runes = []rune{'三', '叁'}
+	case "4":
+		runes = []rune{'四', '肆'}
+	case "5":
+		runes = []rune{'五', '伍'}
+	case "6":
+		runes = []rune{'六', '陆'}
+	case "7":
+		runes = []rune{'七', '柒'}
+	case "8":
+		runes = []rune{'八', '捌'}
+	case "9":
+		runes = []rune{'九', '玖'}
+	default:
+		return 0
+	}
+	count := 0
+	for _, r := range target {
+		for _, want := range runes {
+			if r == want {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+func containsUntranslatedKana(targetLang, targetText string) bool {
+	if !isChineseTargetLang(targetLang) {
+		return false
+	}
+	for _, r := range targetText {
+		if unicode.In(r, unicode.Hiragana, unicode.Katakana) {
+			return true
+		}
+	}
+	return false
+}
+
+func translationFidelityIssueForLang(request NodeTranslationRequest, result NodeTranslationResult, vision bool, targetLang string) string {
 	if count := request.SourceExclamationCount; count > 0 {
 		source := request.SourceText
 		if vision && !request.SourceTextLocked && result.SourceText != "" {
@@ -346,13 +427,23 @@ func translationFidelityIssue(request NodeTranslationRequest, result NodeTransla
 			return fmt.Sprintf("the repeated sound has %d separate trailing dots measured on its own printed track; transcribe the trailing ellipsis with that exact dot count in source_text (one … denotes three dots), and use the target language's customary ellipsis. Keep the audible beats as well; source=%q, draft=%q", request.SourceTrailingMarkCount, source, result.TargetText)
 		}
 	}
+	if containsUntranslatedKana(targetLang, result.TargetText) {
+		return fmt.Sprintf("Chinese translation must not leave untranslated Japanese kana in target_segments; source=%q, draft=%q", source, result.TargetText)
+	}
+	allowChineseSpokenNumerals := isChineseTargetLang(targetLang)
 	for _, evidence := range []struct {
 		pattern *regexp.Regexp
 		label   string
-	}{{writtenDigits, "written digit runs"}, {anonymousMarks, "anonymous masking-symbol runs"}} {
+		digits  bool
+	}{{writtenDigits, "written digit runs", true}, {anonymousMarks, "anonymous masking-symbol runs", false}} {
 		balance := make(map[string]int)
-		for _, token := range evidence.pattern.FindAllString(source, -1) {
+		spokenEligible := make(map[string]int)
+		for _, loc := range evidence.pattern.FindAllStringIndex(source, -1) {
+			token := source[loc[0]:loc[1]]
 			balance[token]++
+			if evidence.digits && allowChineseSpokenNumerals && isStandaloneSpokenDigit(source, loc[0], loc[1]) {
+				spokenEligible[token]++
+			}
 		}
 		for _, token := range evidence.pattern.FindAllString(result.TargetText, -1) {
 			balance[token]--
@@ -360,6 +451,12 @@ func translationFidelityIssue(request NodeTranslationRequest, result NodeTransla
 		var missing, extra []string
 		for token, count := range balance {
 			if count > 0 {
+				if evidence.digits && allowChineseSpokenNumerals && spokenEligible[token] >= count {
+					extraChinese := chineseNumeralMatches(token, result.TargetText) - chineseNumeralMatches(token, source)
+					if extraChinese >= count {
+						continue
+					}
+				}
 				for i := 0; i < count; i++ {
 					missing = append(missing, token)
 				}
@@ -372,7 +469,7 @@ func translationFidelityIssue(request NodeTranslationRequest, result NodeTransla
 		if len(missing) > 0 || len(extra) > 0 {
 			sort.Strings(missing)
 			sort.Strings(extra)
-			return fmt.Sprintf("%s must match the source exactly, including repetitions (missing=%q, extra=%q; keep source digits and symbols verbatim rather than spelling numbers out in words); source=%q, draft=%q", evidence.label, missing, extra, source, result.TargetText)
+			return fmt.Sprintf("%s must match the source exactly, including repetitions (missing=%q, extra=%q; keep source digits and symbols verbatim rather than dropping or altering quantities); source=%q, draft=%q", evidence.label, missing, extra, source, result.TargetText)
 		}
 	}
 	return ""

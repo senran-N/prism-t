@@ -60,73 +60,69 @@ func TestStackedCaptionWithOnlyOneShortTargetRowGetsReviewed(t *testing.T) {
 }
 
 func TestTargetedMicroVerificationRejectsFalsePositiveAndFixesBrackets(t *testing.T) {
-	type capturedCall struct {
-		systemPrompt    string
-		reasoningEffort string
-		nodeIDs         []string
-		hasQuads        bool
-		hasDraft        bool
-	}
-	var calls []capturedCall
-
+	var stageSchemas []string
+	var stage3RepairBadges []int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ReasoningEffort string `json:"reasoning_effort"`
-			Messages        []struct {
+			Format          struct {
+				Schema struct{ Name string } `json:"json_schema"`
+			} `json:"response_format"`
+			Messages []struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatalf("decode LLM request: %v", err)
-		}
-		var sysPrompt string
-		_ = json.Unmarshal(req.Messages[0].Content, &sysPrompt)
-
-		var parts []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal(req.Messages[1].Content, &parts); err != nil {
-			t.Fatalf("unmarshal multipart user content: %v", err)
-		}
-		var payload struct {
-			Nodes []NodeTranslationRequest `json:"nodes"`
-		}
-		if err := json.Unmarshal([]byte(parts[0].Text), &payload); err != nil {
-			t.Fatalf("unmarshal userJSON: %v", err)
-		}
-		var ids []string
-		hasQuads := false
-		hasDraft := false
-		for _, n := range payload.Nodes {
-			ids = append(ids, n.ID)
-			if len(n.SourceQuadrilaterals) > 0 {
-				hasQuads = true
-			}
-			if n.DraftTranslation != "" {
-				hasDraft = true
-			}
-		}
-		calls = append(calls, capturedCall{
-			systemPrompt:    sysPrompt,
-			reasoningEffort: req.ReasoningEffort,
-			nodeIDs:         ids,
-			hasQuads:        hasQuads,
-			hasDraft:        hasDraft,
-		})
-
-		if len(calls) == 1 {
-			writeChatStream(w, `{"translations":{
-				"node_good":{"id":"node_good","is_text":true,"source_text":"こんにちは","target_segments":["你好！"],"reason":"","rubies":[]},
-				"node_fp":{"id":"node_fp","is_text":true,"source_text":"希","target_segments":["希"],"reason":"","rubies":[]},
-				"node_unbal":{"id":"node_unbal","is_text":true,"source_text":"（これはまずい）","target_segments":["（这可不妙"],"reason":"","rubies":[]}
-			}}`)
+			t.Errorf("decode LLM request: %v", err)
 			return
 		}
-		writeChatStream(w, `{"translations":{
-			"node_fp":{"id":"node_fp","is_text":false,"source_text":"","target_segments":[],"reason":"Uniform collar fold, no writing","rubies":[]},
-			"node_unbal":{"id":"node_unbal","is_text":true,"source_text":"（これはまずい）","target_segments":["（这可不妙）"],"reason":"","rubies":[]}
-		}}`)
+		if req.ReasoningEffort != "none" {
+			t.Errorf("expected configured reasoning_effort=none, got %q", req.ReasoningEffort)
+		}
+		name := req.Format.Schema.Name
+		stageSchemas = append(stageSchemas, name)
+		switch name {
+		case "comic_page_perception":
+			writeChatStream(w, `{"nodes":[
+				{"id":"node_good","is_text":true,"role":"dialogue","source_text":"こんにちは","speaker":"角色A","scene_cue":"打招呼","reason":""},
+				{"id":"node_fp","is_text":false,"role":"non_text","source_text":"","speaker":"","scene_cue":"","reason":"Uniform collar fold, no writing"},
+				{"id":"node_unbal","is_text":true,"role":"thought","source_text":"（これはまずい）","speaker":"角色A","scene_cue":"心中暗惊","reason":""}
+			],"reading_order":["node_good","node_fp","node_unbal"]}`)
+		case "comic_chapter_director_plan":
+			writeChatStream(w, `{"characters":[],"relations":[],"glossary":[],"chapter_summary":"角色打招呼并暗觉不妙。"}`)
+		case "comic_page_script_localization":
+			var textBody string
+			var parts []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(req.Messages[1].Content, &parts) == nil && len(parts) > 0 {
+				textBody = parts[0].Text
+			} else {
+				_ = json.Unmarshal(req.Messages[1].Content, &textBody)
+			}
+			var payload struct {
+				Nodes []struct {
+					Badge int `json:"badge"`
+				} `json:"nodes"`
+			}
+			_ = json.Unmarshal([]byte(textBody), &payload)
+			if len(payload.Nodes) == 2 {
+				writeChatStream(w, `{"turns":[
+					{"badge":1,"intent":"友好问候","target_segments":["你好！"],"rubies":[]},
+					{"badge":2,"intent":"内心暗惊","target_segments":["（这可不妙"],"rubies":[]}
+				]}`)
+				return
+			}
+			for _, n := range payload.Nodes {
+				stage3RepairBadges = append(stage3RepairBadges, n.Badge)
+			}
+			writeChatStream(w, `{"turns":[
+				{"badge":2,"intent":"补全闭合括号","target_segments":["（这可不妙）"],"rubies":[]}
+			]}`)
+		default:
+			t.Errorf("unexpected schema %q", name)
+		}
 	}))
 	defer server.Close()
 
@@ -190,34 +186,11 @@ func TestTargetedMicroVerificationRejectsFalsePositiveAndFixesBrackets(t *testin
 		t.Fatalf("CompilePageTranslations: %v", err)
 	}
 
-	if len(calls) != 2 {
-		t.Fatalf("expected 2 LLM calls (single-pass + targeted micro-verify), got %d", len(calls))
+	if len(stage3RepairBadges) != 1 || stage3RepairBadges[0] != 2 {
+		t.Fatalf("expected single-node bracket repair on badge 2 (node_unbal), got %v (schemas=%v)", stage3RepairBadges, stageSchemas)
 	}
-	// Call 1 assertions: mode-aware compact prompt, lean userJSON, reasoning_effort="none".
-	c1 := calls[0]
-	if c1.reasoningEffort != "none" || c1.hasQuads || c1.hasDraft || len(c1.nodeIDs) != 3 {
-		t.Fatalf("unexpected call 1 metadata: %+v", c1)
-	}
-	if strings.Contains(c1.systemPrompt, "source_text_locked:true") ||
-		strings.Contains(c1.systemPrompt, "draft_translation") ||
-		strings.Contains(c1.systemPrompt, "ruby_pairs") {
-		t.Fatalf("single-pass system prompt included unused mode rules")
-	}
-	if !strings.Contains(c1.systemPrompt, "clothing folds") {
-		t.Fatalf("expected strengthened false-positive rejection warning in vision system prompt")
-	}
-
-	// Call 2 assertions: ONLY suspicious nodes, preserves configured reasoning_effort="none", draft & complete page draft populated.
-	c2 := calls[1]
-	if c2.reasoningEffort != "none" || !c2.hasDraft || len(c2.nodeIDs) != 2 || c2.nodeIDs[0] != "node_fp" || c2.nodeIDs[1] != "node_unbal" {
-		t.Fatalf("unexpected micro-verify call 2 metadata: %+v", c2)
-	}
-	if !strings.Contains(c2.systemPrompt, "Complete page draft") {
-		t.Fatalf("expected Complete page draft context in micro-verify system prompt")
-	}
-
 	if len(page.RejectedRegions) != 1 || page.RejectedRegions[0].ID != "node_fp" {
-		t.Fatalf("expected node_fp rejected, got %+v", page.RejectedRegions)
+		t.Fatalf("expected node_fp rejected in Stage 1, got %+v", page.RejectedRegions)
 	}
 	if len(page.Nodes) != 2 || page.Nodes[0].ID != "node_good" || page.Nodes[1].ID != "node_unbal" {
 		t.Fatalf("unexpected surviving nodes: %+v", page.Nodes)
@@ -228,14 +201,31 @@ func TestTargetedMicroVerificationRejectsFalsePositiveAndFixesBrackets(t *testin
 }
 
 func TestTargetedMicroVerificationSkippedOnCleanPageAndCrossNodeSplit(t *testing.T) {
-	httpCalls := 0
+	var scriptCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		httpCalls++
-		writeChatStream(w, `{"translations":{
-			"sfx_ok":{"id":"sfx_ok","is_text":true,"source_text":"バッ","target_segments":["刷！"],"reason":"","rubies":[]},
-			"split_open":{"id":"split_open","is_text":true,"source_text":"（まさか","target_segments":["（难道说"],"reason":"","rubies":[]},
-			"split_close":{"id":"split_close","is_text":true,"source_text":"本当なのか）","target_segments":["是真的吗）"],"reason":"","rubies":[]}
-		}}`)
+		var req struct {
+			Format struct {
+				Schema struct{ Name string } `json:"json_schema"`
+			} `json:"response_format"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Format.Schema.Name {
+		case "comic_page_perception":
+			writeChatStream(w, `{"nodes":[
+				{"id":"sfx_ok","is_text":true,"role":"sfx","source_text":"バッ","speaker":"","scene_cue":"迅速闪动","reason":""},
+				{"id":"split_open","is_text":true,"role":"thought","source_text":"（まさか","speaker":"主角","scene_cue":"","reason":""},
+				{"id":"split_close","is_text":true,"role":"thought","source_text":"本当なのか）","speaker":"主角","scene_cue":"","reason":""}
+			],"reading_order":["sfx_ok","split_open","split_close"]}`)
+		case "comic_chapter_director_plan":
+			writeChatStream(w, `{"characters":[],"relations":[],"glossary":[],"chapter_summary":"主角心生怀疑。"}`)
+		case "comic_page_script_localization":
+			scriptCalls++
+			writeChatStream(w, `{"turns":[
+				{"badge":1,"intent":"疾风闪动声","target_segments":["刷！"],"rubies":[]},
+				{"badge":2,"intent":"内心怀疑起句","target_segments":["（难道说"],"rubies":[]},
+				{"badge":3,"intent":"内心怀疑结句","target_segments":["是真的吗）"],"rubies":[]}
+			]}`)
+		}
 	}))
 	defer server.Close()
 
@@ -291,8 +281,8 @@ func TestTargetedMicroVerificationSkippedOnCleanPageAndCrossNodeSplit(t *testing
 	if err := NewCompiler(cfg).CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, makeBlankVisionTestPNG(320, 200)); err != nil {
 		t.Fatalf("CompilePageTranslations: %v", err)
 	}
-	if httpCalls != 1 {
-		t.Fatalf("expected 0 extra micro-verification calls on clean/cross-split page, got %d total calls", httpCalls)
+	if scriptCalls != 1 {
+		t.Fatalf("expected exactly 1 Stage-3 script call on balanced cross-node split, got %d", scriptCalls)
 	}
 }
 
@@ -314,43 +304,60 @@ func TestShortNarrationWithDisagreeingRecognizersGetsContextReview(t *testing.T)
 }
 
 func TestTargetedMicroVerificationTriggersWhenCrossNodeSplitDropsClosingBracket(t *testing.T) {
-	var callIDs [][]string
+	var scriptCallBadges [][]int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			Format struct {
+				Schema struct{ Name string } `json:"json_schema"`
+			} `json:"response_format"`
 			Messages []struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatal(err)
-		}
-		var parts []struct {
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal(req.Messages[1].Content, &parts); err != nil {
-			t.Fatal(err)
-		}
-		var payload struct {
-			Nodes []NodeTranslationRequest `json:"nodes"`
-		}
-		if err := json.Unmarshal([]byte(parts[0].Text), &payload); err != nil {
-			t.Fatal(err)
-		}
-		var ids []string
-		for _, n := range payload.Nodes {
-			ids = append(ids, n.ID)
-		}
-		callIDs = append(callIDs, ids)
-		if len(callIDs) == 1 {
-			writeChatStream(w, `{"translations":{
-				"split_open":{"id":"split_open","is_text":true,"source_text":"（まさか","target_segments":["（难道"],"reason":"","rubies":[]},
-				"split_close":{"id":"split_close","is_text":true,"source_text":"本当なのか）","target_segments":["是真的吗"],"reason":"","rubies":[]}
-			}}`)
+			t.Error(err)
 			return
 		}
-		writeChatStream(w, `{"translations":{
-			"split_open":{"id":"split_open","is_text":true,"source_text":"（まさか","target_segments":["（难道）"],"reason":"","rubies":[]}
-		}}`)
+		switch req.Format.Schema.Name {
+		case "comic_page_perception":
+			writeChatStream(w, `{"nodes":[
+				{"id":"split_open","is_text":true,"role":"thought","source_text":"（まさか","speaker":"主角","scene_cue":"","reason":""},
+				{"id":"split_close","is_text":true,"role":"thought","source_text":"本当なのか）","speaker":"主角","scene_cue":"","reason":""}
+			],"reading_order":["split_open","split_close"]}`)
+		case "comic_chapter_director_plan":
+			writeChatStream(w, `{"characters":[],"relations":[],"glossary":[],"chapter_summary":""}`)
+		case "comic_page_script_localization":
+			var textBody string
+			var parts []struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(req.Messages[1].Content, &parts) == nil && len(parts) > 0 {
+				textBody = parts[0].Text
+			} else {
+				_ = json.Unmarshal(req.Messages[1].Content, &textBody)
+			}
+			var payload struct {
+				Nodes []struct {
+					Badge int `json:"badge"`
+				} `json:"nodes"`
+			}
+			_ = json.Unmarshal([]byte(textBody), &payload)
+			var badges []int
+			for _, n := range payload.Nodes {
+				badges = append(badges, n.Badge)
+			}
+			scriptCallBadges = append(scriptCallBadges, badges)
+			if len(scriptCallBadges) == 1 {
+				writeChatStream(w, `{"turns":[
+					{"badge":1,"intent":"起句","target_segments":["（难道"],"rubies":[]},
+					{"badge":2,"intent":"漏了闭括号","target_segments":["是真的吗"],"rubies":[]}
+				]}`)
+				return
+			}
+			writeChatStream(w, `{"turns":[
+				{"badge":1,"intent":"修正括号配对","target_segments":["（难道）"],"rubies":[]}
+			]}`)
+		}
 	}))
 	defer server.Close()
 
@@ -383,7 +390,7 @@ func TestTargetedMicroVerificationTriggersWhenCrossNodeSplitDropsClosingBracket(
 	if err := NewCompiler(cfg).CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, makeBlankVisionTestPNG(260, 140)); err != nil {
 		t.Fatalf("CompilePageTranslations: %v", err)
 	}
-	if len(callIDs) != 2 || len(callIDs[1]) != 1 || callIDs[1][0] != "split_open" {
-		t.Fatalf("expected micro-verification triggered on unmatched split_open, got calls=%v", callIDs)
+	if len(scriptCallBadges) != 2 || len(scriptCallBadges[1]) != 1 || scriptCallBadges[1][0] != 1 {
+		t.Fatalf("expected single-node bracket repair on unmatched badge 1 (split_open), got calls=%v", scriptCallBadges)
 	}
 }

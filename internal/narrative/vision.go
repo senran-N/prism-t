@@ -20,9 +20,9 @@ import (
 )
 
 const (
-	sceneOverviewMaxDim         = 960
-	sceneOverviewJPEGQuality    = 76
-	nodeCropSheetJPEGQuality    = 88
+	sceneOverviewMaxDim         = 1440
+	sceneOverviewJPEGQuality    = 85
+	nodeCropSheetJPEGQuality    = 90
 	nodeCropContextPaddingPx    = 4
 	nodeCropSheetCellGapPx      = 6
 	nodeCropOversizeBoxPx       = 420

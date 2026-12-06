@@ -454,3 +454,43 @@ def test_ensure_node_patches_for_render_dark_panel_polarity_and_no_unpack_crash(
     assert node.patches.clean_z0_png_b64 != ""
     assert node.patches.stroke_alpha_png_b64 != ""
     assert min(node.style.fg_color_rgba[:3]) >= 200
+
+
+def test_node_ids_follow_reading_order() -> None:
+    from prism_t_engine.codec import encode_png_b64
+    from prism_t_engine.pipeline import _compute_layout_state
+    from prism_t_engine.schemas import AnalyzeRequest
+
+    raw_rgb = np.full((300, 240, 3), 255, dtype=np.uint8)
+    # Draw two distinct speech bubbles: bottom-left (supplied first) and top-right (supplied second)
+    cv2.ellipse(raw_rgb, (70, 230), (45, 35), 0, 0, 360, (0, 0, 0), 2)
+    cv2.ellipse(raw_rgb, (170, 70), (45, 35), 0, 0, 360, (0, 0, 0), 2)
+    cv2.putText(raw_rgb, "B", (60, 238), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+    cv2.putText(raw_rgb, "A", (160, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+
+    pre_regions = [
+        {
+            "bbox": [45, 210, 50, 40],
+            "polygon": [[45, 210], [95, 210], [95, 250], [45, 250]],
+            "orientation": "vertical",
+            "source_text": "後句",
+            "ocr_entropy": 0.0,
+            "spine_points": [],
+            "ruby_pairs": [],
+        },
+        {
+            "bbox": [145, 50, 50, 40],
+            "polygon": [[145, 50], [195, 50], [195, 90], [145, 90]],
+            "orientation": "vertical",
+            "source_text": "前句",
+            "ocr_entropy": 0.0,
+            "spine_points": [],
+            "ruby_pairs": [],
+        },
+    ]
+    req = AnalyzeRequest(image_png_b64=encode_png_b64(raw_rgb), format_profile="manga_rtl", recognize_text=True)
+    layout_dom, _ = _compute_layout_state(req, pre_detected_regions=pre_regions)
+    assert [(n.id, n.reading_order, n.source_text) for n in layout_dom.nodes] == [
+        ("node_001", 0, "前句"),
+        ("node_002", 1, "後句"),
+    ]

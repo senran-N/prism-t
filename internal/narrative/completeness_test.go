@@ -92,47 +92,38 @@ func TestDisputedEnclosedWritingIsReadFromOriginalAndTranslatedWithLockedSource(
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := 0
+	var schemas []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
+			Format struct {
+				Schema struct{ Name string } `json:"json_schema"`
+			} `json:"response_format"`
 			Messages []struct{ Content json.RawMessage }
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 			return
 		}
-		calls++
-		system, content := request.Messages[0].Content, request.Messages[1].Content
-		switch calls {
-		case 1:
-			writeChatStream(w, `{"translations":{"sound":{"id":"sound","is_text":false,"source_text":"","target_segments":[],"reason":"a tool","rubies":[]},"art":{"id":"art","is_text":true,"source_text":"旧字","target_segments":["旧字"],"reason":"","rubies":[]}}}`)
-		case 2:
-			writeChatStream(w, `{"translations":{"sound":{"id":"sound","is_text":false,"source_text":"","target_segments":[],"reason":"a tool","rubies":[]},"art":{"id":"art","is_text":false,"source_text":"","target_segments":[],"reason":"a buckle","rubies":[]}}}`)
-		case 3:
-			if !bytes.Contains(system, []byte("enclosure")) || !bytes.Contains(content, []byte("data:image/png;base64,")) ||
-				!bytes.Contains(content, []byte("[2,3,14,17]")) || bytes.Contains(content, []byte("source_lines")) ||
-				bytes.Contains(content, []byte("ニ")) || bytes.Contains(content, []byte("a tool")) {
-				t.Error("source reconciliation did not use the complete, independent native crop")
+		name := request.Format.Schema.Name
+		schemas = append(schemas, name)
+		switch name {
+		case "comic_page_perception":
+			writeChatStream(w, `{"nodes":[
+				{"id":"sound","is_text":true,"role":"sfx","source_text":"コツ","speaker":"","scene_cue":"敲击硬物","reason":""},
+				{"id":"art","is_text":false,"role":"non_text","source_text":"","speaker":"","scene_cue":"","reason":"fastener without lettering"}
+			],"reading_order":["sound","art"]}`)
+		case "comic_page_script_localization":
+			if !bytes.Contains(request.Messages[1].Content, []byte("コツ")) {
+				t.Error("Stage 3 did not receive perceived source text")
 			}
-			writeChatStream(w, `{"sources":{"sound":{"id":"sound","is_text":true,"line_texts":["コツ"],"line_order":[0],"reason":""},"art":{"id":"art","is_text":false,"line_texts":[""],"line_order":[0],"reason":"fastener without lettering"}}}`)
-		case 4:
-			if !bytes.Contains(content, []byte("コツ")) || !bytes.Contains(content, []byte(`source_text_locked\":true`)) ||
-				bytes.Contains(content, []byte("data:image/")) || bytes.Contains(content, []byte("ニ")) {
-				t.Error("translation did not receive the locked new transcription")
-			}
-			writeChatStream(w, `{"translations":{"sound":{"id":"sound","is_text":true,"source_text":"コツ","target_segments":["嗒"],"reason":"","rubies":[]}}}`)
-		case 5:
-			if !bytes.Contains(content, []byte("コツ")) || bytes.Contains(content, []byte("嗒")) || bytes.Contains(content, []byte("data:image/")) {
-				t.Error("name identification must use the reconciled original writing")
-			}
-			writeChatStream(w, `{"names":[]}`)
+			writeChatStream(w, `{"turns":[{"badge":1,"intent":"轻敲声","target_segments":["嗒"],"rubies":[]}]}`)
 		default:
-			t.Errorf("unexpected request %d", calls)
+			t.Errorf("unexpected schema %q", name)
 		}
 	}))
 	defer server.Close()
 	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
-	cfg := config.Config{LLMVision: true, LLMVisionAudit: true}
+	cfg := config.Config{LLMVision: true, LLMVisionAudit: false}
 	page := dom.PageDOM{Nodes: []dom.TextNode{
 		{ID: "sound", BBox: []int{6, 9, 4, 7}, BubbleKind: "speech_oval", BubblePolygon: [][]float64{{2, 3}, {15, 3}, {15, 19}, {2, 19}},
 			SourceLines: [][]int{{6, 9, 4, 7}}, SourceReadings: []dom.SourceReading{{Text: "ニ"}}},
@@ -141,10 +132,10 @@ func TestDisputedEnclosedWritingIsReadFromOriginalAndTranslatedWithLockedSource(
 	if err := NewCompilerWithBackend(cfg, backend).CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, makeBlankVisionTestPNG(30, 30)); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 5 || len(page.Nodes) != 1 || page.Nodes[0].SourceText != "コツ" || page.Nodes[0].TargetText != "嗒" ||
-		!page.Nodes[0].Uncertainty.NeedsReview ||
+	// Pure-SFX page skips Stage-2 planner: only Stage 1 (perception) + Stage 3 (localization).
+	if len(schemas) != 2 || len(page.Nodes) != 1 || page.Nodes[0].SourceText != "コツ" || page.Nodes[0].TargetText != "嗒" ||
 		len(page.RejectedRegions) != 1 || page.RejectedRegions[0].ID != "art" {
-		t.Fatalf("unexpected enclosure reconciliation: calls=%d nodes=%+v rejected=%+v", calls, page.Nodes, page.RejectedRegions)
+		t.Fatalf("unexpected 3-stage reconciliation: schemas=%v nodes=%+v rejected=%+v", schemas, page.Nodes, page.RejectedRegions)
 	}
 }
 
@@ -269,10 +260,11 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var visionCalls, namingCalls int
+	var perceptionCalls, plannerCalls, scriptCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Format struct {
+			Temperature float64 `json:"temperature"`
+			Format      struct {
 				Schema struct{ Name string } `json:"json_schema"`
 			} `json:"response_format"`
 			Messages []struct {
@@ -280,81 +272,118 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 			} `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatalf("decode vision request: %v", err)
-		}
-		if len(req.Messages) < 2 {
-			t.Fatalf("expected system and user messages, got %d", len(req.Messages))
-		}
-		if req.Format.Schema.Name == "comic_proper_names" {
-			namingCalls++
-			body := req.Messages[1].Content
-			if !bytes.Contains(body, []byte("ドォン")) || bytes.Contains(body, []byte("data:image/")) {
-				t.Error("name identification lost the original text or duplicated an image upload")
-			}
-			writeChatStream(w, `{"names":[]}`)
+			t.Errorf("decode vision request: %v", err)
 			return
 		}
-		visionCalls++
-		var parts []struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			ImageURL *struct {
-				URL    string `json:"url"`
-				Detail string `json:"detail"`
-			} `json:"image_url"`
+		if len(req.Messages) < 2 {
+			t.Errorf("expected system and user messages, got %d", len(req.Messages))
+			return
 		}
-		if err := json.Unmarshal(req.Messages[1].Content, &parts); err != nil {
-			t.Fatalf("unmarshal user content array: %v", err)
-		}
-		var images []struct {
-			url, detail string
-		}
-		var tiles []cropSheetTile
-		for _, part := range parts {
-			if part.Type == "text" && strings.Contains(part.Text, "Tiles: ") {
-				_, rawTiles, _ := strings.Cut(part.Text, "Tiles: ")
-				if err := json.Unmarshal([]byte(rawTiles), &tiles); err != nil {
-					t.Fatalf("unmarshal contact sheet tiles: %v", err)
+		switch req.Format.Schema.Name {
+		case "comic_page_perception":
+			perceptionCalls++
+			if req.Temperature > 0.1 {
+				t.Errorf("Stage 1 perception temperature = %v, want <= 0.1", req.Temperature)
+			}
+			var parts []struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				ImageURL *struct {
+					URL    string `json:"url"`
+					Detail string `json:"detail"`
+				} `json:"image_url"`
+			}
+			if err := json.Unmarshal(req.Messages[1].Content, &parts); err != nil {
+				t.Errorf("unmarshal user content array: %v", err)
+				return
+			}
+			var images []struct{ url, detail string }
+			var tiles []cropSheetTile
+			for _, part := range parts {
+				if part.Type == "text" && strings.Contains(part.Text, "Tiles: ") {
+					_, rawTiles, _ := strings.Cut(part.Text, "Tiles: ")
+					if err := json.Unmarshal([]byte(rawTiles), &tiles); err != nil {
+						t.Errorf("unmarshal contact sheet tiles: %v", err)
+						return
+					}
+				}
+				if part.Type == "image_url" && part.ImageURL != nil {
+					images = append(images, struct{ url, detail string }{part.ImageURL.URL, part.ImageURL.Detail})
 				}
 			}
-			if part.Type == "image_url" && part.ImageURL != nil {
-				images = append(images, struct{ url, detail string }{part.ImageURL.URL, part.ImageURL.Detail})
+			if len(images) != 2 {
+				t.Errorf("expected 2 JPEG images (high-res overview + contact sheet), got %d", len(images))
+				return
 			}
-		}
-		if len(images) != 2 {
-			t.Fatalf("expected exactly 2 JPEG images (overview + contact sheet), got %d", len(images))
-		}
-		for i, item := range images {
-			const prefix = "data:image/jpeg;base64,"
-			if !strings.HasPrefix(item.url, prefix) {
-				t.Fatalf("image %d expected %q prefix, got %.40s", i, prefix, item.url)
-			}
-			decodedBytes, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(item.url, prefix))
-			if err != nil {
-				t.Fatalf("decode base64 image %d: %v", i, err)
-			}
-			decodedImg, err := jpeg.Decode(bytes.NewReader(decodedBytes))
-			if err != nil {
-				t.Fatalf("decode JPEG image %d: %v", i, err)
-			}
-			if i == 0 {
-				if item.detail != "auto" {
-					t.Fatalf("overview detail = %q, want auto", item.detail)
+			for i, item := range images {
+				const prefix = "data:image/jpeg;base64,"
+				if !strings.HasPrefix(item.url, prefix) {
+					t.Errorf("image %d expected %q prefix", i, prefix)
+					return
 				}
-				if b := decodedImg.Bounds(); max(b.Dx(), b.Dy()) != 960 {
-					t.Fatalf("overview dimensions = %dx%d, want max 960", b.Dx(), b.Dy())
+				decodedBytes, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(item.url, prefix))
+				if err != nil {
+					t.Errorf("decode base64 image %d: %v", i, err)
+					return
 				}
-			} else if item.detail != "high" {
-				t.Fatalf("contact sheet detail = %q, want high", item.detail)
+				decodedImg, err := jpeg.Decode(bytes.NewReader(decodedBytes))
+				if err != nil {
+					t.Errorf("decode JPEG image %d: %v", i, err)
+					return
+				}
+				if item.detail != "high" {
+					t.Errorf("image %d detail = %q, want high", i, item.detail)
+				}
+				if i == 0 {
+					if b := decodedImg.Bounds(); max(b.Dx(), b.Dy()) != 1440 {
+						t.Errorf("overview dimensions = %dx%d, want max 1440", b.Dx(), b.Dy())
+					}
+				}
 			}
+			if len(tiles) != 2 || tiles[0].ID != "n1" || tiles[0].Scale != 1.0 {
+				t.Errorf("expected n1 native 1:1 crop scale, got %+v", tiles)
+			}
+			if tiles[1].ID != "n2" || tiles[1].Scale >= 1.0 || tiles[1].Scale*80.0 < 27.5 {
+				t.Errorf("expected oversized thick-glyph n2 downscale >=28px line thickness, got %+v", tiles[1])
+			}
+			writeChatStream(w, `{"nodes":[
+				{"id":"n1","is_text":true,"role":"dialogue","source_text":"本当に？","speaker":"少女","scene_cue":"惊讶反问","reason":""},
+				{"id":"n2","is_text":true,"role":"sfx","source_text":"ドォン！","speaker":"","scene_cue":"巨响冲击","reason":""}
+			],"reading_order":["n1","n2"]}`)
+		case "comic_chapter_director_plan":
+			plannerCalls++
+			if bytes.Contains(req.Messages[1].Content, []byte("data:image/")) {
+				t.Error("Stage 2 chapter planner must remain text-only")
+			}
+			writeChatStream(w, `{"characters":[],"relations":[],"glossary":[],"chapter_summary":"少女惊讶反问，随即传来一声巨响。"}`)
+		case "comic_page_script_localization":
+			scriptCalls++
+			if req.Temperature < 0.35 {
+				t.Errorf("Stage 3 script localization temperature = %v, want >= 0.35", req.Temperature)
+			}
+			var parts []struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal(req.Messages[1].Content, &parts); err != nil {
+				t.Errorf("Stage 3 should include overview image: %v", err)
+				return
+			}
+			imgCount := 0
+			for _, p := range parts {
+				if p.Type == "image_url" {
+					imgCount++
+				}
+			}
+			if imgCount != 1 {
+				t.Errorf("Stage 3 should attach exactly 1 overview JPEG (no redundant contact sheet), got %d", imgCount)
+			}
+			writeChatStream(w, `{"turns":[
+				{"badge":1,"intent":"惊讶反问","target_segments":["真的","吗？"],"rubies":[]},
+				{"badge":2,"intent":"沉重巨响","target_segments":["轰！"],"rubies":[]}
+			]}`)
+		default:
+			t.Errorf("unexpected schema %q", req.Format.Schema.Name)
 		}
-		if len(tiles) != 2 || tiles[0].ID != "n1" || tiles[0].Scale != 1.0 {
-			t.Fatalf("expected n1 native 1:1 crop scale, got %+v", tiles)
-		}
-		if tiles[1].ID != "n2" || tiles[1].Scale >= 1.0 || tiles[1].Scale*80.0 < 27.5 {
-			t.Fatalf("expected oversized thick-glyph n2 downscale >=28px line thickness, got %+v", tiles[1])
-		}
-		writeChatStream(w, `{"translations":{"n1":{"id":"n1","is_text":true,"source_text":"本当に？","target_segments":["真的","吗？"],"reason":"","rubies":[]},"n2":{"id":"n2","is_text":true,"source_text":"ドォン！","target_segments":["轰！"],"reason":"","rubies":[]}}}`)
 	}))
 	defer server.Close()
 
@@ -377,8 +406,8 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 	if err := NewCompilerWithBackend(cfg, backend).CompilePageTranslations(ctx, st, work.ID, "1", 0, "zh-CN", &page, rawPNG.Bytes()); err != nil {
 		t.Fatalf("CompilePageTranslations: %v", err)
 	}
-	if visionCalls != 1 || namingCalls != 1 {
-		t.Fatalf("expected one visual reading and one source-only naming request, got %d and %d", visionCalls, namingCalls)
+	if perceptionCalls != 1 || plannerCalls != 1 || scriptCalls != 1 {
+		t.Fatalf("expected 1 perception + 1 planner + 1 script call, got %d / %d / %d", perceptionCalls, plannerCalls, scriptCalls)
 	}
 	if len(page.Nodes) != 2 || page.Nodes[0].TargetText != "真的吗？" || page.Nodes[1].TargetText != "轰！" {
 		t.Fatalf("unexpected compiled nodes: %+v", page.Nodes)

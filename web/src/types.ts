@@ -94,6 +94,9 @@ export interface TextNode {
   restoration_path: string;
   speaker_cluster_id: string;
   speaker_appearance_b64: string;
+  speaker_cue?: string;
+  visual_context?: string;
+  visual_role?: string;
   source_text: string;
   ocr_text: string;
   recognition_pending: boolean;

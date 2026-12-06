@@ -19,6 +19,7 @@ type RecognitionProgress struct {
 	ContextHash string                                 `json:"context_hash"`
 	Results     map[string]json.RawMessage             `json:"results"`
 	LineParts   map[string]map[int]SourceTranscription `json:"line_parts,omitempty"`
+	Perception  json.RawMessage                        `json:"perception,omitempty"`
 }
 
 type RubyPair struct {
@@ -158,6 +159,9 @@ type TextNode struct {
 	RestorationPath         string          `json:"restoration_path"`
 	SpeakerClusterID        string          `json:"speaker_cluster_id"`
 	SpeakerAppearanceB64    string          `json:"speaker_appearance_b64"`
+	SpeakerCue              string          `json:"speaker_cue,omitempty"`
+	VisualContext           string          `json:"visual_context,omitempty"`
+	VisualRole              string          `json:"visual_role,omitempty"`
 	SourceText              string          `json:"source_text"`
 	OCRText                 string          `json:"ocr_text,omitempty"`
 	RecognitionPending      bool            `json:"recognition_pending"`

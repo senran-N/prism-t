@@ -54,9 +54,13 @@ type dialogueExchangesKey struct{}
 type localizeDialogueKey struct{}
 type translationCheckpointKey struct{}
 type reasoningEffortOverrideKey struct{}
+type temperatureOverrideKey struct{}
 
 //go:embed compiler.go
 var compilerImplementation []byte
+
+//go:embed script_pipeline.go
+var scriptPipelineImplementation []byte
 
 //go:embed fidelity.go
 var fidelityImplementation []byte
@@ -352,6 +356,12 @@ func (c *Compiler) CompilePageTranslations(
 	}
 	if targetLang == "" {
 		targetLang = c.cfg.TargetLang
+	}
+
+	// Route OpenAI-compatible and script-pipeline backends through the streamlined
+	// 3-stage architecture (Stage 1 perception -> Stage 2 chapter planner -> Stage 3 ordered localization).
+	if pipelineBackend, ok := c.backend.(ScriptPipelineBackend); ok {
+		return c.compilePageScriptPipeline(ctx, st, workID, chapterTitle, pageIndex, targetLang, pageDOM, rawPNG, pipelineBackend)
 	}
 
 	// 1. Ground page-local speaker visual vectors against persistent Work Characters in SQLite
@@ -842,7 +852,16 @@ func (c *Compiler) CompressShrunkNodes(
 			continue
 		}
 		scale := n.RenderedScaleRatio()
+		srcRunes := utf8.RuneCountInString(strings.Join(strings.Fields(srcTrim), ""))
+		cjkSrcRunes := 0
+		for _, r := range srcTrim {
+			if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+				cjkSrcRunes++
+			}
+		}
 		if n.CharBudgetMax > 0 &&
+			!(n.CharBudgetMax < 4 && srcRunes >= 6) &&
+			!(n.CharBudgetMax <= 4 && cjkSrcRunes >= 10) &&
 			utf8.RuneCountInString(tgtTrim) > n.CharBudgetMax &&
 			scale > 0 && scale < dom.MinEditorialTypeScale &&
 			srcTrim != "" {
@@ -949,20 +968,45 @@ func (c *Compiler) CompressShrunkNodes(
 	for _, req := range compressReqs {
 		focus[req.ID] = req
 	}
-	dialogue, err := c.translateExchanges(subCtx, targetLang, priorTurns, matchedGlossary, pageDraft, focus)
-	if err != nil {
-		return nil, err
-	}
-	compressReqs = slices.DeleteFunc(compressReqs, func(req NodeTranslationRequest) bool {
-		_, handled := dialogue[req.ID]
-		return handled
-	})
-	results, err := c.translateComplete(subCtx, targetLang, priorTurns, matchedGlossary, compressReqs)
-	if err != nil {
-		return nil, err
-	}
-	for _, res := range dialogue {
-		results = append(results, res)
+	var results []NodeTranslationResult
+	if pipelineBackend, ok := c.backend.(ScriptPipelineBackend); ok {
+		domByID := make(map[string]dom.TextNode, len(pageDOM.Nodes))
+		for _, n := range pageDOM.Nodes {
+			domByID[n.ID] = n
+		}
+		allScript := buildScriptNodeInputs(pageDraft, domByID)
+		compScript := make([]ScriptNodeInput, 0, len(compressReqs))
+		for idx, cr := range compressReqs {
+			compScript = append(compScript, buildSingleScriptNodeInput(idx+1, cr, domByID[cr.ID]))
+		}
+		var glossBriefs []GlossaryBrief
+		for _, g := range matchedGlossary {
+			glossBriefs = append(glossBriefs, GlossaryBrief{Source: g.SourceTerm, Target: g.TargetTerm, Notes: g.Notes})
+		}
+		compInput := ScriptLocalizationInput{
+			TargetLanguage:    targetLang,
+			FormatProfile:     pageDOM.FormatProfile,
+			Glossary:          glossBriefs,
+			PrecedingDialogue: priorTurns,
+			PageScript:        allScript,
+			Nodes:             compScript,
+			RepairMode:        true,
+		}
+		compMap, cErr := c.localizeScriptComplete(subCtx, pipelineBackend, targetLang, compInput, compressReqs, compScript, nil)
+		if cErr != nil {
+			return nil, cErr
+		}
+		for _, cr := range compressReqs {
+			if res, found := compMap[cr.ID]; found {
+				results = append(results, res)
+			}
+		}
+	} else {
+		var err error
+		results, err = c.translateComplete(subCtx, targetLang, priorTurns, matchedGlossary, compressReqs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := make(map[string]NodeTranslationResult, len(results))
 	var candidates []CompressionCandidate
@@ -1373,7 +1417,7 @@ func (c *Compiler) translateComplete(ctx context.Context, lang string, turns []s
 				if !rejected {
 					result = removeProtectedCaptionOrdinal(req, result)
 				}
-				issue := translationFidelityIssue(req, result, c.cfg.LLMVision)
+				issue := translationFidelityIssueForLang(req, result, c.cfg.LLMVision, lang)
 				if issue == "" && !rejected {
 					issue = nameIssue(req, result.TargetText)
 				}
@@ -2110,8 +2154,12 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 	userContent any,
 	format map[string]any,
 ) (chatStreamCompletion, error, string, time.Duration, error) {
+	temp := 0.2
+	if overrideTemp, ok := ctx.Value(temperatureOverrideKey{}).(float64); ok && overrideTemp >= 0 {
+		temp = overrideTemp
+	}
 	request := map[string]any{
-		"model": b.model, "temperature": 0.2, "response_format": format, "stream": true,
+		"model": b.model, "temperature": temp, "response_format": format, "stream": true,
 		"messages": []map[string]any{
 			{"role": "system", "content": prompt},
 			{"role": "user", "content": userContent},

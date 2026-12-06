@@ -171,6 +171,9 @@ class TextNode(BaseModel):
 
     speaker_cluster_id: str = ""
     speaker_appearance_b64: str = ""
+    speaker_cue: str = ""
+    visual_context: str = ""
+    visual_role: str = ""
 
     source_text: str = ""
     ocr_text: str = ""

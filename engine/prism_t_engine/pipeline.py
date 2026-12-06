@@ -1337,6 +1337,10 @@ def _compute_layout_state(
     stage1_meta = build_narrative_dag_and_ground_speakers(
         raw_rgb, stage1_meta, profile=profile, is_spread=is_spread, gutter_x=gutter_x
     )
+    # Assign canonical IDs in reading_order so lexicographical ID order agrees
+    # with visual reading order across all downstream serialization and schemas.
+    for rank, m in enumerate(stage1_meta):
+        m["id"] = f"node_{rank + 1:03d}"
 
     layout_nodes = [
         TextNode(**{k: v for k, v in m.items() if not k.startswith("_")})

@@ -310,6 +310,14 @@ func (s *Store) migrate() error {
 		default_profile TEXT NOT NULL DEFAULT 'auto',
 		created_at TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS chapter_summaries (
+		work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+		chapter_title TEXT NOT NULL,
+		summary TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (work_id, chapter_title)
+	);
 	`
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
@@ -689,7 +697,11 @@ func syncPageDialogueTurnsTx(ctx context.Context, tx *sql.Tx, pageID, workID int
 	defer stmt.Close()
 	for _, idx := range indices {
 		n := pageDOM.Nodes[idx]
-		if _, err := stmt.ExecContext(ctx, pageID, workID, chapterTitle, pageIndex, n.ReadingOrder, n.Track, n.SpeakerClusterID, n.SourceText, n.TargetText); err != nil {
+		speaker := strings.TrimSpace(n.SpeakerClusterID)
+		if speaker == "" {
+			speaker = strings.TrimSpace(n.SpeakerCue)
+		}
+		if _, err := stmt.ExecContext(ctx, pageID, workID, chapterTitle, pageIndex, n.ReadingOrder, n.Track, speaker, n.SourceText, n.TargetText); err != nil {
 			return err
 		}
 	}
@@ -1263,6 +1275,141 @@ func (s *Store) UpsertRelation(ctx context.Context, r CharacterRelation) error {
 			honorific_target = excluded.honorific_target,
 			register_note = excluded.register_note
 	`, r.WorkID, r.FromCharID, r.ToCharID, r.HonorificTarget, r.RegisterNote)
+	return err
+}
+
+// UpsertRelationIfAbsent records an automatically inferred character relation without
+// overwriting a user-edited or previously established relation.
+func (s *Store) UpsertRelationIfAbsent(ctx context.Context, r CharacterRelation) error {
+	if r.FromCharID <= 0 || r.ToCharID <= 0 || r.FromCharID == r.ToCharID {
+		return nil
+	}
+	if strings.TrimSpace(r.HonorificTarget) == "" && strings.TrimSpace(r.RegisterNote) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO character_relations(work_id, from_char_id, to_char_id, honorific_target, register_note)
+		VALUES(?, ?, ?, ?, ?)
+	`, r.WorkID, r.FromCharID, r.ToCharID, strings.TrimSpace(r.HonorificTarget), strings.TrimSpace(r.RegisterNote))
+	return err
+}
+
+// UpsertCharacterByName records or enriches a named character discovered during chapter
+// planning. Manually populated fields on an existing character are preserved.
+func (s *Store) UpsertCharacterByName(
+	ctx context.Context,
+	workID int64,
+	nameRaw, nameTarget, firstPerson, speechStyle string,
+) (Character, error) {
+	s.speakerMu.Lock()
+	defer s.speakerMu.Unlock()
+
+	nameRaw = strings.TrimSpace(nameRaw)
+	nameTarget = strings.TrimSpace(nameTarget)
+	firstPerson = strings.TrimSpace(firstPerson)
+	speechStyle = strings.TrimSpace(speechStyle)
+	if nameRaw == "" && nameTarget == "" {
+		return Character{}, nil
+	}
+	chars, err := s.ListCharacters(ctx, workID)
+	if err != nil {
+		return Character{}, err
+	}
+	for _, ch := range chars {
+		rawMatch := nameRaw != "" && strings.EqualFold(strings.TrimSpace(ch.NameRaw), nameRaw)
+		tgtMatch := nameTarget != "" && strings.EqualFold(strings.TrimSpace(ch.NameTarget), nameTarget)
+		if !rawMatch && !tgtMatch {
+			continue
+		}
+		updated := ch
+		changed := false
+		if strings.TrimSpace(updated.NameRaw) == "" && nameRaw != "" {
+			updated.NameRaw = nameRaw
+			changed = true
+		}
+		if (strings.TrimSpace(updated.NameTarget) == "" || strings.HasPrefix(updated.NameTarget, "角色#")) && nameTarget != "" {
+			updated.NameTarget = nameTarget
+			changed = true
+		}
+		if strings.TrimSpace(updated.FirstPerson) == "" && firstPerson != "" {
+			updated.FirstPerson = firstPerson
+			changed = true
+		}
+		if strings.TrimSpace(updated.SpeechStyle) == "" && speechStyle != "" {
+			updated.SpeechStyle = speechStyle
+			changed = true
+		}
+		if changed {
+			if _, err := s.UpsertCharacter(ctx, updated); err != nil {
+				return Character{}, err
+			}
+		}
+		return updated, nil
+	}
+	seed := nameRaw
+	if seed == "" {
+		seed = nameTarget
+	}
+	sum := blake3.Sum256([]byte(strings.ToLower(seed)))
+	clusterKey := "cast_" + hex.EncodeToString(sum[:4])
+	if nameTarget == "" {
+		nameTarget = nameRaw
+	}
+	ch := Character{
+		WorkID:      workID,
+		ClusterKey:  clusterKey,
+		NameRaw:     nameRaw,
+		NameTarget:  nameTarget,
+		FirstPerson: firstPerson,
+		SpeechStyle: speechStyle,
+	}
+	id, err := s.UpsertCharacter(ctx, ch)
+	if err != nil {
+		return Character{}, err
+	}
+	ch.ID = id
+	return ch, nil
+}
+
+// GetChapterSummary returns the persisted rolling story summary for a work chapter,
+// falling back to the most recent summary in the same work when starting a new chapter.
+func (s *Store) GetChapterSummary(ctx context.Context, workID int64, chapterTitle string) (string, error) {
+	var summary string
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT summary FROM chapter_summaries WHERE work_id = ? AND chapter_title = ?
+	`, workID, chapterTitle).Scan(&summary)
+	if err == nil {
+		return strings.TrimSpace(summary), nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	err = s.readDB.QueryRowContext(ctx, `
+		SELECT summary FROM chapter_summaries WHERE work_id = ? AND summary <> '' ORDER BY updated_at DESC LIMIT 1
+	`, workID).Scan(&summary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(summary), nil
+}
+
+// UpsertChapterSummary persists the rolling narrative summary for a chapter.
+func (s *Store) UpsertChapterSummary(ctx context.Context, workID int64, chapterTitle, summary string) error {
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO chapter_summaries(work_id, chapter_title, summary, updated_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(work_id, chapter_title) DO UPDATE SET
+			summary = excluded.summary,
+			updated_at = excluded.updated_at
+	`, workID, chapterTitle, summary, now)
 	return err
 }
 
