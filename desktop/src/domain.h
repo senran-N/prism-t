@@ -1,0 +1,397 @@
+#pragma once
+
+#include "json.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace prismt {
+
+struct HealthInfo {
+    bool engine_connected = false;
+    std::string device = "auto";
+    std::string active_device;
+    int max_concurrency = 1;
+    bool llm_configured = false;
+    std::string llm_model;
+    bool llm_vision = false;
+    std::string llm_reasoning_effort = "omit";
+    std::string default_target_lang = "zh-CN";
+    std::string gpu_name;
+    int vram_total_mb = 0;
+    bool cuda_available = false;
+};
+
+struct StoreStats {
+    int works = 0;
+    int pages = 0;
+    int needs_review = 0;
+    int characters = 0;
+    int glossary_size = 0;
+};
+
+struct Work {
+    int64_t id = 0;
+    std::string title;
+    std::string source_lang = "ja";
+    std::string target_lang = "zh-CN";
+    std::string format_profile = "auto";
+    int page_count = 0;
+    int review_count = 0;
+    int reviewed_count = 0;
+    int chapter_count = 0;
+    int64_t cover_page_id = 0;
+    std::string updated_at;
+    std::string created_at;
+};
+
+struct PageSummary {
+    int64_t id = 0;
+    int64_t work_id = 0;
+    std::string chapter_title;
+    int page_index = 0;
+    std::string filename;
+    int width = 0;
+    int height = 0;
+    std::string format_profile;
+    std::string status;
+    bool needs_review = false;
+    int total_nodes = 0;
+    double bit_exact_unmasked_ratio = 1.0;
+    std::string updated_at;
+};
+
+struct RubyPair {
+    std::string base;
+    std::string ruby;
+    int char_start = 0;
+    int char_end = 0;
+
+    bool operator==(const RubyPair&) const noexcept = default;
+};
+
+struct StyleSpecView {
+    std::string orientation = "vertical";
+    std::string font_category = "gothic";
+    double stroke_width_px = 0.0;
+    double stroke_modulation = 0.0;
+    double tremor_amplitude = 0.0;
+    double slant_deg = 0.0;
+    std::array<int, 4> fg_color_rgba = {0, 0, 0, 255};
+    std::array<int, 4> outline_color_rgba = {255, 255, 255, 255};
+    double outline_width_px = 0.0;
+    std::array<int, 4> outer_outline_color_rgba = {0, 0, 0, 0};
+    bool has_outer_outline = false;
+    double outer_outline_width_px = 0.0;
+    double blend_alpha = 1.0;
+    std::string blend_mode = "normal";
+    double ink_density_orig = 0.0;
+    std::string hollow_mode;
+    double weight_scale = 1.0;
+    double source_font_size_px = 0.0;
+
+    bool operator==(const StyleSpecView&) const noexcept = default;
+};
+
+struct UncertaintyView {
+    double score = 0.0;
+    double ocr_entropy = 0.0;
+    double occlusion_ambiguity = 0.0;
+    double restoration_residual = 0.0;
+    std::optional<double> source_ink_uncovered_ratio;
+    std::optional<double> source_ink_residual_ratio;
+    int automatic_repair_pixels = 0;
+    std::vector<std::string> reasons;
+    bool needs_review = false;
+
+    bool operator==(const UncertaintyView&) const noexcept = default;
+};
+
+struct PageMetricsView {
+    int unmasked_linf = 0;
+    int protected_pixels = 0;
+    double bit_exact_unmasked_ratio = 1.0;
+    int total_nodes = 0;
+    int halftone_restored_nodes = 0;
+    int deep_fusion_nodes = 0;
+    int needs_review_nodes = 0;
+    double analyze_ms = 0.0;
+    double render_ms = 0.0;
+};
+
+struct TextNodeView {
+    std::string id;
+    int reading_order = 0;
+    std::optional<int> panel_index;
+    std::string track = "dialogue";
+    std::array<int, 4> bbox = {0, 0, 0, 0};
+    std::string bubble_kind = "speech_oval";
+    std::string fusion_mode = "standard";
+    std::string restoration_path;
+    std::string speaker_cluster_id;
+    std::string source_text;
+    std::string ocr_text;
+    std::string target_text;
+    std::vector<std::string> target_segments;
+    std::vector<RubyPair> ruby_pairs;
+    std::vector<RubyPair> target_ruby_pairs;
+    int char_budget_min = 0;
+    int char_budget_max = 0;
+    StyleSpecView style;
+    UncertaintyView uncertainty;
+    bool has_clean_z0 = false;
+    bool has_z2_mask = false;
+    bool has_rendered_z1 = false;
+};
+
+struct PageDomModel {
+    PageSummary summary;
+    JsonValue raw_dom = JsonValue::object();
+    std::vector<TextNodeView> nodes;
+    PageMetricsView metrics;
+    int width = 0;
+    int height = 0;
+    std::string format_profile;
+    std::string target_lang;
+    bool is_color = false;
+    bool is_spread = false;
+
+    static PageDomModel parse_from_page_dom_response(const JsonValue& resp);
+
+    // Patches ONLY modified editable fields back into raw_dom["nodes"][idx],
+    // leaving patches, homography_3x3, source_quadrilaterals, seam_slices, etc. untouched.
+    bool apply_node_edit(size_t idx, const TextNodeView& updated);
+
+    // Appends a manual text node to both `nodes` and `raw_dom["nodes"]`.
+    void add_manual_node(const TextNodeView& node);
+
+    // Deletes a node from both `nodes` and `raw_dom["nodes"]`.
+    bool delete_node(size_t idx);
+
+    // Builds the exact payload expected by POST /api/v1/pages/{id}/rerender.
+    JsonValue build_rerender_payload(const std::string& target_lang_override, bool mark_reviewed) const;
+};
+
+struct Character {
+    int64_t id = 0;
+    int64_t work_id = 0;
+    std::string cluster_key;
+    std::string name_raw;
+    std::string name_target;
+    std::string first_person;
+    std::string speech_style;
+};
+
+struct CharacterRelation {
+    int64_t work_id = 0;
+    int64_t from_char_id = 0;
+    int64_t to_char_id = 0;
+    std::string honorific_target;
+    std::string register_note;
+};
+
+struct GlossaryTerm {
+    int64_t id = 0;
+    int64_t work_id = 0;
+    std::string source_term;
+    std::string target_term;
+    std::string ruby_override;
+    std::string notes;
+};
+
+struct WorkPersonas {
+    std::vector<Character> characters;
+    std::vector<CharacterRelation> relations;
+    std::vector<GlossaryTerm> glossary;
+};
+
+struct ComicSource {
+    int64_t id = 0;
+    std::string name;
+    std::string kind;
+    std::string base_url;
+    std::map<std::string, std::string> headers;
+    std::string default_profile;
+    std::string created_at;
+};
+
+struct BuiltinSourceKind {
+    std::string kind;
+    std::string name;
+    std::string base_url;
+    std::string description;
+};
+
+struct SourcePageAsset {
+    int index = 0;
+    std::string filename;
+    std::string url;
+    std::map<std::string, std::string> headers;
+};
+
+struct SourceComicEntry {
+    std::string id;
+    std::string title;
+    std::string description;
+    std::string cover_url;
+    std::string source_kind;
+    std::string url;
+    std::string format_profile;
+    std::vector<std::string> languages;
+    std::vector<std::string> tags;
+};
+
+struct SourceChapterEntry {
+    std::string id;
+    std::string title;
+    std::string chapter_num;
+    std::string volume;
+    std::string language;
+    int page_count = 0;
+    std::string source_kind;
+    std::string url;
+    std::string archive_url;
+    std::vector<SourcePageAsset> pages;
+    std::string publish_at;
+};
+
+struct SourceBrowseResult {
+    std::string kind; // "comics" | "chapters" | "pages" | "archive"
+    std::string title;
+    std::string source_kind;
+    std::vector<SourceComicEntry> comics;
+    std::vector<SourceChapterEntry> chapters;
+    std::vector<SourcePageAsset> pages;
+    std::string archive_url;
+    std::string next_url;
+};
+
+struct JobUnitState {
+    int index = 0;
+    std::string filename;
+    int64_t page_id = 0;
+    std::string stage;
+    std::string updated_at;
+    std::string error;
+};
+
+struct JobLogEntry {
+    std::string at;
+    std::string stage;
+    std::string filename;
+    std::string level;
+    std::string message;
+};
+
+struct JobSnapshot {
+    std::string id;
+    uint64_t version = 0;
+    std::string status;
+    std::string source_kind;
+    std::string work_title;
+    std::string chapter_title;
+    int64_t work_id = 0;
+    int total_units = 0;
+    int downloaded_units = 0;
+    int completed_units = 0;
+    std::string current_stage;
+    std::string current_file;
+    std::string message;
+    std::vector<int64_t> page_ids;
+    std::vector<JobUnitState> units;
+    std::vector<JobLogEntry> logs;
+    int64_t avg_page_ms = 0;
+    int64_t eta_ms = 0;
+    std::string error;
+    std::string started_at;
+    std::string updated_at;
+    int64_t elapsed_ms = 0;
+};
+
+struct RuntimeSettings {
+    std::string device = "auto";
+    int max_concurrency = 1;
+    std::string target_lang = "zh-CN";
+    std::string llm_base_url;
+    std::string llm_api_key;
+    std::string llm_model;
+    std::string llm_reasoning_effort = "omit";
+    int llm_timeout_seconds = 300;
+    bool llm_vision = false;
+    bool llm_source_prepass = false;
+    bool llm_vision_audit = false;
+    int llm_batch_size = 32;
+};
+
+struct ModelPreset {
+    std::string provider;
+    std::string model_id;
+    std::string display_name;
+    std::string base_url;
+    bool supports_vision = false;
+    bool has_api_key = false;
+};
+
+struct SettingsBundle {
+    RuntimeSettings settings;
+    bool llm_api_key_set = false;
+    std::string llm_api_key_masked;
+    bool engine_managed = false;
+    std::string settings_file;
+    std::vector<ModelPreset> local_presets;
+    std::string warning;
+    bool engine_connected = false;
+    bool llm_configured = false;
+};
+
+struct TestLlmOutcome {
+    bool ok = false;
+    int64_t latency_ms = 0;
+    std::string model;
+    std::string reasoning_effort;
+    std::string error;
+};
+
+struct TranslateBoxResult {
+    bool is_text = false;
+    std::string source_text;
+    std::string target_text;
+    std::vector<std::string> target_segments;
+};
+
+// Pure boundary parsing functions (external JSON -> typed internal domain models).
+HealthInfo parse_health(const JsonValue& j);
+StoreStats parse_stats(const JsonValue& j);
+Work parse_work(const JsonValue& j);
+std::vector<Work> parse_works_response(const JsonValue& j);
+PageSummary parse_page_summary(const JsonValue& j);
+std::vector<PageSummary> parse_pages_response(const JsonValue& j);
+TextNodeView parse_text_node(const JsonValue& j);
+PageMetricsView parse_page_metrics(const JsonValue& j);
+WorkPersonas parse_personas(const JsonValue& j);
+void parse_sources_response(const JsonValue& j,
+                            std::vector<ComicSource>& out_sources,
+                            std::vector<BuiltinSourceKind>& out_builtin);
+SourceBrowseResult parse_source_browse_result(const JsonValue& j);
+JobSnapshot parse_job_snapshot(const JsonValue& j);
+void parse_jobs_response(const JsonValue& j,
+                         std::vector<JobSnapshot>& out_jobs,
+                         std::optional<JobSnapshot>& out_active,
+                         uint64_t* out_version = nullptr);
+RuntimeSettings parse_runtime_settings(const JsonValue& j);
+SettingsBundle parse_settings_bundle(const JsonValue& j);
+TestLlmOutcome parse_test_llm_outcome(const JsonValue& j);
+TranslateBoxResult parse_translate_box_result(const JsonValue& j);
+
+// Outbound serialization helpers for domain payloads.
+JsonValue serialize_glossary_term(const GlossaryTerm& term);
+JsonValue serialize_character(const Character& ch);
+JsonValue serialize_relation(const CharacterRelation& rel);
+JsonValue serialize_comic_source(const ComicSource& src);
+
+} // namespace prismt

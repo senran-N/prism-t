@@ -1,0 +1,923 @@
+#include "daemon_bridge.h"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace prismt {
+
+namespace {
+
+std::string extract_http_error(const HttpResponse& r, std::string_view context) {
+    if (!r.error.empty()) {
+        return std::string(context) + ": " + r.error;
+    }
+    if (!r.body.empty()) {
+        const auto parsed = parse_json(r.body);
+        if (parsed.ok && parsed.value.is_object()) {
+            const std::string api_err = parsed.value.get_string("error");
+            if (!api_err.empty()) {
+                return api_err;
+            }
+        }
+    }
+    return std::string(context) + ": HTTP " + std::to_string(r.status);
+}
+
+std::vector<uint8_t> string_to_bytes(const std::string& s) {
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+#ifdef _WIN32
+std::wstring utf8_to_wide_path(std::string_view s) {
+    if (s.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+#endif
+
+bool write_file_atomic(const std::string& dst_utf8, const std::string& data, std::string& out_err) {
+#ifdef _WIN32
+    const std::filesystem::path dst(utf8_to_wide_path(dst_utf8));
+#else
+    const std::filesystem::path dst(dst_utf8);
+#endif
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        if (ec) {
+            out_err = "failed to create parent directory: " + ec.message();
+            return false;
+        }
+    }
+    std::filesystem::path tmp = dst;
+    tmp += ".prismt_tmp";
+
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            out_err = "cannot open destination for writing: " + dst_utf8;
+            return false;
+        }
+        if (!data.empty()) {
+            ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+        }
+        ofs.flush();
+        if (!ofs) {
+            out_err = "failed writing output file: " + dst_utf8;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD code = GetLastError();
+        std::filesystem::remove(tmp, ec);
+        out_err = "atomic move failed (Win32 error " + std::to_string(code) + ")";
+        return false;
+    }
+#else
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        out_err = "atomic rename failed: " + ec.message();
+        return false;
+    }
+#endif
+    return true;
+}
+
+} // namespace
+
+DaemonBridge::DaemonBridge(std::string base_url, std::string admin_token)
+    : http_(std::move(base_url), std::move(admin_token)) {
+    ensure_inbox();
+}
+
+DaemonBridge::~DaemonBridge() {
+    stop();
+    if (inbox_) {
+        drain_and_free_inbox();
+        inlay_inbox_destroy(inbox_);
+        inbox_ = nullptr;
+    }
+}
+
+void DaemonBridge::ensure_inbox() {
+    if (inbox_) return;
+    InlayInboxDesc desc = inlay_inbox_desc_default();
+    desc.max_messages = 1024u;
+    desc.max_bytes = 64u * 1024u; // Each queued item carries an 8-byte DaemonEvent* ownership handle.
+    desc.wake_event_type = 0u;    // UI wakeup goes directly through etch::wake_up(wake_ctx_).
+    inbox_ = inlay_inbox_create(&desc);
+}
+
+void DaemonBridge::drain_and_free_inbox() {
+    if (!inbox_) return;
+    for (;;) {
+        InlayInboxMessage msg = {};
+        DaemonEvent* ptr = nullptr;
+        const InlayInboxStatus st = inlay_inbox_take(
+            inbox_, &msg, &ptr, static_cast<uint32_t>(sizeof(ptr)));
+        if (st != INLAY_INBOX_OK) break;
+        delete ptr;
+    }
+}
+
+void DaemonBridge::start(etch::Context* wake_ctx, bool enable_sse) {
+    if (running_.exchange(true)) {
+        set_wake_context(wake_ctx);
+        return;
+    }
+    if (inbox_) {
+        drain_and_free_inbox();
+        inlay_inbox_destroy(inbox_);
+        inbox_ = nullptr;
+    }
+    ensure_inbox();
+    wake_ctx_.store(wake_ctx, std::memory_order_release);
+    stop_flag_.store(false, std::memory_order_release);
+
+    worker_thread_ = std::thread(&DaemonBridge::worker_loop, this);
+    if (enable_sse) {
+        sse_thread_ = std::thread(&DaemonBridge::sse_loop, this);
+    }
+}
+
+void DaemonBridge::stop() {
+    stop_flag_.store(true, std::memory_order_release);
+    http_.cancel_sse();
+    {
+        std::lock_guard<std::mutex> lock(cmd_mu_);
+        cmd_queue_.clear();
+    }
+    cmd_cv_.notify_all();
+
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+    if (sse_thread_.joinable()) {
+        sse_thread_.join();
+    }
+    if (inbox_) {
+        inlay_inbox_close(inbox_);
+    }
+    wake_ctx_.store(nullptr, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+}
+
+void DaemonBridge::set_wake_context(etch::Context* wake_ctx) noexcept {
+    wake_ctx_.store(wake_ctx, std::memory_order_release);
+}
+
+void DaemonBridge::set_endpoint(std::string base_url, std::string admin_token) {
+    http_.set_base_url(std::move(base_url));
+    http_.set_admin_token(std::move(admin_token));
+    // Reconnect SSE stream cleanly against the updated endpoint.
+    http_.cancel_sse();
+}
+
+std::string DaemonBridge::base_url() const {
+    return http_.base_url();
+}
+
+std::string DaemonBridge::admin_token() const {
+    return http_.admin_token();
+}
+
+uint32_t DaemonBridge::pending_events() const noexcept {
+    return inbox_ ? inlay_inbox_pending(inbox_) : 0u;
+}
+
+uint32_t DaemonBridge::post_event(DaemonEvent ev) {
+    const uint32_t id = ev.request_id ? ev.request_id : next_req_id_.fetch_add(1u, std::memory_order_relaxed);
+    post_event_with_id(id, std::move(ev));
+    return id;
+}
+
+void DaemonBridge::post_event_with_id(uint32_t req_id, DaemonEvent ev) {
+    if (!inbox_) return;
+    ev.request_id = req_id;
+    const auto kind_val = static_cast<uint32_t>(ev.kind);
+    auto* heap_ev = new DaemonEvent(std::move(ev));
+    const InlayInboxStatus st = inlay_inbox_post(
+        inbox_, kind_val, req_id, &heap_ev, static_cast<uint32_t>(sizeof(heap_ev)));
+    if (st != INLAY_INBOX_OK) {
+        delete heap_ev;
+        return;
+    }
+    if (etch::Context* ctx = wake_ctx_.load(std::memory_order_acquire)) {
+        etch::wake_up(ctx);
+    }
+}
+
+std::vector<DaemonEvent> DaemonBridge::poll_events(uint32_t max_events) {
+    std::vector<DaemonEvent> out;
+    if (!inbox_) return out;
+    const uint32_t limit = max_events > 0u ? max_events : 64u;
+    for (uint32_t i = 0; i < limit; ++i) {
+        InlayInboxMessage msg = {};
+        DaemonEvent* ptr = nullptr;
+        const InlayInboxStatus st = inlay_inbox_take(
+            inbox_, &msg, &ptr, static_cast<uint32_t>(sizeof(ptr)));
+        if (st != INLAY_INBOX_OK) break;
+        if (ptr) {
+            out.push_back(std::move(*ptr));
+            delete ptr;
+        }
+    }
+    return out;
+}
+
+uint32_t DaemonBridge::enqueue(std::function<void(uint32_t)> fn) {
+    const uint32_t req_id = next_req_id_.fetch_add(1u, std::memory_order_relaxed);
+    if (!running_.load(std::memory_order_acquire)) {
+        // If bridge was not started yet, allow queueing so start() drains it.
+        std::lock_guard<std::mutex> lock(cmd_mu_);
+        cmd_queue_.push_back(Command{req_id, std::move(fn)});
+        return req_id;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cmd_mu_);
+        cmd_queue_.push_back(Command{req_id, std::move(fn)});
+    }
+    cmd_cv_.notify_one();
+    return req_id;
+}
+
+void DaemonBridge::worker_loop() {
+    while (true) {
+        Command cmd;
+        {
+            std::unique_lock<std::mutex> lock(cmd_mu_);
+            cmd_cv_.wait(lock, [this]() {
+                return stop_flag_.load(std::memory_order_acquire) || !cmd_queue_.empty();
+            });
+            if (stop_flag_.load(std::memory_order_acquire)) {
+                break;
+            }
+            cmd = std::move(cmd_queue_.front());
+            cmd_queue_.pop_front();
+        }
+        if (cmd.fn && !stop_flag_.load(std::memory_order_acquire)) {
+            cmd.fn(cmd.request_id);
+        }
+    }
+}
+
+void DaemonBridge::sse_loop() {
+    http_.stream_sse(
+        "/api/v1/events",
+        stop_flag_,
+        [this](const SseFrame& frame) {
+            if (stop_flag_.load(std::memory_order_acquire)) return;
+            if (frame.data.empty()) return;
+            const auto parsed = parse_json(frame.data);
+            if (!parsed.ok || !parsed.value.is_object()) return;
+
+            DaemonEvent ev;
+            ev.kind = DaemonEventKind::JobsUpdated;
+            ev.ok = true;
+            parse_jobs_response(parsed.value, ev.jobs, ev.active_job, &ev.sse_version);
+            post_event_with_id(0u, std::move(ev));
+        },
+        [this](bool connected, const std::string& msg) {
+            if (stop_flag_.load(std::memory_order_acquire)) return;
+            DaemonEvent ev;
+            ev.kind = DaemonEventKind::SseStatusChanged;
+            ev.ok = connected;
+            ev.sse_connected = connected;
+            ev.label = msg;
+            post_event_with_id(0u, std::move(ev));
+        });
+}
+
+uint32_t DaemonBridge::refresh_bootstrap() {
+    return enqueue([this](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::BootstrapLoaded;
+
+        const auto r_health = http_.get("/api/v1/health", 10000);
+        if (!r_health.ok()) {
+            ev.ok = false;
+            ev.error = extract_http_error(r_health, "health check failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (auto p = parse_json(r_health.body); p.ok) {
+            ev.health = parse_health(p.value);
+        }
+
+        if (const auto r_stats = http_.get("/api/v1/stats", 10000); r_stats.ok()) {
+            if (auto p = parse_json(r_stats.body); p.ok) {
+                ev.stats = parse_stats(p.value);
+            }
+        }
+        if (const auto r_works = http_.get("/api/v1/works", 15000); r_works.ok()) {
+            if (auto p = parse_json(r_works.body); p.ok) {
+                ev.works = parse_works_response(p.value);
+            }
+        }
+        if (const auto r_jobs = http_.get("/api/v1/jobs", 10000); r_jobs.ok()) {
+            if (auto p = parse_json(r_jobs.body); p.ok) {
+                parse_jobs_response(p.value, ev.jobs, ev.active_job, &ev.sse_version);
+            }
+        }
+        if (const auto r_src = http_.get("/api/v1/sources", 10000); r_src.ok()) {
+            if (auto p = parse_json(r_src.body); p.ok) {
+                parse_sources_response(p.value, ev.sources, ev.builtin_sources);
+            }
+        }
+
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
+    return enqueue([this, work_id, only_needs_review](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PagesLoaded;
+        ev.work_id = work_id;
+
+        std::string path = "/api/v1/pages";
+        bool has_q = false;
+        if (work_id > 0) {
+            path += "?work_id=" + std::to_string(work_id);
+            has_q = true;
+        }
+        if (only_needs_review) {
+            path += has_q ? "&needs_review=1" : "?needs_review=1";
+        }
+        const auto r = http_.get(path, 20000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "fetch pages failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid pages JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.pages = parse_pages_response(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
+    return enqueue([this, page_id](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PageFullLoaded;
+        ev.page_id = page_id;
+
+        const std::string base = "/api/v1/pages/" + std::to_string(page_id);
+        const auto r_dom = http_.get(base + "/dom", 30000);
+        if (!r_dom.ok()) {
+            ev.error = extract_http_error(r_dom, "fetch page DOM failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r_dom.body);
+        if (!parsed.ok) {
+            ev.error = "invalid page DOM JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        ev.work_id = ev.dom_model.summary.work_id;
+
+        if (const auto r_raw = http_.get(base + "/raw", 30000); r_raw.ok()) {
+            ev.raw_png = string_to_bytes(r_raw.body);
+        }
+        if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
+            ev.composite_png = string_to_bytes(r_comp.body);
+        }
+        if (ev.work_id > 0) {
+            const auto r_pers = http_.get("/api/v1/works/" + std::to_string(ev.work_id) + "/personas", 15000);
+            if (r_pers.ok()) {
+                if (auto p = parse_json(r_pers.body); p.ok) {
+                    ev.personas = parse_personas(p.value);
+                }
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::fetch_settings() {
+    return enqueue([this](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::SettingsLoaded;
+        const auto r = http_.get("/api/v1/settings", 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "fetch settings failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid settings JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.settings_bundle = parse_settings_bundle(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::save_settings(const JsonValue& payload_json) {
+    const std::string body = payload_json.dump();
+    return enqueue([this, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::SettingsSaved;
+        const auto r = http_.post_json("/api/v1/settings", body, 60000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "save settings failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid settings response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.settings_bundle = parse_settings_bundle(parsed.value);
+        ev.health = parse_health(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::test_llm(const JsonValue& payload_json) {
+    const std::string body = payload_json.dump();
+    return enqueue([this, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::LlmTested;
+        const auto r = http_.post_json("/api/v1/settings/test-llm", body, 45000);
+        const auto parsed = parse_json(r.body);
+        if (parsed.ok && parsed.value.is_object()) {
+            ev.test_llm_outcome = parse_test_llm_outcome(parsed.value);
+            ev.ok = ev.test_llm_outcome.ok && r.ok();
+            if (!ev.ok) {
+                ev.error = !ev.test_llm_outcome.error.empty()
+                               ? ev.test_llm_outcome.error
+                               : extract_http_error(r, "LLM test failed");
+            }
+        } else {
+            ev.ok = false;
+            ev.error = extract_http_error(r, "LLM test failed");
+            ev.test_llm_outcome.ok = false;
+            ev.test_llm_outcome.error = ev.error;
+        }
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::start_translate_job(
+    std::vector<std::string> files,
+    std::vector<std::string> ref_files,
+    std::string work_title,
+    std::string chapter_title,
+    std::string format_profile,
+    std::string target_lang,
+    bool analyze_only)
+{
+    return enqueue([this,
+                    files = std::move(files),
+                    ref_files = std::move(ref_files),
+                    work_title = std::move(work_title),
+                    chapter_title = std::move(chapter_title),
+                    format_profile = std::move(format_profile),
+                    target_lang = std::move(target_lang),
+                    analyze_only](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::JobStarted;
+
+        std::vector<std::pair<std::string, std::string>> fields;
+        if (!work_title.empty()) fields.emplace_back("work_title", work_title);
+        if (!chapter_title.empty()) fields.emplace_back("chapter_title", chapter_title);
+        if (!format_profile.empty()) fields.emplace_back("format_profile", format_profile);
+        if (!target_lang.empty()) fields.emplace_back("target_lang", target_lang);
+        if (analyze_only) fields.emplace_back("analyze_only", "1");
+
+        std::vector<MultipartFile> mp_files;
+        mp_files.reserve(files.size() + ref_files.size());
+        for (const auto& p : files) {
+            MultipartFile mf;
+            mf.field_name = "files";
+            mf.file_path = p;
+            mp_files.push_back(std::move(mf));
+        }
+        for (const auto& p : ref_files) {
+            MultipartFile mf;
+            mf.field_name = "ref_files";
+            mf.file_path = p;
+            mp_files.push_back(std::move(mf));
+        }
+
+        const auto r = http_.post_multipart("/api/v1/jobs/translate", fields, mp_files, 180000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "start translate job failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid job response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.job = parse_job_snapshot(parsed.value.at("job"));
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::start_source_translate_job(const JsonValue& payload_json) {
+    const std::string body = payload_json.dump();
+    return enqueue([this, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::JobStarted;
+        const auto r = http_.post_json("/api/v1/jobs/source-translate", body, 60000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "start source translate job failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid source job response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.job = parse_job_snapshot(parsed.value.at("job"));
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::cancel_job(std::string job_id) {
+    return enqueue([this, job_id = std::move(job_id)](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::JobCanceled;
+        const auto r = http_.post_json("/api/v1/jobs/" + job_id + "/cancel", "{}", 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "cancel job failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (auto parsed = parse_json(r.body); parsed.ok) {
+            ev.job = parse_job_snapshot(parsed.value.at("job"));
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::rerender_page(int64_t page_id, const JsonValue& payload_json) {
+    const std::string body = payload_json.dump();
+    return enqueue([this, page_id, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PageRerendered;
+        ev.page_id = page_id;
+
+        const std::string base = "/api/v1/pages/" + std::to_string(page_id);
+        const auto r = http_.post_json(base + "/rerender", body, 60000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "rerender page failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid rerender response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        ev.work_id = ev.dom_model.summary.work_id;
+        if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
+            ev.composite_png = string_to_bytes(r_comp.body);
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang) {
+    JsonValue payload = JsonValue::object();
+    if (!target_lang.empty()) {
+        payload.set("target_lang", std::move(target_lang));
+    }
+    const std::string body = payload.dump();
+    return enqueue([this, page_id, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PageRetranslated;
+        ev.page_id = page_id;
+
+        const std::string base = "/api/v1/pages/" + std::to_string(page_id);
+        const auto r = http_.post_json(base + "/translate", body, 300000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "retranslate page failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid retranslate response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        ev.work_id = ev.dom_model.summary.work_id;
+        if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
+            ev.composite_png = string_to_bytes(r_comp.body);
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::translate_box(
+    int64_t page_id,
+    std::array<int, 4> bbox,
+    std::string orientation,
+    std::string target_lang)
+{
+    JsonValue payload = JsonValue::object();
+    JsonValue::Array box_arr = {bbox[0], bbox[1], bbox[2], bbox[3]};
+    payload.set("bbox", JsonValue(std::move(box_arr)));
+    if (!orientation.empty()) payload.set("orientation", std::move(orientation));
+    if (!target_lang.empty()) payload.set("target_lang", std::move(target_lang));
+    const std::string body = payload.dump();
+
+    return enqueue([this, page_id, bbox, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::BoxTranslated;
+        ev.page_id = page_id;
+        ev.box_bbox = bbox;
+
+        const auto r = http_.post_json(
+            "/api/v1/pages/" + std::to_string(page_id) + "/translate-box", body, 120000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "translate box failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid translate-box response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.translate_box_result = parse_translate_box_result(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::delete_page(int64_t page_id) {
+    return enqueue([this, page_id](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PageDeleted;
+        ev.page_id = page_id;
+
+        const auto r = http_.del("/api/v1/pages/" + std::to_string(page_id), 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "delete page failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (auto parsed = parse_json(r.body); parsed.ok) {
+            ev.work_id = parsed.value.get_int64("work_id", 0);
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::rename_work(int64_t work_id, std::string title) {
+    JsonValue payload = JsonValue::object();
+    payload.set("title", std::move(title));
+    const std::string body = payload.dump();
+
+    return enqueue([this, work_id, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::WorkRenamed;
+        ev.work_id = work_id;
+
+        const auto r = http_.patch_json("/api/v1/works/" + std::to_string(work_id), body, 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "rename work failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (auto parsed = parse_json(r.body); parsed.ok) {
+            ev.work = parse_work(parsed.value);
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::delete_work(int64_t work_id) {
+    return enqueue([this, work_id](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::WorkDeleted;
+        ev.work_id = work_id;
+
+        const auto r = http_.del("/api/v1/works/" + std::to_string(work_id), 20000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "delete work failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::upsert_glossary(int64_t work_id, const GlossaryTerm& term) {
+    const std::string body = serialize_glossary_term(term).dump();
+    return enqueue([this, work_id, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PersonasUpdated;
+        ev.work_id = work_id;
+        ev.label = "glossary";
+
+        const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/glossary", body, 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "upsert glossary failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
+            if (auto parsed = parse_json(r_p.body); parsed.ok) {
+                ev.personas = parse_personas(parsed.value);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::upsert_character(int64_t work_id, const Character& character) {
+    const std::string body = serialize_character(character).dump();
+    return enqueue([this, work_id, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PersonasUpdated;
+        ev.work_id = work_id;
+        ev.label = "character";
+
+        const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/characters", body, 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "upsert character failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
+            if (auto parsed = parse_json(r_p.body); parsed.ok) {
+                ev.personas = parse_personas(parsed.value);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::upsert_relation(int64_t work_id, const CharacterRelation& relation) {
+    const std::string body = serialize_relation(relation).dump();
+    return enqueue([this, work_id, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::PersonasUpdated;
+        ev.work_id = work_id;
+        ev.label = "relation";
+
+        const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/relations", body, 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "upsert relation failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
+            if (auto parsed = parse_json(r_p.body); parsed.ok) {
+                ev.personas = parse_personas(parsed.value);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::create_source(const ComicSource& source) {
+    const std::string body = serialize_comic_source(source).dump();
+    return enqueue([this, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::SourcesUpdated;
+        ev.label = "created";
+
+        const auto r = http_.post_json("/api/v1/sources", body, 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "create source failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_list = http_.get("/api/v1/sources", 15000); r_list.ok()) {
+            if (auto parsed = parse_json(r_list.body); parsed.ok) {
+                parse_sources_response(parsed.value, ev.sources, ev.builtin_sources);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::delete_source(int64_t source_id) {
+    return enqueue([this, source_id](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::SourcesUpdated;
+        ev.label = "deleted";
+
+        const auto r = http_.del("/api/v1/sources/" + std::to_string(source_id), 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "delete source failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_list = http_.get("/api/v1/sources", 15000); r_list.ok()) {
+            if (auto parsed = parse_json(r_list.body); parsed.ok) {
+                parse_sources_response(parsed.value, ev.sources, ev.builtin_sources);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::probe_source(const JsonValue& probe_payload) {
+    const std::string body = probe_payload.dump();
+    return enqueue([this, body](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::SourceProbed;
+
+        const auto r = http_.post_json("/api/v1/sources/probe", body, 45000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "probe source failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid probe response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.browse_result = parse_source_browse_result(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::export_file(std::string url_path, std::string save_to_disk_path, std::string label) {
+    return enqueue([this,
+                    url_path = std::move(url_path),
+                    save_to_disk_path = std::move(save_to_disk_path),
+                    label = std::move(label)](uint32_t req_id) {
+        DaemonEvent ev;
+        ev.kind = DaemonEventKind::FileExported;
+        ev.label = label;
+        ev.saved_path = save_to_disk_path;
+
+        const auto r = http_.get(url_path, 120000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "export download failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        std::string write_err;
+        if (!write_file_atomic(save_to_disk_path, r.body, write_err)) {
+            ev.error = std::move(write_err);
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.bytes_written = r.body.size();
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+} // namespace prismt

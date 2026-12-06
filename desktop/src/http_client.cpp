@@ -1,0 +1,827 @@
+#include "http_client.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <winhttp.h>
+#endif
+
+namespace prismt {
+
+namespace {
+
+std::string trim_ascii(std::string_view s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(s.substr(start, end - start));
+}
+
+std::string normalize_base_url(std::string url) {
+    url = trim_ascii(url);
+    while (!url.empty() && url.back() == '/') {
+        url.pop_back();
+    }
+    if (url.empty()) {
+        return "http://127.0.0.1:3090";
+    }
+    return url;
+}
+
+std::string guess_content_type(std::string_view filename) {
+    const size_t dot = filename.rfind('.');
+    if (dot == std::string_view::npos) return "application/octet-stream";
+    std::string ext(filename.substr(dot));
+    for (char& c : ext) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".bmp") return "image/bmp";
+    if (ext == ".cbz" || ext == ".zip") return "application/zip";
+    if (ext == ".json") return "application/json";
+    return "application/octet-stream";
+}
+
+std::string escape_multipart_attr(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '"' || c == '\\' || c == '\r' || c == '\n') {
+            out.push_back('_');
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool is_loopback_host(std::string_view host) {
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+}
+
+#ifdef _WIN32
+
+std::wstring utf8_to_wide(std::string_view s) {
+    if (s.empty()) return {};
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::string wide_to_utf8(std::wstring_view ws) {
+    if (ws.empty()) return {};
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string format_win32_error(DWORD code) {
+    wchar_t* buf = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_FROM_HMODULE;
+    HMODULE winhttp_mod = GetModuleHandleW(L"winhttp.dll");
+    const DWORD len = FormatMessageW(
+        flags, winhttp_mod, code, 0, reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    std::string msg;
+    if (len > 0 && buf) {
+        msg = trim_ascii(wide_to_utf8(std::wstring_view(buf, len)));
+        LocalFree(buf);
+    } else {
+        msg = "WinHTTP error " + std::to_string(code);
+    }
+    return msg;
+}
+
+struct ParsedUrl {
+    bool is_https = false;
+    std::string host_utf8;
+    std::wstring host;
+    INTERNET_PORT port = 80;
+    std::wstring path_and_query;
+    bool valid = false;
+};
+
+ParsedUrl parse_full_url(const std::string& base_url, std::string_view rel_path) {
+    ParsedUrl out;
+    std::string full = base_url;
+    if (!rel_path.empty()) {
+        if (rel_path.starts_with("http://") || rel_path.starts_with("https://")) {
+            full = std::string(rel_path);
+        } else {
+            if (rel_path.front() != '/') full.push_back('/');
+            full.append(rel_path);
+        }
+    }
+    const std::wstring wfull = utf8_to_wide(full);
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwSchemeLength = static_cast<DWORD>(-1);
+    uc.dwHostNameLength = static_cast<DWORD>(-1);
+    uc.dwUrlPathLength = static_cast<DWORD>(-1);
+    uc.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (!WinHttpCrackUrl(wfull.c_str(), static_cast<DWORD>(wfull.size()), 0, &uc)) {
+        return out;
+    }
+    out.is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    out.host = std::wstring(uc.lpszHostName, uc.dwHostNameLength);
+    out.host_utf8 = wide_to_utf8(out.host);
+    out.port = uc.nPort;
+    out.path_and_query = std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength);
+    if (uc.dwExtraInfoLength > 0 && uc.lpszExtraInfo) {
+        out.path_and_query.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    }
+    if (out.path_and_query.empty()) {
+        out.path_and_query = L"/";
+    }
+    out.valid = !out.host.empty();
+    return out;
+}
+
+struct ScopedWinHttpHandle {
+    HINTERNET h = nullptr;
+    ScopedWinHttpHandle() = default;
+    explicit ScopedWinHttpHandle(HINTERNET handle) noexcept : h(handle) {}
+    ~ScopedWinHttpHandle() { reset(); }
+    ScopedWinHttpHandle(const ScopedWinHttpHandle&) = delete;
+    ScopedWinHttpHandle& operator=(const ScopedWinHttpHandle&) = delete;
+    void reset(HINTERNET next = nullptr) noexcept {
+        if (h) WinHttpCloseHandle(h);
+        h = next;
+    }
+    explicit operator bool() const noexcept { return h != nullptr; }
+};
+
+std::string query_header_utf8(HINTERNET req, DWORD info_level) {
+    DWORD size = 0;
+    WinHttpQueryHeaders(req, info_level, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) {
+        return {};
+    }
+    std::wstring buf(size / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(req, info_level, WINHTTP_HEADER_NAME_BY_INDEX, buf.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
+        return {};
+    }
+    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+    return wide_to_utf8(buf);
+}
+
+#endif // _WIN32
+
+bool read_file_bytes(const std::string& utf8_path, std::vector<uint8_t>& out, std::string& err) {
+#ifdef _WIN32
+    const std::filesystem::path p(utf8_to_wide(utf8_path));
+#else
+    const std::filesystem::path p(utf8_path);
+#endif
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        err = "cannot open file: " + utf8_path;
+        return false;
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 0) {
+        err = "cannot determine file size: " + utf8_path;
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0 && !ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+        err = "failed reading file: " + utf8_path;
+        return false;
+    }
+    return true;
+}
+
+void sleep_interruptible(int total_ms, const std::atomic<bool>& stop_flag) {
+    int slept = 0;
+    while (slept < total_ms && !stop_flag.load(std::memory_order_acquire)) {
+        const int step = std::min(50, total_ms - slept);
+        std::this_thread::sleep_for(std::chrono::milliseconds(step));
+        slept += step;
+    }
+}
+
+} // namespace
+
+HttpClient::HttpClient(std::string base_url, std::string admin_token)
+    : base_url_(normalize_base_url(std::move(base_url))),
+      admin_token_(trim_ascii(admin_token)) {}
+
+HttpClient::~HttpClient() {
+    cancel_sse();
+}
+
+void HttpClient::set_base_url(std::string base_url) {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    base_url_ = normalize_base_url(std::move(base_url));
+}
+
+std::string HttpClient::base_url() const {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    return base_url_;
+}
+
+void HttpClient::set_admin_token(std::string token) {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    admin_token_ = trim_ascii(token);
+}
+
+std::string HttpClient::admin_token() const {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    return admin_token_;
+}
+
+void HttpClient::set_timeouts_ms(int resolve_ms, int connect_ms, int send_ms, int receive_ms) {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    resolve_timeout_ms_ = resolve_ms;
+    connect_timeout_ms_ = connect_ms;
+    send_timeout_ms_ = send_ms;
+    receive_timeout_ms_ = receive_ms;
+}
+
+HttpResponse HttpClient::get(std::string_view path, int receive_timeout_ms) {
+    return send_request("GET", path, {}, nullptr, 0, receive_timeout_ms);
+}
+
+HttpResponse HttpClient::post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms) {
+    return send_request("POST", path, "application/json; charset=utf-8", json_body.data(), json_body.size(), receive_timeout_ms);
+}
+
+HttpResponse HttpClient::patch_json(std::string_view path, const std::string& json_body, int receive_timeout_ms) {
+    return send_request("PATCH", path, "application/json; charset=utf-8", json_body.data(), json_body.size(), receive_timeout_ms);
+}
+
+HttpResponse HttpClient::del(std::string_view path, int receive_timeout_ms) {
+    return send_request("DELETE", path, {}, nullptr, 0, receive_timeout_ms);
+}
+
+HttpResponse HttpClient::post_multipart(
+    std::string_view path,
+    const std::vector<std::pair<std::string, std::string>>& fields,
+    const std::vector<MultipartFile>& files,
+    int receive_timeout_ms)
+{
+    const std::string boundary = "----PrismTDesktopBoundary7f4a9c2e8b1d";
+    std::string body;
+    body.reserve(4096);
+
+    for (const auto& kv : fields) {
+        body.append("--");
+        body.append(boundary);
+        body.append("\r\nContent-Disposition: form-data; name=\"");
+        body.append(escape_multipart_attr(kv.first));
+        body.append("\"\r\n\r\n");
+        body.append(kv.second);
+        body.append("\r\n");
+    }
+
+    for (const auto& f : files) {
+        std::vector<uint8_t> loaded;
+        const uint8_t* ptr = f.bytes.data();
+        size_t len = f.bytes.size();
+        if (f.bytes.empty() && !f.file_path.empty()) {
+            std::string read_err;
+            if (!read_file_bytes(f.file_path, loaded, read_err)) {
+                HttpResponse r;
+                r.error = std::move(read_err);
+                return r;
+            }
+            ptr = loaded.data();
+            len = loaded.size();
+        }
+        std::string fname = f.filename;
+        if (fname.empty() && !f.file_path.empty()) {
+#ifdef _WIN32
+            fname = wide_to_utf8(std::filesystem::path(utf8_to_wide(f.file_path)).filename().wstring());
+#else
+            fname = std::filesystem::path(f.file_path).filename().string();
+#endif
+        }
+        if (fname.empty()) fname = "upload.bin";
+        const std::string ctype = !f.content_type.empty() ? f.content_type : guess_content_type(fname);
+
+        body.append("--");
+        body.append(boundary);
+        body.append("\r\nContent-Disposition: form-data; name=\"");
+        body.append(escape_multipart_attr(f.field_name.empty() ? std::string_view("files") : std::string_view(f.field_name)));
+        body.append("\"; filename=\"");
+        body.append(escape_multipart_attr(fname));
+        body.append("\"\r\nContent-Type: ");
+        body.append(ctype);
+        body.append("\r\n\r\n");
+        if (ptr && len > 0) {
+            body.append(reinterpret_cast<const char*>(ptr), len);
+        }
+        body.append("\r\n");
+    }
+
+    body.append("--");
+    body.append(boundary);
+    body.append("--\r\n");
+
+    const std::string ct_header = "multipart/form-data; boundary=" + boundary;
+    return send_request("POST", path, ct_header, body.data(), body.size(), receive_timeout_ms);
+}
+
+HttpResponse HttpClient::send_request(
+    std::string_view method,
+    std::string_view path,
+    std::string_view content_type,
+    const void* body_data,
+    size_t body_size,
+    int receive_timeout_ms)
+{
+    HttpResponse resp;
+#ifndef _WIN32
+    (void)method;
+    (void)path;
+    (void)content_type;
+    (void)body_data;
+    (void)body_size;
+    (void)receive_timeout_ms;
+    resp.error = "WinHTTP backend is only available on Windows";
+    return resp;
+#else
+    std::string base;
+    std::string token;
+    int resolve_ms = 5000;
+    int connect_ms = 5000;
+    int send_ms = 30000;
+    int default_recv_ms = 30000;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mu_);
+        base = base_url_;
+        token = admin_token_;
+        resolve_ms = resolve_timeout_ms_;
+        connect_ms = connect_timeout_ms_;
+        send_ms = send_timeout_ms_;
+        default_recv_ms = receive_timeout_ms_;
+    }
+    const int recv_ms = receive_timeout_ms > 0 ? receive_timeout_ms : default_recv_ms;
+
+    const ParsedUrl url = parse_full_url(base, path);
+    if (!url.valid) {
+        resp.error = "invalid URL: " + base + std::string(path);
+        return resp;
+    }
+
+    const DWORD access_type = is_loopback_host(url.host_utf8)
+                                  ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                                  : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    ScopedWinHttpHandle session(WinHttpOpen(
+        L"PrismT-Desktop/1.0",
+        access_type,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0));
+    if (!session) {
+        resp.error = "WinHttpOpen failed: " + format_win32_error(GetLastError());
+        return resp;
+    }
+    WinHttpSetTimeouts(session.h, resolve_ms, connect_ms, send_ms, recv_ms);
+
+    ScopedWinHttpHandle conn(WinHttpConnect(session.h, url.host.c_str(), url.port, 0));
+    if (!conn) {
+        resp.error = "WinHttpConnect failed: " + format_win32_error(GetLastError());
+        return resp;
+    }
+
+    const DWORD req_flags = url.is_https ? WINHTTP_FLAG_SECURE : 0;
+    const std::wstring wmethod = utf8_to_wide(method);
+    ScopedWinHttpHandle req(WinHttpOpenRequest(
+        conn.h,
+        wmethod.c_str(),
+        url.path_and_query.c_str(),
+        nullptr,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        req_flags));
+    if (!req) {
+        resp.error = "WinHttpOpenRequest failed: " + format_win32_error(GetLastError());
+        return resp;
+    }
+
+    std::wstring headers;
+    if (!content_type.empty()) {
+        headers += L"Content-Type: " + utf8_to_wide(content_type) + L"\r\n";
+    }
+    if (!token.empty()) {
+        headers += L"X-Prism-Token: " + utf8_to_wide(token) + L"\r\n";
+    }
+    if (!headers.empty()) {
+        WinHttpAddRequestHeaders(
+            req.h,
+            headers.c_str(),
+            static_cast<DWORD>(headers.size()),
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+
+    if (body_size > (256u * 1024u * 1024u)) {
+        resp.error = "request body exceeds 256 MiB limit";
+        return resp;
+    }
+
+    const DWORD total_len = static_cast<DWORD>(body_size);
+    const BOOL sent = WinHttpSendRequest(
+        req.h,
+        WINHTTP_NO_ADDITIONAL_HEADERS,
+        0,
+        WINHTTP_NO_REQUEST_DATA,
+        0,
+        total_len,
+        0);
+    if (!sent) {
+        resp.error = "WinHttpSendRequest failed: " + format_win32_error(GetLastError());
+        return resp;
+    }
+
+    if (body_data && body_size > 0) {
+        const auto* bytes = static_cast<const uint8_t*>(body_data);
+        size_t offset = 0;
+        while (offset < body_size) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(body_size - offset, 65536u));
+            DWORD written = 0;
+            if (!WinHttpWriteData(req.h, bytes + offset, chunk, &written)) {
+                resp.error = "WinHttpWriteData failed: " + format_win32_error(GetLastError());
+                return resp;
+            }
+            offset += written;
+        }
+    }
+
+    if (!WinHttpReceiveResponse(req.h, nullptr)) {
+        resp.error = "WinHttpReceiveResponse failed: " + format_win32_error(GetLastError());
+        return resp;
+    }
+
+    DWORD status_code = 0;
+    DWORD status_size = sizeof(status_code);
+    if (WinHttpQueryHeaders(
+            req.h,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status_code,
+            &status_size,
+            WINHTTP_NO_HEADER_INDEX)) {
+        resp.status = static_cast<int>(status_code);
+    }
+    resp.content_type = query_header_utf8(req.h, WINHTTP_QUERY_CONTENT_TYPE);
+
+    std::string out_body;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+            resp.error = "WinHttpQueryDataAvailable failed: " + format_win32_error(GetLastError());
+            return resp;
+        }
+        if (avail == 0) break;
+
+        const size_t old_sz = out_body.size();
+        out_body.resize(old_sz + avail);
+        DWORD read_bytes = 0;
+        if (!WinHttpReadData(req.h, out_body.data() + old_sz, avail, &read_bytes)) {
+            resp.error = "WinHttpReadData failed: " + format_win32_error(GetLastError());
+            return resp;
+        }
+        out_body.resize(old_sz + read_bytes);
+        if (read_bytes == 0) break;
+    }
+    resp.body = std::move(out_body);
+    return resp;
+#endif
+}
+
+void HttpClient::cancel_sse() {
+#ifdef _WIN32
+    HINTERNET to_close = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(sse_mu_);
+        to_close = static_cast<HINTERNET>(active_sse_req_);
+        active_sse_req_ = nullptr;
+    }
+    if (to_close) {
+        WinHttpCloseHandle(to_close);
+    }
+#endif
+}
+
+void HttpClient::stream_sse(
+    std::string_view path,
+    const std::atomic<bool>& stop_flag,
+    const std::function<void(const SseFrame&)>& on_event,
+    const std::function<void(bool connected, const std::string& status_msg)>& on_state)
+{
+#ifndef _WIN32
+    (void)path;
+    (void)stop_flag;
+    (void)on_event;
+    if (on_state) on_state(false, "WinHTTP SSE unavailable on non-Windows platform");
+#else
+    int backoff_ms = 500;
+    while (!stop_flag.load(std::memory_order_acquire)) {
+        std::string base;
+        std::string token;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mu_);
+            base = base_url_;
+            token = admin_token_;
+        }
+
+        const ParsedUrl url = parse_full_url(base, path);
+        if (!url.valid) {
+            if (on_state) on_state(false, "invalid SSE URL");
+            sleep_interruptible(backoff_ms, stop_flag);
+            backoff_ms = std::min(backoff_ms * 2, 5000);
+            continue;
+        }
+
+        const DWORD access_type = is_loopback_host(url.host_utf8)
+                                      ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                                      : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+        ScopedWinHttpHandle session(WinHttpOpen(
+            L"PrismT-Desktop-SSE/1.0",
+            access_type,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0));
+        if (!session) {
+            if (on_state) on_state(false, "SSE session failed");
+            sleep_interruptible(backoff_ms, stop_flag);
+            backoff_ms = std::min(backoff_ms * 2, 5000);
+            continue;
+        }
+        // prismtd sends keepalive comments every 20s; 35s receive timeout detects dead sockets cleanly.
+        WinHttpSetTimeouts(session.h, 5000, 5000, 10000, 35000);
+
+        ScopedWinHttpHandle conn(WinHttpConnect(session.h, url.host.c_str(), url.port, 0));
+        if (!conn) {
+            if (on_state) on_state(false, "SSE connect failed");
+            sleep_interruptible(backoff_ms, stop_flag);
+            backoff_ms = std::min(backoff_ms * 2, 5000);
+            continue;
+        }
+
+        const DWORD req_flags = url.is_https ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET raw_req = WinHttpOpenRequest(
+            conn.h,
+            L"GET",
+            url.path_and_query.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            req_flags);
+        if (!raw_req) {
+            if (on_state) on_state(false, "SSE request open failed");
+            sleep_interruptible(backoff_ms, stop_flag);
+            backoff_ms = std::min(backoff_ms * 2, 5000);
+            continue;
+        }
+
+        std::wstring hdrs = L"Accept: text/event-stream\r\nCache-Control: no-cache\r\n";
+        if (!token.empty()) {
+            hdrs += L"X-Prism-Token: " + utf8_to_wide(token) + L"\r\n";
+        }
+        WinHttpAddRequestHeaders(
+            raw_req,
+            hdrs.c_str(),
+            static_cast<DWORD>(hdrs.size()),
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+        {
+            std::lock_guard<std::mutex> lock(sse_mu_);
+            if (stop_flag.load(std::memory_order_acquire)) {
+                WinHttpCloseHandle(raw_req);
+                break;
+            }
+            active_sse_req_ = raw_req;
+        }
+
+        auto release_req = [this, raw_req]() {
+            HINTERNET to_close = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(sse_mu_);
+                if (active_sse_req_ == raw_req) {
+                    active_sse_req_ = nullptr;
+                    to_close = raw_req;
+                }
+            }
+            if (to_close) {
+                WinHttpCloseHandle(to_close);
+            }
+        };
+
+        bool connected = false;
+        if (WinHttpSendRequest(raw_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(raw_req, nullptr)) {
+            DWORD status_code = 0;
+            DWORD status_sz = sizeof(status_code);
+            WinHttpQueryHeaders(
+                raw_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &status_code,
+                &status_sz,
+                WINHTTP_NO_HEADER_INDEX);
+            if (status_code >= 200 && status_code < 300) {
+                connected = true;
+                backoff_ms = 500;
+                if (on_state) on_state(true, "SSE connected");
+
+                std::string buffer;
+                std::string cur_event;
+                std::string cur_data;
+                char chunk[4096];
+
+                auto dispatch_if_ready = [&]() {
+                    if (!cur_data.empty() || !cur_event.empty()) {
+                        if (!cur_data.empty() && cur_data.back() == '\n') {
+                            cur_data.pop_back();
+                        }
+                        if (on_event) {
+                            on_event(SseFrame{cur_event.empty() ? std::string("message") : cur_event, cur_data});
+                        }
+                        cur_event.clear();
+                        cur_data.clear();
+                    }
+                };
+
+                while (!stop_flag.load(std::memory_order_acquire)) {
+                    DWORD read_bytes = 0;
+                    const BOOL ok = WinHttpReadData(raw_req, chunk, sizeof(chunk), &read_bytes);
+                    if (!ok) {
+                        const DWORD err = GetLastError();
+                        if (err == ERROR_WINHTTP_TIMEOUT && !stop_flag.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (read_bytes == 0) {
+                        break;
+                    }
+                    buffer.append(chunk, read_bytes);
+
+                    size_t pos = 0;
+                    while (true) {
+                        const size_t nl = buffer.find('\n', pos);
+                        if (nl == std::string::npos) break;
+                        std::string_view line(buffer.data() + pos, nl - pos);
+                        if (!line.empty() && line.back() == '\r') {
+                            line.remove_suffix(1);
+                        }
+                        pos = nl + 1;
+
+                        if (line.empty()) {
+                            dispatch_if_ready();
+                        } else if (line.front() == ':') {
+                            // SSE comment / keepalive frame.
+                        } else if (line.starts_with("event:")) {
+                            std::string_view val = line.substr(6);
+                            if (!val.empty() && val.front() == ' ') val.remove_prefix(1);
+                            cur_event = std::string(val);
+                        } else if (line.starts_with("data:")) {
+                            std::string_view val = line.substr(5);
+                            if (!val.empty() && val.front() == ' ') val.remove_prefix(1);
+                            cur_data.append(val);
+                            cur_data.push_back('\n');
+                        }
+                    }
+                    if (pos > 0) {
+                        buffer.erase(0, pos);
+                    }
+                }
+            }
+        }
+
+        release_req();
+        if (stop_flag.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (on_state) {
+            on_state(false, connected ? "SSE disconnected; reconnecting..." : "Daemon offline; retrying SSE...");
+        }
+        sleep_interruptible(backoff_ms, stop_flag);
+        backoff_ms = std::min(backoff_ms * 2, 5000);
+    }
+#endif
+}
+
+std::string discover_local_admin_token(const std::string& hint_dir) {
+    if (const char* env_tok = std::getenv("PRISM_T_ADMIN_TOKEN")) {
+        const std::string t = trim_ascii(env_tok);
+        if (!t.empty()) return t;
+    }
+
+    std::vector<std::filesystem::path> candidates;
+    if (!hint_dir.empty()) {
+#ifdef _WIN32
+        const std::filesystem::path h(utf8_to_wide(hint_dir));
+#else
+        const std::filesystem::path h(hint_dir);
+#endif
+        candidates.push_back(h / "data" / "admin.key");
+        candidates.push_back(h / "admin.key");
+    }
+    candidates.push_back(std::filesystem::path("data") / "admin.key");
+    candidates.push_back(std::filesystem::path("..") / "data" / "admin.key");
+    candidates.push_back(std::filesystem::path("..") / ".." / "data" / "admin.key");
+
+    for (const auto& p : candidates) {
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) continue;
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) continue;
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string tok = trim_ascii(oss.str());
+        if (!tok.empty()) return tok;
+    }
+    return {};
+}
+
+bool launch_local_prismtd(
+    const std::string& repo_root,
+    const std::string& listen_addr,
+    std::string* out_error)
+{
+#ifndef _WIN32
+    (void)repo_root;
+    (void)listen_addr;
+    if (out_error) *out_error = "launch_local_prismtd is only supported on Windows";
+    return false;
+#else
+    std::vector<std::filesystem::path> exe_candidates;
+    if (!repo_root.empty()) {
+        const std::filesystem::path root(utf8_to_wide(repo_root));
+        exe_candidates.push_back(root / L"prismtd.exe");
+    }
+    exe_candidates.push_back(std::filesystem::path(L"prismtd.exe"));
+    exe_candidates.push_back(std::filesystem::path(L"..") / L"prismtd.exe");
+    exe_candidates.push_back(std::filesystem::path(L"..") / L".." / L"prismtd.exe");
+
+    std::filesystem::path found_exe;
+    std::error_code ec;
+    for (const auto& cand : exe_candidates) {
+        if (std::filesystem::exists(cand, ec)) {
+            found_exe = std::filesystem::absolute(cand, ec);
+            break;
+        }
+    }
+    if (found_exe.empty()) {
+        if (out_error) *out_error = "prismtd.exe not found in repository root";
+        return false;
+    }
+
+    const std::wstring wlisten = utf8_to_wide(listen_addr.empty() ? std::string("127.0.0.1:3090") : listen_addr);
+    std::wstring cmd = L"\"" + found_exe.wstring() + L"\" serve --listen " + wlisten;
+    std::wstring work_dir = !repo_root.empty()
+                                ? std::filesystem::path(utf8_to_wide(repo_root)).wstring()
+                                : found_exe.parent_path().wstring();
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    const BOOL ok = CreateProcessW(
+        found_exe.c_str(),
+        cmd.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW | DETACHED_PROCESS,
+        nullptr,
+        work_dir.empty() ? nullptr : work_dir.c_str(),
+        &si,
+        &pi);
+    if (!ok) {
+        if (out_error) *out_error = "CreateProcessW failed: " + format_win32_error(GetLastError());
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#endif
+}
+
+} // namespace prismt
