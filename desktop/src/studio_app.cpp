@@ -230,6 +230,7 @@ void populate_demo_raw_dom(PageDomModel& dom) {
         nj.set("target_segments", JsonValue::array());
         nj.set("char_budget_min", n.char_budget_min);
         nj.set("char_budget_max", n.char_budget_max);
+        nj.set("keep_original", n.keep_original);
 
         JsonValue sj = JsonValue::object();
         sj.set("orientation", n.style.orientation);
@@ -243,6 +244,8 @@ void populate_demo_raw_dom(PageDomModel& dom) {
         sj.set("outline_width_px", n.style.outline_width_px);
         sj.set("blend_alpha", n.style.blend_alpha);
         sj.set("blend_mode", n.style.blend_mode);
+        sj.set("font_weight", normalize_font_weight(n.style.font_weight));
+        sj.set("source_font_size_px", n.style.source_font_size_px);
         nj.set("style", std::move(sj));
 
         JsonValue uj = JsonValue::object();
@@ -501,7 +504,7 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
     icons_ = init_studio_icons(ctx_);
     fx_.init(ctx_);
     canvas_.init(ctx_);
-    inlay_panels_.init(ctx_);
+    inlay_panels_.init(ctx_, opts.initial_right_tab == RightDockTab::Quality);
 
     state_.reduced_motion = fx_.reduced_motion();
 
@@ -514,19 +517,12 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
     } else {
         bridge_.start(ctx_, !state_.headless_mode);
         if (opts.autostart_daemon && is_local_server_url(state_.server_url)) {
-            if (!is_daemon_listening(state_.server_url, 250)) {
-                std::string launch_err;
-                if (launch_local_prismtd(state_.repo_root, strip_scheme_host_port(state_.server_url), &launch_err, &managed_daemon_)) {
-                    state_.daemon_launching = true;
-                    state_.daemon_launch_failed = false;
-                    state_.daemon_launch_error.clear();
-                    state_.daemon_launch_elapsed_s = 0.0f;
-                    state_.daemon_retry_accum_s = 0.0f;
-                } else {
-                    state_.daemon_launch_failed = true;
-                    state_.daemon_launch_error = launch_err;
-                }
-            }
+            state_.daemon_launching = true;
+            state_.daemon_launch_failed = false;
+            state_.daemon_launch_error.clear();
+            state_.daemon_launch_elapsed_s = 0.0f;
+            state_.daemon_retry_accum_s = 0.0f;
+            bridge_.ensure_local_daemon(state_.repo_root, state_.server_url, 80);
         }
         bridge_.refresh_bootstrap();
     }
@@ -543,6 +539,7 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
 void StudioApp::shutdown() {
     if (!initialized_) return;
     bridge_.stop();
+    (void)bridge_.poll_events(1024u);
     managed_daemon_.terminate();
     inlay_panels_.shutdown();
     canvas_.shutdown(ctx_);
@@ -832,7 +829,10 @@ void StudioApp::load_demo_workspace() {
 
     sync_node_draft_if_needed_();
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
-    inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
+    if (inlay_panels_.quality_surface() != nullptr || state_.right_tab == RightDockTab::Quality) {
+        inlay_panels_.ensure_quality_surface();
+        inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
+    }
 }
 
 void StudioApp::trigger_demo_burst(const char* custom_sfx) noexcept {
@@ -1174,6 +1174,27 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
     const UiLang lang = state_.ui_lang;
 
     std::visit(Overloaded{
+        [&](LocalDaemonReadyPayload& p) {
+            if (!ev.ok) {
+                state_.daemon_launching = false;
+                state_.daemon_launch_failed = true;
+                state_.daemon_launch_error = ev.error;
+                if (!state_.headless_mode) {
+                    push_toast_(tr_cstr(lang, "服务启动失败", "Service Launch Failed"), ev.error, ToastLevel::Error);
+                }
+                return;
+            }
+            if (p.process) {
+                managed_daemon_ = std::move(*p.process);
+            }
+            if (p.launched && !state_.daemon_online) {
+                state_.daemon_launching = true;
+                state_.daemon_launch_failed = false;
+                state_.daemon_launch_error.clear();
+                state_.daemon_retry_accum_s = 0.0f;
+                bridge_.refresh_bootstrap();
+            }
+        },
         [&](BootstrapLoadedPayload& p) {
             state_.daemon_online = ev.ok;
             if (!ev.ok) {
@@ -2005,7 +2026,8 @@ void StudioApp::tick_background_polls_(float dt) {
     if (state_.daemon_launching && !state_.daemon_online) {
         state_.daemon_launch_elapsed_s += safe_dt;
         state_.daemon_retry_accum_s += safe_dt;
-        if (state_.daemon_retry_accum_s >= 0.45f) {
+        const float retry_interval = (state_.daemon_launch_elapsed_s < 3.0f) ? 0.25f : 0.45f;
+        if (state_.daemon_retry_accum_s >= retry_interval) {
             state_.daemon_retry_accum_s = 0.0f;
             refresh_local_token_if_needed_();
             bridge_.refresh_bootstrap();
@@ -2602,7 +2624,10 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     tick_toasts_(dt);
 
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
-    inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
+    if (inlay_panels_.quality_surface() != nullptr || state_.right_tab == RightDockTab::Quality) {
+        inlay_panels_.ensure_quality_surface();
+        inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
+    }
 
     const etch::Vec2 shake = fx_.shake_offset();
     const bool apply_shake = (std::fabs(shake.x) > 0.05f || std::fabs(shake.y) > 0.05f);

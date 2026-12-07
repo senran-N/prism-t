@@ -77,6 +77,12 @@ struct RubyPair {
     bool operator==(const RubyPair&) const noexcept = default;
 };
 
+constexpr int normalize_font_weight(int weight) noexcept {
+    if (weight < 100) return 0;
+    const int clamped = (weight > 900) ? 900 : weight;
+    return ((clamped + 10) / 20) * 20;
+}
+
 struct StyleSpecView {
     std::string orientation = "vertical";
     std::string font_category = "gothic";
@@ -95,6 +101,7 @@ struct StyleSpecView {
     double ink_density_orig = 0.0;
     std::string hollow_mode;
     double weight_scale = 1.0;
+    int font_weight = 0;
     double source_font_size_px = 0.0;
 
     bool operator==(const StyleSpecView&) const noexcept = default;
@@ -184,6 +191,7 @@ struct TextNodeView {
     std::vector<RubyPair> target_ruby_pairs;
     int char_budget_min = 0;
     int char_budget_max = 0;
+    bool keep_original = false;
     StyleSpecView style;
     UncertaintyView uncertainty;
     bool has_clean_z0 = false;

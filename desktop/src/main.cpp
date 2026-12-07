@@ -405,7 +405,7 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
     }
     guard.quit_sdl = true;
 
-    const Uint64 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    const Uint64 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
     guard.window = etch::create_desktop_window(
         "Prism-T",
         static_cast<float>(opts.width),
@@ -455,6 +455,9 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
     RefreshCallbackGuard refresh_guard{guard.ctx};
     etch::set_window_refresh_callback(guard.ctx, &on_window_refresh, &runner);
 
+    render_one_window_frame(&runner, 0.0f);
+    SDL_ShowWindow(guard.window);
+    SDL_RaiseWindow(guard.window);
     render_one_window_frame(&runner, 0.0f);
 
     Uint64 prev_ns = SDL_GetTicksNS();

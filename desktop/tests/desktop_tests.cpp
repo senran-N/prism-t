@@ -3449,6 +3449,251 @@ void test_setup_ux_welcome_and_settings_controls() {
     etch::set_current_context(nullptr);
 }
 
+void test_keep_original_and_font_weight_controls() {
+    using namespace prismt;
+
+    CHECK(normalize_font_weight(-10) == 0);
+    CHECK(normalize_font_weight(0) == 0);
+    CHECK(normalize_font_weight(80) == 0);
+    CHECK(normalize_font_weight(99) == 0);
+    CHECK(normalize_font_weight(100) == 100);
+    CHECK(normalize_font_weight(645) == 640);
+    CHECK(normalize_font_weight(650) == 660);
+    CHECK(normalize_font_weight(980) == 900);
+
+    const std::string dom_json = R"({
+        "summary": {"id": 88, "work_id": 1, "filename": "p1.png", "width": 800, "height": 1200},
+        "dom": {
+            "width": 800,
+            "height": 1200,
+            "target_lang": "zh-CN",
+            "nodes": [
+                {
+                    "id": "node_001",
+                    "reading_order": 1,
+                    "bbox": [40, 50, 120, 80],
+                    "source_text": "第13話",
+                    "target_text": "第13话",
+                    "keep_original": true,
+                    "style": {
+                        "orientation": "horizontal",
+                        "font_category": "gothic_bold",
+                        "font_weight": 760,
+                        "source_font_size_px": 30.0
+                    },
+                    "patches": {
+                        "clean_z0_png_b64": "KEEP_ME_Z0",
+                        "render_fingerprint": "orig_fp"
+                    }
+                }
+            ]
+        }
+    })";
+    const auto parsed = parse_json(dom_json);
+    CHECK(parsed.ok);
+    PageDomModel model = PageDomModel::parse_from_page_dom_response(parsed.value);
+    CHECK(model.nodes.size() == 1u);
+    CHECK(model.nodes[0].keep_original == true);
+    CHECK(model.nodes[0].style.font_weight == 760);
+
+    NodeDraft draft;
+    draft.sync_from(88, 0, model.nodes[0]);
+    CHECK(draft.keep_original == true);
+    CHECK(draft.font_weight == 760);
+
+    draft.keep_original = false;
+    draft.font_weight = 640;
+    TextNodeView updated = model.nodes[0];
+    draft.apply_to(updated);
+    CHECK(updated.keep_original == false);
+    CHECK(updated.style.font_weight == 640);
+    CHECK(model.apply_node_edit(0, updated));
+
+    const JsonValue& raw0 = model.raw_dom.at("nodes").at(0);
+    CHECK(raw0.get_bool("keep_original", true) == false);
+    CHECK(raw0.at("style").get_int("font_weight", -1) == 640);
+    CHECK(raw0.at("patches").get_string("clean_z0_png_b64") == "KEEP_ME_Z0");
+
+    // Auto font_weight (0) round-trip and manual node serialization
+    draft.font_weight = 0;
+    draft.keep_original = true;
+    draft.apply_to(updated);
+    CHECK(model.apply_node_edit(0, updated));
+    CHECK(model.raw_dom.at("nodes").at(0).get_bool("keep_original", false) == true);
+    CHECK(model.raw_dom.at("nodes").at(0).at("style").get_int("font_weight", -1) == 0);
+
+    TextNodeView manual;
+    manual.id = "manual_keep";
+    manual.bbox = {10, 10, 80, 40};
+    manual.keep_original = true;
+    manual.style.font_weight = 820;
+    model.add_manual_node(manual);
+    CHECK(model.raw_dom.at("nodes").at(1).get_bool("keep_original", false) == true);
+    CHECK(model.raw_dom.at("nodes").at(1).at("style").get_int("font_weight", -1) == 820);
+
+    // Live headless StudioApp UI interaction for keep_original toggle & font_weight Auto reset
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = false,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    constexpr uint32_t kW = 1440u;
+    constexpr uint32_t kH = 900u;
+    const etch::Vec2 vp{static_cast<float>(kW), static_cast<float>(kH)};
+
+    LaunchOptions opts;
+    opts.demo_mode = true;
+    opts.initial_right_tab = RightDockTab::Bubble;
+    opts.width = kW;
+    opts.height = kH;
+
+    StudioApp app;
+    app.init(ctx, nullptr, opts);
+
+    auto step = [&](etch::Vec2 ptr = {NAN, NAN}, bool down = false, uint16_t mods = etch::Mod_None, uint32_t key = 0u) {
+        etch::begin_frame(ctx, {
+            .viewport_w = kW,
+            .viewport_h = kH,
+            .dt_seconds = 1.0f / 60.0f,
+            .pointer_pos = ptr,
+            .pointer_down = down,
+            .key_mods = mods,
+            .key_pressed_code = key,
+        });
+        app.tick_and_render(1.0f / 60.0f, vp);
+        etch::end_frame(ctx);
+    };
+    auto click_id = [&](uint32_t elem_id) {
+        step();
+        const etch::Rect b = etch::element_bounds(elem_id);
+        CHECK(b.w > 8.0f && b.h > 8.0f);
+        const etch::Vec2 center{b.x + b.w * 0.5f, b.y + b.h * 0.5f};
+        step(center, false);
+        step(center, true);
+        step(center, false);
+        step();
+    };
+
+    // Start with explicit weight on node 0 so Auto reset chip renders alongside weight slider
+    app.state().node_draft.font_weight = 720;
+    app.state().node_draft.keep_original = false;
+    step();
+
+    const etch::Rect keep_btn = etch::element_bounds(etch::id("prismt_keep_original_tog"));
+    const etch::Rect fw_sl = etch::element_bounds(etch::id("prismt_sl_fweight"));
+    const etch::Rect fw_auto = etch::element_bounds(etch::id("prismt_fweight_auto"));
+    CHECK(keep_btn.w > 60.0f && keep_btn.h >= 22.0f);
+    CHECK(fw_sl.w > 60.0f && fw_sl.h >= 22.0f);
+    CHECK(fw_auto.w > 24.0f && fw_auto.h >= 20.0f);
+    CHECK(fw_sl.x + fw_sl.w <= fw_auto.x + 1.0f);
+
+    // Toggle Keep Original ON and commit via Ctrl+Enter
+    click_id(etch::id("prismt_keep_original_tog"));
+    CHECK(app.state().node_draft.keep_original == true);
+    CHECK(app.state().node_draft.dirty == true);
+
+    step({NAN, NAN}, false, etch::Mod_Primary, SDLK_RETURN);
+    step();
+    CHECK(app.state().active_dom->nodes[0].keep_original == true);
+    CHECK(app.state().active_dom->nodes[0].style.font_weight == 720);
+    CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).get_bool("keep_original", false) == true);
+    CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).at("style").get_int("font_weight", -1) == 720);
+
+    // Click Weight Auto reset chip and commit
+    click_id(etch::id("prismt_fweight_auto"));
+    CHECK(app.state().node_draft.font_weight == 0);
+    CHECK(app.state().node_draft.dirty == true);
+
+    step({NAN, NAN}, false, etch::Mod_Primary, SDLK_RETURN);
+    step();
+    CHECK(app.state().active_dom->nodes[0].style.font_weight == 0);
+    CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).at("style").get_int("font_weight", -1) == 0);
+
+    app.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
+void test_startup_nonblocking_probe_and_lazy_quality() {
+    using namespace prismt;
+
+    // 1. Closed loopback port probe must fail fast (< 400 ms) instead of blocking ~2s in WinHTTP.
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool listening = is_daemon_listening("http://127.0.0.1:39099", 80);
+    const auto probe_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+    CHECK(!listening);
+    CHECK(probe_ms < 400);
+    std::printf("[startup_bench] closed_port_probe_ms=%lld\n", static_cast<long long>(probe_ms));
+
+    // 2. StudioApp::init must not block on daemon probe and must defer Quality QuickJS surface
+    //    until RightDockTab::Quality is opened.
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = false,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    LaunchOptions opts;
+    opts.demo_mode = false;
+    opts.autostart_daemon = true;
+    opts.server_url = "http://127.0.0.1:39099";
+    opts.repo_root = "Z:/nonexistent_prismt_test_dir";
+    opts.initial_right_tab = RightDockTab::Bubble;
+    opts.width = 1280u;
+    opts.height = 800u;
+
+    StudioApp app;
+    const auto ti0 = std::chrono::steady_clock::now();
+    app.init(ctx, nullptr, opts);
+    const auto init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - ti0)
+                             .count();
+    CHECK(init_ms < 1500);
+    std::printf("[startup_bench] studio_init_nonblocking_ms=%lld\n", static_cast<long long>(init_ms));
+    CHECK(app.state().daemon_launching);
+    CHECK(app.inlay_panels().quality_surface() == nullptr);
+    CHECK(app.inlay_panels().quality_error().empty());
+
+    const etch::Vec2 vp{1280.0f, 800.0f};
+    auto step_frame = [&]() {
+        etch::begin_frame(ctx, {.viewport_w = 1280u, .viewport_h = 800u, .dt_seconds = 1.0f / 60.0f});
+        app.tick_and_render(1.0f / 60.0f, vp);
+        etch::end_frame(ctx);
+    };
+    step_frame();
+    CHECK(app.inlay_panels().quality_surface() == nullptr);
+
+    // Switching to Quality tab lazily initializes and renders the Inlay surface without error.
+    app.state().right_tab = RightDockTab::Quality;
+    step_frame();
+    CHECK(app.inlay_panels().quality_surface() != nullptr);
+    CHECK(app.inlay_panels().quality_error().empty());
+
+    // LocalDaemonReadyPayload failure cleanly clears launching flag and records error.
+    {
+        DaemonEvent fail_ev;
+        fail_ev.ok = false;
+        fail_ev.error = "simulated missing daemon";
+        fail_ev.payload.emplace<LocalDaemonReadyPayload>();
+        app.bridge().post_event(std::move(fail_ev));
+    }
+    step_frame();
+    CHECK(!app.state().daemon_launching);
+    CHECK(app.state().daemon_launch_failed);
+    CHECK(app.state().daemon_launch_error == "simulated missing daemon");
+
+    app.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
 }
 
 int main() {
@@ -3473,6 +3718,8 @@ int main() {
     test_studio_app_catalog_sync_behavior();
     test_settings_modal_tabs_and_controls();
     test_setup_ux_welcome_and_settings_controls();
+    test_keep_original_and_font_weight_controls();
+    test_startup_nonblocking_probe_and_lazy_quality();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);

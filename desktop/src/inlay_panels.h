@@ -22,7 +22,8 @@ public:
     StudioInlayPanels(const StudioInlayPanels&) = delete;
     StudioInlayPanels& operator=(const StudioInlayPanels&) = delete;
 
-    void init(etch::Context* ctx) noexcept;
+    void init(etch::Context* ctx, bool eager_quality_surface = true) noexcept;
+    void ensure_quality_surface() noexcept;
     void shutdown() noexcept;
     void set_locale(UiLang lang) noexcept;
 
@@ -80,6 +81,7 @@ private:
     InlayDoc* narrative_doc_ = nullptr;
     InlaySurface* quality_surface_ = nullptr;
     InlayImageLoader* thumb_loader_ = nullptr;
+    UiLang last_locale_ = UiLang::Zh;
 
     std::string last_narrative_md_;
     std::string last_quality_json_;

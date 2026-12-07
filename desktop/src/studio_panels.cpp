@@ -1430,9 +1430,13 @@ void StudioApp::render_bubble_tab_() {
         char lbl[24] = {};
         std::snprintf(lbl, sizeof(lbl), "#%d%s", display_reading_order(*state_.active_dom, i),
                       n.uncertainty.needs_review ? " !" : "");
-        const etch::Color accent = n.uncertainty.needs_review ? palette_.amber : palette_.impact;
+        const uint16_t chip_icon = n.keep_original ? icons_.shield_exact : etch::kInvalidIcon;
+        const etch::Color accent = n.uncertainty.needs_review
+            ? palette_.amber
+            : (n.keep_original ? palette_.emerald : palette_.impact);
         if (compact_chip(etch::id_index(etch::id("prismt_nchip"), static_cast<uint32_t>(i)),
-                         etch::str_cstr(lbl), etch::kInvalidIcon, sel, accent, palette_, fonts_, 24.0f)) {
+                         etch::str_cstr(lbl), chip_icon, sel, accent, palette_, fonts_, 24.0f,
+                         n.keep_original ? tr_cstr(lang, "已设为保留原图（跳过擦除与重排）", "Keep Original active (skip erasure and typesetting)") : nullptr)) {
             select_node_(static_cast<int>(i));
         }
     }
@@ -1465,6 +1469,9 @@ void StudioApp::render_bubble_tab_() {
     comic_badge(str_sv(tr_fusion_mode(lang, node->fusion_mode)), with_alpha(palette_.cyan, 26u), palette_.cyan, with_alpha(palette_.cyan, 140u), fonts_);
     if (!node->restoration_path.empty()) {
         comic_badge(str_sv(short_restoration_label(node->restoration_path)), palette_.chrome, palette_.ink_secondary, palette_.border, fonts_);
+    }
+    if (state_.node_draft.keep_original) {
+        comic_badge(tr(lang, "保留原图", "KEEP ORIGINAL"), with_alpha(palette_.emerald, 28u), palette_.emerald, palette_.emerald, fonts_, icons_.shield_exact);
     }
     if (node->uncertainty.needs_review) {
         comic_badge(tr(lang, "待复核", "NEEDS REVIEW"), with_alpha(palette_.amber, 34u), palette_.amber, palette_.amber, fonts_, icons_.alert_triangle);
@@ -1533,6 +1540,36 @@ void StudioApp::render_bubble_tab_() {
         .selectable = true,
     });
     etch::end_box();
+
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true});
+    if (compact_chip(etch::id("prismt_keep_original_tog"),
+                     state_.node_draft.keep_original
+                         ? tr(lang, "保留原图：已开启", "Keep Original: ON")
+                         : tr(lang, "保留原图（跳过翻译）", "Keep Original (Skip)"),
+                     icons_.shield_exact,
+                     state_.node_draft.keep_original,
+                     palette_.emerald,
+                     palette_,
+                     fonts_,
+                     24.0f,
+                     tr_cstr(lang,
+                             "跳过抹字与重排，对该气泡区域保持原图像素逐字节无损（L∞ = 0）",
+                             "Skip erasure and typesetting so this node preserves raw source pixels bit-exact (L∞ = 0)"))) {
+        state_.node_draft.keep_original = !state_.node_draft.keep_original;
+        state_.node_draft.dirty = true;
+    }
+    etch::end_box();
+    if (state_.node_draft.keep_original) {
+        etch::text(tr(lang,
+                      "提交后将跳过擦除与排版，严格保留原始像素（L∞ = 0）。",
+                      "On commit, erasure and typesetting are skipped and raw pixels stay bit-exact (L∞ = 0)."),
+                   {
+                       .color = palette_.emerald,
+                       .font_size_px = 10.5f,
+                       .font_id = fonts_.sans,
+                       .wrap = true,
+                   });
+    }
 
     const int cur_chars = count_utf8_codepoints(state_.node_draft.target_text);
     const int budget_max = node->char_budget_max > 0 ? node->char_budget_max : 24;
@@ -1676,6 +1713,38 @@ void StudioApp::render_bubble_tab_() {
                          false, palette_.primary, palette_, fonts_, 22.0f,
                          tr_cstr(lang, "恢复自动字号求解", "Reset to automatic font sizing"))) {
             state_.node_draft.source_font_size_px = 0.0f;
+            state_.node_draft.dirty = true;
+        }
+    }
+    etch::end_box();
+
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
+    const bool fw_auto = (state_.node_draft.font_weight < 100);
+    float fw_slider = fw_auto ? 80.0f : static_cast<float>(state_.node_draft.font_weight);
+    if (etch::slider({
+            .id = etch::id("prismt_sl_fweight"),
+            .label = fw_auto
+                         ? tr(lang, "字重 (自动)", "Weight (Auto)")
+                         : tr(lang, "字重", "Weight"),
+            .value = &fw_slider,
+            .min_value = 80.0f,
+            .max_value = 900.0f,
+            .step = 20.0f,
+            .format = fw_auto ? "Auto" : "%.0f",
+            .height_px = 24.0f,
+            .fill_color = palette_.primary,
+            .text_color = palette_.ink_secondary,
+            .track_color = palette_.chrome,
+            .thumb_color = palette_.impact,
+        })) {
+        state_.node_draft.font_weight = normalize_font_weight(static_cast<int>(std::lround(fw_slider)));
+        state_.node_draft.dirty = true;
+    }
+    if (!fw_auto) {
+        if (compact_chip(etch::id("prismt_fweight_auto"), tr(lang, "自动", "Auto"), etch::kInvalidIcon,
+                         false, palette_.primary, palette_, fonts_, 22.0f,
+                         tr_cstr(lang, "恢复按原字笔画宽度自动求解字重", "Reset to automatic stroke-width font weight"))) {
+            state_.node_draft.font_weight = 0;
             state_.node_draft.dirty = true;
         }
     }
@@ -2167,6 +2236,8 @@ void StudioApp::render_quality_tab_() {
         .clip_children = true,
         .scroll_y = true,
     });
+    inlay_panels_.ensure_quality_surface();
+    inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
     inlay_panels_.render_quality_surface(ctx_, palette_, fonts_, sw, sh);
     etch::end_box();
 

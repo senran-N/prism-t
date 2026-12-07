@@ -10,6 +10,8 @@
 #include <thread>
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 #endif
@@ -791,9 +793,102 @@ bool is_local_server_url(std::string_view url) noexcept {
     return is_loopback_host(host);
 }
 
+#ifdef _WIN32
+struct WinsockInit {
+    bool ok = false;
+    WinsockInit() noexcept {
+        WSADATA wsa = {};
+        ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    }
+    ~WinsockInit() noexcept {
+        if (ok) {
+            WSACleanup();
+        }
+    }
+};
+
+bool ensure_winsock_ready() noexcept {
+    static WinsockInit s_wsa;
+    return s_wsa.ok;
+}
+
+bool fast_tcp_port_open(const std::string& host_utf8, INTERNET_PORT port, int timeout_ms) noexcept {
+    if (host_utf8.empty() || port == 0 || !ensure_winsock_ready()) {
+        return false;
+    }
+    std::string host = host_utf8;
+    if (host.size() >= 2u && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1u, host.size() - 2u);
+    }
+    const std::string port_str = std::to_string(port);
+
+    addrinfo hints = {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        return false;
+    }
+
+    const int capped_ms = std::clamp(timeout_ms, 20, 2000);
+    bool open = false;
+    for (addrinfo* p = res; p != nullptr && !open; p = p->ai_next) {
+        SOCKET sock = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (sock == INVALID_SOCKET) {
+            continue;
+        }
+        u_long non_blocking = 1u;
+        if (ioctlsocket(sock, FIONBIO, &non_blocking) != 0) {
+            closesocket(sock);
+            continue;
+        }
+        const int rc = connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen));
+        if (rc == 0) {
+            open = true;
+        } else {
+            const int werr = WSAGetLastError();
+            if (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS) {
+                fd_set wfds;
+                fd_set efds;
+                FD_ZERO(&wfds);
+                FD_ZERO(&efds);
+                FD_SET(sock, &wfds);
+                FD_SET(sock, &efds);
+                timeval tv = {};
+                tv.tv_sec = capped_ms / 1000;
+                tv.tv_usec = (capped_ms % 1000) * 1000;
+                const int sel = select(0, nullptr, &wfds, &efds, &tv);
+                if (sel > 0 && FD_ISSET(sock, &wfds)) {
+                    int so_err = 0;
+                    int so_len = sizeof(so_err);
+                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len) == 0 && so_err == 0) {
+                        open = true;
+                    }
+                }
+            }
+        }
+        closesocket(sock);
+    }
+    freeaddrinfo(res);
+    return open;
+}
+#endif
+
 bool is_daemon_listening(const std::string& base_url, int timeout_ms) {
+    const int t = std::clamp(timeout_ms, 50, 5000);
+#ifdef _WIN32
+    const ParsedUrl url = parse_full_url(base_url, "/api/v1/health");
+    if (!url.valid) {
+        return false;
+    }
+    const int tcp_cap = is_loopback_host(url.host_utf8) ? std::min(t, 120) : t;
+    if (!fast_tcp_port_open(url.host_utf8, url.port, tcp_cap)) {
+        return false;
+    }
+#endif
     HttpClient probe(base_url, {});
-    const int t = std::clamp(timeout_ms, 100, 5000);
     probe.set_timeouts_ms(t, t, t, t);
     const HttpResponse r = probe.get("/api/v1/health", t);
     return r.error.empty() && r.status > 0;

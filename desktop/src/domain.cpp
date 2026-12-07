@@ -116,6 +116,7 @@ StyleSpecView parse_style_spec(const JsonValue& j) {
     s.ink_density_orig = j.get_double("ink_density_orig", s.ink_density_orig);
     s.hollow_mode = j.get_string("hollow_mode", s.hollow_mode);
     s.weight_scale = j.get_double("weight_scale", s.weight_scale);
+    s.font_weight = normalize_font_weight(j.get_int("font_weight", s.font_weight));
     s.source_font_size_px = j.get_double("source_font_size_px", s.source_font_size_px);
     return s;
 }
@@ -140,6 +141,7 @@ JsonValue serialize_style_spec(const StyleSpecView& s) {
     j.set("ink_density_orig", s.ink_density_orig);
     j.set("hollow_mode", s.hollow_mode);
     j.set("weight_scale", s.weight_scale);
+    j.set("font_weight", normalize_font_weight(s.font_weight));
     j.set("source_font_size_px", s.source_font_size_px);
     return j;
 }
@@ -323,6 +325,7 @@ TextNodeView parse_text_node(const JsonValue& j) {
     n.target_ruby_pairs = parse_ruby_pairs(j.at("target_ruby_pairs"));
     n.char_budget_min = j.get_int("char_budget_min", 0);
     n.char_budget_max = j.get_int("char_budget_max", 0);
+    n.keep_original = j.get_bool("keep_original", false);
     n.style = parse_style_spec(j.at("style"));
     n.uncertainty = parse_uncertainty(j.at("uncertainty"));
 
@@ -419,7 +422,9 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
     }
     if (next.char_budget_min != prev.char_budget_min) nj.set("char_budget_min", next.char_budget_min);
     if (next.char_budget_max != prev.char_budget_max) nj.set("char_budget_max", next.char_budget_max);
+    if (next.keep_original != prev.keep_original) nj.set("keep_original", next.keep_original);
 
+    next.style.font_weight = normalize_font_weight(next.style.font_weight);
     if (next.style != prev.style) {
         JsonValue* sj = nj.find("style");
         if (!sj || !sj->is_object()) {
@@ -455,6 +460,7 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
         if (ns.ink_density_orig != ps.ink_density_orig) sj->set("ink_density_orig", ns.ink_density_orig);
         if (ns.hollow_mode != ps.hollow_mode) sj->set("hollow_mode", ns.hollow_mode);
         if (ns.weight_scale != ps.weight_scale) sj->set("weight_scale", ns.weight_scale);
+        if (ns.font_weight != ps.font_weight) sj->set("font_weight", ns.font_weight);
         if (ns.source_font_size_px != ps.source_font_size_px) sj->set("source_font_size_px", ns.source_font_size_px);
     }
 
@@ -520,6 +526,8 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
     }
     nj.set("char_budget_min", added.char_budget_min);
     nj.set("char_budget_max", added.char_budget_max);
+    nj.set("keep_original", added.keep_original);
+    added.style.font_weight = normalize_font_weight(added.style.font_weight);
     nj.set("style", serialize_style_spec(added.style));
     nj.set("layout", JsonValue::object());
     nj.set("patches", JsonValue::object());

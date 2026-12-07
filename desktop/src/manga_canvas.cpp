@@ -1329,9 +1329,10 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
             etch::Color stroke = palette.primary;
             if (is_selected) stroke = palette.impact;
             else if (node.uncertainty.needs_review) stroke = palette.amber;
+            else if (node.keep_original) stroke = palette.emerald;
             else if (is_hovered) stroke = palette.cyan;
 
-            const uint8_t fill_a = is_selected ? 34u : (is_hovered ? 28u : 18u);
+            const uint8_t fill_a = is_selected ? 34u : (is_hovered ? 28u : (node.keep_original ? 12u : 18u));
             etch::draw_rect({
                 .rect = nr,
                 .fill = with_alpha(stroke, fill_a),

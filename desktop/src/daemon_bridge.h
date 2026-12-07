@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -155,6 +156,12 @@ struct UpdateCheckedPayload {
     UpdateCheckResult result;
 };
 
+struct LocalDaemonReadyPayload {
+    bool already_running = false;
+    bool launched = false;
+    std::shared_ptr<ManagedDaemonProcess> process;
+};
+
 struct ToastErrorPayload {};
 
 using DaemonPayload = std::variant<
@@ -181,6 +188,7 @@ using DaemonPayload = std::variant<
     BatchExportedPayload,
     SetupStatusLoadedPayload,
     UpdateCheckedPayload,
+    LocalDaemonReadyPayload,
     ToastErrorPayload>;
 
 struct DaemonEvent {
@@ -212,6 +220,7 @@ public:
 
     uint32_t post_event(DaemonEvent ev);
 
+    uint32_t ensure_local_daemon(std::string repo_root, std::string server_url, int probe_timeout_ms = 80);
     uint32_t refresh_bootstrap();
     uint32_t fetch_jobs();
     uint32_t fetch_pages(int64_t work_id, bool only_needs_review = false);

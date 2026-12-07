@@ -228,6 +228,8 @@ struct NodeDraft {
     float outline_width = 0.0f;
     float blend_alpha = 1.0f;
     float source_font_size_px = 0.0f;
+    int font_weight = 0;
+    bool keep_original = false;
     std::array<int, 4> orig_fg_rgba = {15, 14, 28, 255};
     std::array<int, 4> fg_rgba = {15, 14, 28, 255};
     std::array<int, 4> orig_outline_rgba = {255, 255, 255, 255};
@@ -250,6 +252,8 @@ struct NodeDraft {
         outline_width = 0.0f;
         blend_alpha = 1.0f;
         source_font_size_px = 0.0f;
+        font_weight = 0;
+        keep_original = false;
         orig_fg_rgba = {15, 14, 28, 255};
         fg_rgba = orig_fg_rgba;
         orig_outline_rgba = {255, 255, 255, 255};
@@ -273,6 +277,8 @@ struct NodeDraft {
         outline_width = static_cast<float>(std::clamp(node.style.outline_width_px, 0.0, 12.0));
         blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.05, 1.0));
         source_font_size_px = static_cast<float>(std::clamp(node.style.source_font_size_px, 0.0, 140.0));
+        font_weight = normalize_font_weight(node.style.font_weight);
+        keep_original = node.keep_original;
         orig_fg_rgba = node.style.fg_color_rgba;
         fg_rgba = orig_fg_rgba;
         orig_outline_rgba = node.style.outline_color_rgba;
@@ -296,6 +302,8 @@ struct NodeDraft {
         node.style.outline_width_px = static_cast<double>(outline_width);
         node.style.blend_alpha = static_cast<double>(blend_alpha);
         node.style.source_font_size_px = (source_font_size_px > 0.5f) ? static_cast<double>(source_font_size_px) : 0.0;
+        node.style.font_weight = normalize_font_weight(font_weight);
+        node.keep_original = keep_original;
         node.style.fg_color_rgba = fg_rgba;
         node.style.outline_color_rgba = outline_rgba;
     }

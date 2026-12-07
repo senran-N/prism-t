@@ -372,6 +372,43 @@ void DaemonBridge::sse_loop() {
         });
 }
 
+std::string strip_listen_host_port(std::string_view url) {
+    std::string_view s = url;
+    if (const size_t pos = s.find("://"); pos != std::string_view::npos) {
+        s.remove_prefix(pos + 3u);
+    }
+    if (const size_t slash = s.find('/'); slash != std::string_view::npos) {
+        s = s.substr(0u, slash);
+    }
+    return s.empty() ? std::string("127.0.0.1:3090") : std::string(s);
+}
+
+uint32_t DaemonBridge::ensure_local_daemon(std::string repo_root, std::string server_url, int probe_timeout_ms) {
+    return enqueue([this, repo = std::move(repo_root), url = std::move(server_url), probe_ms = probe_timeout_ms](uint32_t req_id) {
+        if (stop_flag_.load(std::memory_order_acquire)) return;
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<LocalDaemonReadyPayload>();
+        if (is_daemon_listening(url, probe_ms)) {
+            ev.ok = true;
+            payload.already_running = true;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (stop_flag_.load(std::memory_order_acquire)) return;
+        auto proc = std::make_shared<ManagedDaemonProcess>();
+        std::string launch_err;
+        if (launch_local_prismtd(repo, strip_listen_host_port(url), &launch_err, proc.get())) {
+            ev.ok = true;
+            payload.launched = true;
+            payload.process = std::move(proc);
+        } else {
+            ev.ok = false;
+            ev.error = std::move(launch_err);
+        }
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
 uint32_t DaemonBridge::refresh_bootstrap() {
     return enqueue([this](uint32_t req_id) {
         DaemonEvent ev;

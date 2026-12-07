@@ -307,7 +307,7 @@ StudioInlayPanels::~StudioInlayPanels() noexcept {
     shutdown();
 }
 
-void StudioInlayPanels::init(etch::Context* ctx) noexcept {
+void StudioInlayPanels::init(etch::Context* ctx, bool eager_quality_surface) noexcept {
     if (!ctx) return;
     ctx_ = ctx;
 
@@ -316,18 +316,8 @@ void StudioInlayPanels::init(etch::Context* ctx) noexcept {
         narrative_doc_ = inlay::create_doc(ctx, &cfg);
     }
 
-    if (!quality_surface_) {
-        InlaySurfaceDesc sdesc = inlay::surface_desc_default();
-        sdesc.disable_jsx = false;
-        quality_surface_ = inlay::create_surface(ctx, &sdesc);
-        if (quality_surface_) {
-            const EtchStr script_str{
-                kQualityTsxScript,
-                static_cast<uint32_t>(sizeof(kQualityTsxScript) - 1u),
-                true,
-            };
-            inlay_surface_set_script(quality_surface_, script_str);
-        }
+    if (eager_quality_surface) {
+        ensure_quality_surface();
     }
 
     if (!thumb_loader_) {
@@ -335,6 +325,25 @@ void StudioInlayPanels::init(etch::Context* ctx) noexcept {
         ldesc.max_entries = 128u;
         ldesc.max_vram_bytes = 64u * 1024u * 1024u;
         thumb_loader_ = inlay::create_image_loader(ctx, &ldesc);
+    }
+}
+
+void StudioInlayPanels::ensure_quality_surface() noexcept {
+    if (!ctx_ || quality_surface_) return;
+    InlaySurfaceDesc sdesc = inlay::surface_desc_default();
+    sdesc.disable_jsx = false;
+    quality_surface_ = inlay::create_surface(ctx_, &sdesc);
+    if (quality_surface_) {
+        const EtchStr script_str{
+            kQualityTsxScript,
+            static_cast<uint32_t>(sizeof(kQualityTsxScript) - 1u),
+            true,
+        };
+        inlay_surface_set_script(quality_surface_, script_str);
+        set_locale(last_locale_);
+        if (!last_quality_json_.empty()) {
+            inlay_surface_set_state_json(quality_surface_, to_c_str(last_quality_json_));
+        }
     }
 }
 
@@ -357,6 +366,7 @@ void StudioInlayPanels::shutdown() noexcept {
 }
 
 void StudioInlayPanels::set_locale(UiLang lang) noexcept {
+    last_locale_ = lang;
     const bool zh = (lang == UiLang::Zh);
     InlayUiStringsDesc ui = inlay::ui_strings_desc_default();
     if (zh) {
@@ -526,7 +536,7 @@ void StudioInlayPanels::sync_narrative_doc(
                 const std::string trk(tr_track(lang, n.track));
                 const char* rev = n.uncertainty.needs_review
                     ? (zh ? "待审" : "REV")
-                    : (zh ? "通过" : "OK");
+                    : (n.keep_original ? (zh ? "原图" : "RAW") : (zh ? "通过" : "OK"));
                 const std::string text_preview = !n.target_text.empty() ? n.target_text : n.source_text;
                 md << "| " << ord
                    << " | " << escape_md_cell(trk, 10u)
@@ -679,6 +689,7 @@ void StudioInlayPanels::render_quality_surface(
     float avail_width,
     float avail_height) noexcept
 {
+    ensure_quality_surface();
     if (!quality_surface_) return;
 
     InlaySurfaceViewDesc vd = inlay::surface_view_desc_default();

@@ -66,7 +66,7 @@ target_compile_definitions(prismt_core PUBLIC
 )
 target_link_libraries(prismt_core PUBLIC Inlay::inlay)
 if(WIN32)
-    target_link_libraries(prismt_core PRIVATE winhttp shell32)
+    target_link_libraries(prismt_core PRIVATE winhttp shell32 ws2_32)
 endif()
 
 if(WIN32)
