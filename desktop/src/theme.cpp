@@ -161,7 +161,7 @@ etch::Theme to_etch_theme(const MangaPalette& p) noexcept {
     t.bg_elevated = p.elevated;
     t.bg_chrome = p.chrome;
     t.bg_popup = p.elevated;
-    t.bg_tooltip = p.dark ? Color::rgb_hex(0x282356) : p.ink;
+    t.bg_tooltip = p.dark ? Color::rgb_hex(0x282356) : p.elevated;
     t.bg_input = p.surface;
     t.bg_table = p.surface;
     t.bg_node_canvas = p.canvas;

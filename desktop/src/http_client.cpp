@@ -684,8 +684,20 @@ void HttpClient::stream_sse(
                 };
 
                 while (!stop_flag.load(std::memory_order_acquire)) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(raw_req, &avail)) {
+                        const DWORD err = GetLastError();
+                        if (err == ERROR_WINHTTP_TIMEOUT && !stop_flag.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (avail == 0) {
+                        break;
+                    }
+                    const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
                     DWORD read_bytes = 0;
-                    const BOOL ok = WinHttpReadData(raw_req, chunk, sizeof(chunk), &read_bytes);
+                    const BOOL ok = WinHttpReadData(raw_req, chunk, to_read, &read_bytes);
                     if (!ok) {
                         const DWORD err = GetLastError();
                         if (err == ERROR_WINHTTP_TIMEOUT && !stop_flag.load(std::memory_order_acquire)) {

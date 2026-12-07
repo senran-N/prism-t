@@ -62,6 +62,8 @@ struct LlmTestedPayload {
 
 struct JobStartedPayload {
     JobSnapshot job;
+    std::vector<uint8_t> preview_image_bytes;
+    std::string preview_filename;
 };
 
 struct JobCanceledPayload {
@@ -209,6 +211,7 @@ public:
     uint32_t post_event(DaemonEvent ev);
 
     uint32_t refresh_bootstrap();
+    uint32_t fetch_jobs();
     uint32_t fetch_pages(int64_t work_id, bool only_needs_review = false);
     uint32_t fetch_page_full(int64_t page_id);
     uint32_t fetch_settings();

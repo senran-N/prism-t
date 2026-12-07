@@ -1,5 +1,7 @@
 #include "daemon_bridge.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -66,6 +68,30 @@ std::string fs_path_to_utf8(const std::filesystem::path& p) {
 #else
     return p.string();
 #endif
+}
+
+bool is_supported_preview_image_ext(const std::filesystem::path& p) {
+    std::string ext = fs_path_to_utf8(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
+}
+
+bool read_preview_image_bytes(const std::filesystem::path& p, std::vector<uint8_t>& out, size_t max_bytes) {
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || static_cast<uint64_t>(sz) > static_cast<uint64_t>(max_bytes)) {
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 std::string sanitize_export_stem(std::string_view filename, int index_one_based) {
@@ -393,6 +419,28 @@ uint32_t DaemonBridge::refresh_bootstrap() {
     });
 }
 
+uint32_t DaemonBridge::fetch_jobs() {
+    return enqueue([this](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<JobsUpdatedPayload>();
+        const auto r = http_.get("/api/v1/jobs", 10000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "fetch jobs failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid jobs JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        parse_jobs_response(parsed.value, payload.jobs, payload.active_job, &payload.sse_version);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
 uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
     return enqueue([this, work_id, only_needs_review](uint32_t req_id) {
         DaemonEvent ev;
@@ -596,6 +644,14 @@ uint32_t DaemonBridge::start_translate_job(
             return;
         }
         payload.job = parse_job_snapshot(parsed.value.at("job"));
+        if (!files.empty()) {
+            constexpr size_t kMaxPreviewImageBytes = 32u * 1024u * 1024u;
+            const std::filesystem::path first_path = utf8_to_fs_path(files[0]);
+            if (is_supported_preview_image_ext(first_path) &&
+                read_preview_image_bytes(first_path, payload.preview_image_bytes, kMaxPreviewImageBytes)) {
+                payload.preview_filename = fs_path_to_utf8(first_path.filename());
+            }
+        }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });

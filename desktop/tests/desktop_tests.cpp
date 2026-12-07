@@ -1,3 +1,8 @@
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "daemon_bridge.h"
 #include "domain.h"
 #include "http_client.h"
@@ -11,13 +16,16 @@
 
 #include <SDL3/SDL_keycode.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1600,6 +1608,657 @@ void test_studio_app_end_to_end() {
     etch::set_current_context(nullptr);
 }
 
+double srgb_u8_to_linear(uint8_t c8) noexcept {
+    const double c = static_cast<double>(c8) / 255.0;
+    return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+double wcag_contrast_ratio(etch::Color a, etch::Color b) noexcept {
+    auto lum = [](etch::Color col) noexcept -> double {
+        return 0.2126 * srgb_u8_to_linear(col.r) +
+               0.7152 * srgb_u8_to_linear(col.g) +
+               0.0722 * srgb_u8_to_linear(col.b);
+    };
+    const double la = lum(a);
+    const double lb = lum(b);
+    const double hi = (la > lb) ? la : lb;
+    const double lo = (la > lb) ? lb : la;
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+void test_tooltip_wcag_contrast_and_render() {
+    using namespace prismt;
+
+    const etch::Theme et_light = to_etch_theme(sakuga_paper_palette());
+    const etch::Theme et_dark = to_etch_theme(midnight_ink_palette());
+
+    const double light_ratio = wcag_contrast_ratio(et_light.bg_tooltip, et_light.text_primary);
+    const double dark_ratio = wcag_contrast_ratio(et_dark.bg_tooltip, et_dark.text_primary);
+    std::printf("[tooltip-contrast] light=%.2f dark=%.2f\n", light_ratio, dark_ratio);
+    CHECK(light_ratio >= 4.5);
+    CHECK(dark_ratio >= 4.5);
+
+    etch::Context* ctx = etch::create_context({.headless = true, .respect_reduced_motion = false});
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    const MangaPalette light = sakuga_paper_palette();
+    etch::set_theme(et_light, ctx);
+    const StudioFonts fonts = init_studio_fonts(ctx);
+    const StudioIcons icons = init_studio_icons(ctx);
+
+    constexpr uint32_t kW = 480u;
+    constexpr uint32_t kH = 220u;
+    const uint32_t kBtnId = etch::id("test_tooltip_hover_btn");
+
+    for (int f = 0; f < 6; ++f) {
+        etch::begin_frame(ctx, {
+            .viewport_w = kW,
+            .viewport_h = kH,
+            .dt_seconds = 0.20f,
+            .pointer_pos = {240.0f, 44.0f},
+        });
+        etch::begin_box({
+            .axis = etch::Axis::Col,
+            .width = etch::Sizing::fixed(static_cast<float>(kW)),
+            .height = etch::Sizing::fixed(static_cast<float>(kH)),
+            .padding = {.top = 24.0f},
+            .align_x = etch::AlignX::Center,
+            .background = light.canvas,
+        });
+        etch::begin_box({
+            .id = kBtnId,
+            .axis = etch::Axis::Row,
+            .width = etch::Sizing::fixed(160.0f),
+            .height = etch::Sizing::fixed(36.0f),
+            .gap = 6.0f,
+            .align_x = etch::AlignX::Center,
+            .align_y = etch::AlignY::Center,
+            .background = light.surface,
+            .border_color = light.border_strong,
+            .border_width = 1.5f,
+            .radius = etch::Corners::all(8.0f),
+        });
+        if (icons.settings != etch::kInvalidIcon) {
+            etch::icon({.icon_id = icons.settings, .size_px = 14.0f, .color = light.ink});
+        }
+        etch::text(etch::str_lit("Settings"), {.color = light.ink, .font_size_px = 12.5f, .font_id = fonts.bold});
+        etch::end_box();
+        etch::set_tooltip(kBtnId, etch::str_lit("工作室与模型设置 (Ctrl+,)"));
+        etch::end_box();
+        etch::end_frame(ctx);
+    }
+
+    etch::A11yNode tip_node = {};
+    CHECK(etch::automation_assert_node(ctx, {
+        .role = etch::A11yRole::Tooltip,
+        .label_contains = etch::str_lit("Ctrl+,"),
+    }, &tip_node));
+
+    const etch::Rect tip_bounds = tip_node.bounds;
+    CHECK(tip_bounds.w > 40.0f && tip_bounds.h > 14.0f);
+    PixelCapture cap;
+    CHECK(etch::render_headless_pixels(ctx, {
+        .frame_width = kW,
+        .frame_height = kH,
+        .clear_color = light.canvas,
+        .receive = capture_callback,
+        .user_data = &cap,
+    }));
+    const std::string tip_png = build_artifact_path("tooltip-light-check.png");
+    CHECK(etch::render_headless_png(ctx, kW, kH, tip_png.c_str(), light.canvas));
+
+    // Sample strictly inside the tooltip interior (inset by 3px from borders)
+    const uint32_t x0 = static_cast<uint32_t>(std::clamp(tip_bounds.x + 3.0f, 0.0f, static_cast<float>(kW - 1u)));
+    const uint32_t y0 = static_cast<uint32_t>(std::clamp(tip_bounds.y + 3.0f, 0.0f, static_cast<float>(kH - 1u)));
+    const uint32_t x1 = static_cast<uint32_t>(std::clamp(tip_bounds.x + tip_bounds.w - 3.0f, 0.0f, static_cast<float>(kW)));
+    const uint32_t y1 = static_cast<uint32_t>(std::clamp(tip_bounds.y + tip_bounds.h - 3.0f, 0.0f, static_cast<float>(kH)));
+
+    uint64_t bright_bg_px = 0u;
+    uint64_t dark_text_px = 0u;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            uint8_t r = 0, g = 0, b = 0, a = 0;
+            cap.at(x, y, r, g, b, a);
+            if (r > 245 && g > 245 && b > 245) ++bright_bg_px;
+            if (r < 85 && g < 85 && b < 130) ++dark_text_px;
+        }
+    }
+    std::printf("[tooltip-render] rect=(%.0f,%.0f,%.0f,%.0f) bright_bg=%llu dark_text=%llu\n",
+                tip_bounds.x, tip_bounds.y, tip_bounds.w, tip_bounds.h,
+                static_cast<unsigned long long>(bright_bg_px),
+                static_cast<unsigned long long>(dark_text_px));
+    CHECK(bright_bg_px > 400u);
+    CHECK(dark_text_px > 40u);
+
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
+#ifdef _WIN32
+void test_winhttp_sse_small_frame_delivery() {
+    using namespace prismt;
+
+    WSADATA wsa = {};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listen_sock != INVALID_SOCKET);
+    if (listen_sock == INVALID_SOCKET) {
+        WSACleanup();
+        return;
+    }
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(listen(listen_sock, 4) == 0);
+
+    sockaddr_in bound = {};
+    int bound_len = sizeof(bound);
+    CHECK(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    std::atomic<bool> server_release{false};
+    std::thread server_thread([listen_sock, &server_release]() {
+        SOCKET client = accept(listen_sock, nullptr, nullptr);
+        if (client != INVALID_SOCKET) {
+            std::string req_buf;
+            char tmp[1024];
+            while (req_buf.find("\r\n\r\n") == std::string::npos) {
+                const int n = recv(client, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                req_buf.append(tmp, static_cast<size_t>(n));
+            }
+
+            const std::string headers =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache, no-transform\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: keep-alive\r\n\r\n";
+            send(client, headers.data(), static_cast<int>(headers.size()), 0);
+
+            const std::string sse_payload =
+                "event: jobs\n"
+                "data: {\"version\":7,\"jobs\":[{\"id\":\"job_sse_1\",\"status\":\"running\",\"work_title\":\"Test\",\"completed_units\":1,\"total_units\":2}],\"active\":{\"id\":\"job_sse_1\",\"status\":\"running\"}}\n\n";
+            char chunk_hdr[32] = {};
+            std::snprintf(chunk_hdr, sizeof(chunk_hdr), "%zx\r\n", sse_payload.size());
+            const std::string chunk = std::string(chunk_hdr) + sse_payload + "\r\n";
+            send(client, chunk.data(), static_cast<int>(chunk.size()), 0);
+
+            // Keep socket open WITHOUT closing or sending terminal 0-chunk!
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (!server_release.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            closesocket(client);
+        }
+        closesocket(listen_sock);
+    });
+
+    HttpClient hc("http://127.0.0.1:" + std::to_string(port), {});
+    std::atomic<bool> stop_flag{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool got_frame = false;
+    SseFrame received;
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t elapsed_ms = -1;
+
+    std::thread sse_thread([&]() {
+        hc.stream_sse(
+            "/api/v1/events",
+            stop_flag,
+            [&](const SseFrame& f) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!got_frame) {
+                    got_frame = true;
+                    received = f;
+                    elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    cv.notify_all();
+                }
+            });
+    });
+
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::milliseconds(1000), [&]() { return got_frame; });
+    }
+
+    stop_flag.store(true, std::memory_order_release);
+    hc.cancel_sse();
+    server_release.store(true, std::memory_order_release);
+
+    sse_thread.join();
+    server_thread.join();
+    WSACleanup();
+
+    std::printf("[sse-small-frame] got_frame=%d elapsed_ms=%lld bytes=%zu\n",
+                got_frame ? 1 : 0, static_cast<long long>(elapsed_ms), received.data.size());
+    CHECK(got_frame);
+    CHECK(elapsed_ms >= 0 && elapsed_ms < 1000);
+    CHECK(received.event == "jobs");
+    const auto parsed = parse_json(received.data);
+    CHECK(parsed.ok);
+    if (parsed.ok) {
+        std::vector<JobSnapshot> jobs;
+        std::optional<JobSnapshot> active;
+        uint64_t ver = 0;
+        parse_jobs_response(parsed.value, jobs, active, &ver);
+        CHECK(ver == 7u);
+        CHECK(active.has_value() && active->id == "job_sse_1");
+    }
+}
+#endif
+
+void test_canvas_busy_scope_for_active_job() {
+    using namespace prismt;
+
+    StudioState st;
+    CHECK(!is_canvas_busy_for_active_job(st));
+
+    // Active job for work 22 while viewing unrelated work 3 -> false
+    JobSnapshot job;
+    job.id = "job_w22";
+    job.status = "running";
+    job.work_id = 22;
+    job.units = {
+        JobUnitState{.index = 0, .filename = "001.png", .page_id = 655, .stage = "page_done"},
+        JobUnitState{.index = 1, .filename = "002.png", .page_id = 656, .stage = "translating"},
+    };
+    st.active_job = job;
+    st.selected_work_id = 3;
+    st.selected_page_id = 101;
+    CHECK(!is_canvas_busy_for_active_job(st));
+
+    // Queued job for unrelated work 3 -> false
+    st.active_job->status = "queued";
+    CHECK(!is_canvas_busy_for_active_job(st));
+    st.active_job->status = "running";
+
+    // Previewing the active job's imported image -> true even before work_id matches
+    st.active_job->work_id = 0;
+    st.previewing_job_id = "job_w22";
+    CHECK(is_canvas_busy_for_active_job(st));
+
+    // Previewing a different job ID -> false
+    st.previewing_job_id = "job_other";
+    CHECK(!is_canvas_busy_for_active_job(st));
+
+    // Active job for work 22 while viewing already-completed page 655 -> false
+    st.clear_preview();
+    st.active_job->work_id = 22;
+    st.selected_work_id = 22;
+    st.selected_page_id = 655;
+    CHECK(!is_canvas_busy_for_active_job(st));
+
+    // Active job for work 22 while viewing in-progress page 656 -> true
+    st.selected_page_id = 656;
+    CHECK(is_canvas_busy_for_active_job(st));
+
+    // Active job for work 22 while no page selected yet (selected_page_id == 0) -> true
+    st.selected_page_id = 0;
+    CHECK(is_canvas_busy_for_active_job(st));
+
+    // Completed job -> false
+    st.active_job->status = "completed";
+    CHECK(!is_canvas_busy_for_active_job(st));
+}
+
+void test_import_preview_and_completion_flow() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = false,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    // 1. Generate a solid vibrant teal test PNG via Etch headless render
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "prismt_import_preview_test";
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    const std::filesystem::path sample_png_path = tmp_dir / "new_import_01.png";
+    const std::filesystem::path sample_cbz_path = tmp_dir / "archive_01.cbz";
+    {
+        etch::begin_frame(ctx, {.viewport_w = 96u, .viewport_h = 128u});
+        etch::begin_box({
+            .width = etch::Sizing::fixed(96.0f),
+            .height = etch::Sizing::fixed(128.0f),
+            .background = etch::Color::rgb_hex(0x00B4D8),
+        });
+        etch::end_box();
+        etch::end_frame(ctx);
+        CHECK(etch::render_headless_png(ctx, 96u, 128u, sample_png_path.string().c_str(), etch::Color::rgb_hex(0x00B4D8)));
+        std::ofstream cbz_ofs(sample_cbz_path, std::ios::binary | std::ios::trunc);
+        cbz_ofs << "PK\x03\x04dummycbz";
+    }
+
+    std::vector<uint8_t> sample_png_bytes;
+    {
+        std::ifstream ifs(sample_png_path, std::ios::binary);
+        sample_png_bytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    CHECK(!sample_png_bytes.empty());
+
+    // 2. Verify MangaCanvas renders raw-only preview cleanly with zero checkerboard fallback
+    {
+        const MangaPalette pal = sakuga_paper_palette();
+        etch::set_theme(to_etch_theme(pal), ctx);
+        const StudioFonts fonts = init_studio_fonts(ctx);
+        const StudioIcons icons = init_studio_icons(ctx);
+
+        MangaCanvas raw_canvas;
+        raw_canvas.init(ctx);
+        CHECK(raw_canvas.set_page_images(ctx, sample_png_bytes, {}, {}));
+        CHECK(raw_canvas.has_images());
+        CHECK(raw_canvas.page_width() == 96u && raw_canvas.page_height() == 128u);
+
+        for (int f = 0; f < 3; ++f) {
+            etch::begin_frame(ctx, {.viewport_w = 320u, .viewport_h = 320u, .dt_seconds = 0.016f});
+            raw_canvas.render({
+                .ctx = ctx,
+                .viewport_hint = {0.0f, 0.0f, 320.0f, 320.0f},
+                .dom = nullptr,
+                .selected_node_idx = -1,
+                .view_mode = StageViewMode::Raw,
+                .slash_diagonal = true,
+                .tool = CanvasTool::Select,
+                .show_boxes = false,
+                .show_flow_dag = false,
+                .loupe_enabled = false,
+                .job_busy = false,
+                .palette = pal,
+                .fonts = fonts,
+                .icons = icons,
+                .fx = nullptr,
+                .dt = 0.016f,
+            });
+            etch::end_frame(ctx);
+        }
+        PixelCapture cap;
+        CHECK(etch::render_headless_pixels(ctx, {
+            .frame_width = 320u, .frame_height = 320u,
+            .clear_color = pal.canvas,
+            .receive = capture_callback, .user_data = &cap,
+        }));
+        uint8_t cr = 0, cg = 0, cb = 0, ca = 0;
+        cap.at(160u, 160u, cr, cg, cb, ca);
+        CHECK(cr < 35 && cg > 150 && cb > 180 && ca == 255);
+        raw_canvas.shutdown(ctx);
+    }
+
+#ifdef _WIN32
+    // 3. Verify DaemonBridge::start_translate_job populates preview_image_bytes for images and omits for CBZ
+    {
+        WSADATA wsa = {};
+        CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listen_sock != INVALID_SOCKET);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(listen(listen_sock, 4) == 0);
+        sockaddr_in bound = {};
+        int bound_len = sizeof(bound);
+        CHECK(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+        const uint16_t port = ntohs(bound.sin_port);
+
+        std::thread mock_http([listen_sock]() {
+            for (int req_i = 0; req_i < 2; ++req_i) {
+                SOCKET client = accept(listen_sock, nullptr, nullptr);
+                if (client == INVALID_SOCKET) break;
+                std::string req;
+                char buf[4096];
+                size_t content_len = 0u;
+                size_t hdr_end = std::string::npos;
+                for (;;) {
+                    const int n = recv(client, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                    if (hdr_end == std::string::npos) {
+                        hdr_end = req.find("\r\n\r\n");
+                        if (hdr_end != std::string::npos) {
+                            const size_t cl_pos = req.find("Content-Length:");
+                            if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                                content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl_pos + 15, nullptr, 10));
+                            }
+                        }
+                    }
+                    if (hdr_end != std::string::npos && req.size() >= hdr_end + 4u + content_len) {
+                        break;
+                    }
+                }
+                const std::string body =
+                    (req_i == 0)
+                        ? R"({"job":{"id":"job_img_1","status":"running","work_title":"Imported Img","chapter_title":"Ch.1","total_units":1,"completed_units":0}})"
+                        : R"({"job":{"id":"job_cbz_2","status":"running","work_title":"Imported CBZ","chapter_title":"Ch.1","total_units":5,"completed_units":0}})";
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                send(client, resp.data(), static_cast<int>(resp.size()), 0);
+                closesocket(client);
+            }
+            closesocket(listen_sock);
+        });
+
+        DaemonBridge bridge("http://127.0.0.1:" + std::to_string(port), {});
+        bridge.start(ctx, false);
+
+        bridge.start_translate_job({sample_png_path.string()}, {}, "Imported Img", "Ch.1", "auto", "zh-CN", false);
+        bridge.start_translate_job({sample_cbz_path.string()}, {}, "Imported CBZ", "Ch.1", "auto", "zh-CN", false);
+
+        std::vector<DaemonEvent> got;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (got.size() < 2u && std::chrono::steady_clock::now() < deadline) {
+            auto batch = bridge.poll_events(8u);
+            for (auto& e : batch) got.push_back(std::move(e));
+            if (got.size() < 2u) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        bridge.stop();
+        mock_http.join();
+        WSACleanup();
+
+        CHECK(got.size() == 2u);
+        if (got.size() == 2u) {
+            const auto* p0 = std::get_if<JobStartedPayload>(&got[0].payload);
+            CHECK(got[0].ok && p0 != nullptr);
+            if (p0) {
+                CHECK(p0->job.id == "job_img_1");
+                CHECK(p0->preview_filename == "new_import_01.png");
+                CHECK(p0->preview_image_bytes == sample_png_bytes);
+            }
+            const auto* p1 = std::get_if<JobStartedPayload>(&got[1].payload);
+            CHECK(got[1].ok && p1 != nullptr);
+            if (p1) {
+                CHECK(p1->job.id == "job_cbz_2");
+                CHECK(p1->preview_image_bytes.empty());
+                CHECK(p1->preview_filename.empty());
+            }
+        }
+    }
+#endif
+
+    // 4. Verify StudioApp end-to-end preview -> live page_done -> completed & failure flows
+    {
+        LaunchOptions opts;
+        opts.demo_mode = true;
+        opts.width = 1280u;
+        opts.height = 800u;
+
+        StudioApp app;
+        app.init(ctx, nullptr, opts);
+
+        const etch::Vec2 vp{1280.0f, 800.0f};
+        auto step_frame = [&]() {
+            etch::begin_frame(ctx, {.viewport_w = 1280u, .viewport_h = 800u, .dt_seconds = 1.0f / 60.0f});
+            app.tick_and_render(1.0f / 60.0f, vp);
+            etch::end_frame(ctx);
+        };
+        step_frame();
+
+        // Simulate user having Needs-Review filter active on unrelated work #3
+        app.state().selected_work_id = 3;
+        app.state().selected_page_id = 301;
+        app.state().pages_review_only = true;
+        app.state().left_tab = LeftDockTab::Works;
+
+        // Post JobStartedPayload with preview image bytes
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            auto& p = ev.payload.emplace<JobStartedPayload>();
+            p.job.id = "job_imp_99";
+            p.job.status = "running";
+            p.job.work_title = "新导入漫画";
+            p.job.chapter_title = "Ch.01";
+            p.job.total_units = 2;
+            p.preview_image_bytes = sample_png_bytes;
+            p.preview_filename = "new_import_01.png";
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+
+        CHECK(app.state().previewing_job_id == "job_imp_99");
+        CHECK(app.state().previewing_work_title == "新导入漫画");
+        CHECK(app.state().previewing_filename == "new_import_01.png");
+        CHECK(app.state().view_mode == StageViewMode::Raw);
+        CHECK(!app.state().active_dom.has_value());
+        CHECK(app.state().selected_page_id == 0);
+        CHECK(app.canvas().has_images());
+        CHECK(app.canvas().page_width() == 96u && app.canvas().page_height() == 128u);
+        CHECK(is_canvas_busy_for_active_job(app.state()));
+
+        // Failed JobsUpdatedPayload (e.g. fallback poll transient error) must NOT wipe active_job or preview
+        {
+            DaemonEvent ev;
+            ev.ok = false;
+            ev.error = "transient timeout";
+            ev.payload.emplace<JobsUpdatedPayload>();
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+        CHECK(app.state().active_job.has_value() && app.state().active_job->id == "job_imp_99");
+        CHECK(app.state().previewing_job_id == "job_imp_99");
+
+        // Stale PagesLoadedPayload from old work #3 must NOT clobber the active preview
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            auto& p = ev.payload.emplace<PagesLoadedPayload>();
+            p.work_id = 3;
+            p.pages = {PageSummary{.id = 301, .work_id = 3, .filename = "old_301.png"}};
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+        CHECK(app.state().previewing_job_id == "job_imp_99");
+        CHECK(app.state().selected_page_id == 0);
+
+        // Live read-while-translating: first unit finishes while second is still running
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            auto& p = ev.payload.emplace<JobsUpdatedPayload>();
+            JobSnapshot running;
+            running.id = "job_imp_99";
+            running.status = "running";
+            running.work_id = 22;
+            running.work_title = "新导入漫画";
+            running.total_units = 2;
+            running.completed_units = 1;
+            running.units = {
+                JobUnitState{.index = 0, .filename = "new_import_01.png", .page_id = 701, .stage = "page_done"},
+                JobUnitState{.index = 1, .filename = "new_import_02.png", .page_id = 702, .stage = "translating"},
+            };
+            p.active_job = running;
+            p.jobs = {running};
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+        CHECK(app.state().previewing_job_id.empty());
+        CHECK(app.state().last_auto_loaded_page_id == 701);
+        CHECK(app.state().selected_work_id == 22);
+        CHECK(app.state().selected_page_id == 701);
+        CHECK(!app.state().pages_review_only);
+        CHECK(app.state().left_tab == LeftDockTab::Pages);
+        CHECK(app.state().view_mode == StageViewMode::Split);
+        CHECK(!is_canvas_busy_for_active_job(app.state()));
+
+        // Job completes -> forces review filter off, switches to Pages tab & selects page_ids[0] in Split mode
+        app.state().pages_review_only = true;
+        app.state().left_tab = LeftDockTab::Works;
+        app.state().view_mode = StageViewMode::Raw;
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            auto& p = ev.payload.emplace<JobsUpdatedPayload>();
+            JobSnapshot done;
+            done.id = "job_imp_99";
+            done.status = "completed";
+            done.work_id = 22;
+            done.work_title = "新导入漫画";
+            done.total_units = 2;
+            done.completed_units = 2;
+            done.page_ids = {701, 702};
+            p.jobs = {done};
+            p.active_job = std::nullopt;
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+        CHECK(app.state().previewing_job_id.empty());
+        CHECK(!app.state().pages_review_only);
+        CHECK(app.state().selected_work_id == 22);
+        CHECK(app.state().left_tab == LeftDockTab::Pages);
+        CHECK(app.state().selected_page_id == 701);
+        CHECK(app.state().view_mode == StageViewMode::Split);
+
+        // Failed job while previewing clears preview state cleanly
+        {
+            DaemonEvent start_ev;
+            start_ev.ok = true;
+            auto& p = start_ev.payload.emplace<JobStartedPayload>();
+            p.job.id = "job_fail_1";
+            p.job.status = "running";
+            p.job.work_title = "Bad Job";
+            p.preview_image_bytes = sample_png_bytes;
+            p.preview_filename = "new_import_01.png";
+            app.bridge().post_event(std::move(start_ev));
+        }
+        step_frame();
+        CHECK(app.state().previewing_job_id == "job_fail_1");
+        {
+            DaemonEvent fail_ev;
+            fail_ev.ok = true;
+            auto& p = fail_ev.payload.emplace<JobsUpdatedPayload>();
+            JobSnapshot failed;
+            failed.id = "job_fail_1";
+            failed.status = "failed";
+            failed.error = "simulated failure";
+            p.jobs = {failed};
+            p.active_job = std::nullopt;
+            app.bridge().post_event(std::move(fail_ev));
+        }
+        step_frame();
+        CHECK(app.state().previewing_job_id.empty());
+
+        app.shutdown();
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
 }
 
 int main() {
@@ -1610,6 +2269,12 @@ int main() {
     test_sakuga_vfx_and_canvas_stage();
     test_studio_inlay_panels();
     test_studio_app_end_to_end();
+    test_tooltip_wcag_contrast_and_render();
+#ifdef _WIN32
+    test_winhttp_sse_small_frame_delivery();
+#endif
+    test_canvas_busy_scope_for_active_job();
+    test_import_preview_and_completion_flow();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);

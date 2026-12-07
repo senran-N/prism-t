@@ -550,6 +550,18 @@ struct StudioState {
     std::optional<JobSnapshot> active_job;
     std::string last_active_job_id;
     std::string last_active_job_status;
+    float jobs_poll_accum_s = 0.0f;
+
+    std::string previewing_job_id;
+    std::string previewing_work_title;
+    std::string previewing_filename;
+    int64_t last_auto_loaded_page_id = 0;
+
+    void clear_preview() noexcept {
+        previewing_job_id.clear();
+        previewing_work_title.clear();
+        previewing_filename.clear();
+    }
 
     int64_t selected_work_id = 0;
     int64_t selected_page_id = 0;
@@ -577,5 +589,30 @@ struct StudioState {
     etch::Vec2 viewport = {1440.0f, 900.0f};
     etch::Vec2 last_canvas_size = {0.0f, 0.0f};
 };
+
+inline bool is_canvas_busy_for_active_job(const StudioState& state) noexcept {
+    if (!state.active_job.has_value()) {
+        return false;
+    }
+    const JobSnapshot& job = *state.active_job;
+    if (job.status != "running" && job.status != "queued") {
+        return false;
+    }
+    if (!state.previewing_job_id.empty() && state.previewing_job_id == job.id) {
+        return true;
+    }
+    if (job.work_id > 0 && job.work_id == state.selected_work_id) {
+        if (state.selected_page_id == 0) {
+            return true;
+        }
+        for (const auto& u : job.units) {
+            if (u.page_id == state.selected_page_id && u.stage == "page_done") {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 
 }

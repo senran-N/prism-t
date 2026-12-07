@@ -758,9 +758,12 @@ int32_t StudioApp::next_wait_timeout_ms() const noexcept {
         : -1;
     const float target_blend = state_.dark_mode ? 1.0f : 0.0f;
     const bool theme_animating = std::fabs(state_.theme_blend - target_blend) > 0.002f;
-    const bool job_scanning = state_.active_job.has_value() &&
+    const bool job_scanning = is_canvas_busy_for_active_job(state_);
+    const bool has_live_job = state_.active_job.has_value() &&
                               (state_.active_job->status == "running" || state_.active_job->status == "queued");
-    const bool bg_polling = state_.setup_status.installing || (state_.daemon_launching && !state_.daemon_online);
+    const bool bg_polling = state_.setup_status.installing ||
+                            (state_.daemon_launching && !state_.daemon_online) ||
+                            (has_live_job && (!state_.sse_connected || state_.jobs_drawer_open));
 
     if (fx_.is_active() || !state_.toasts.empty() || theme_animating || job_scanning) {
         if (surf_ms >= 0 && surf_ms < 16) return surf_ms;
@@ -1034,17 +1037,19 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
             update_window_progress_();
 
-            bool found_work = false;
-            for (const auto& w : state_.works) {
-                if (w.id == state_.selected_work_id) {
-                    found_work = true;
-                    break;
+            if (state_.previewing_job_id.empty()) {
+                bool found_work = false;
+                for (const auto& w : state_.works) {
+                    if (w.id == state_.selected_work_id) {
+                        found_work = true;
+                        break;
+                    }
                 }
-            }
-            if (!found_work && !state_.works.empty()) {
-                select_work_(state_.works[0].id, true);
-            } else if (found_work && state_.pages.empty()) {
-                bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+                if (!found_work && !state_.works.empty()) {
+                    select_work_(state_.works[0].id, true);
+                } else if (found_work && state_.pages.empty()) {
+                    bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+                }
             }
         },
         [&](PagesLoadedPayload& p) {
@@ -1052,7 +1057,13 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 push_toast_(tr_cstr(lang, "页面列表加载失败", "Pages Fetch Failed"), ev.error, ToastLevel::Error);
                 return;
             }
+            if (p.work_id > 0 && state_.selected_work_id > 0 && p.work_id != state_.selected_work_id) {
+                return;
+            }
             state_.pages = std::move(p.pages);
+            if (!state_.previewing_job_id.empty()) {
+                return;
+            }
             bool found_page = false;
             for (const auto& pg : state_.pages) {
                 if (pg.id == state_.selected_page_id) {
@@ -1073,6 +1084,12 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
         [&](PageFullLoadedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "页面加载失败", "Page Load Failed"), ev.error, ToastLevel::Error);
+                return;
+            }
+            if (!state_.previewing_job_id.empty() && state_.selected_page_id == 0) {
+                return;
+            }
+            if (state_.selected_page_id > 0 && p.page_id != state_.selected_page_id) {
                 return;
             }
             state_.selected_page_id = p.page_id;
@@ -1145,6 +1162,25 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.jobs_drawer_open = true;
             state_.last_active_job_id = p.job.id;
             state_.last_active_job_status = p.job.status;
+            state_.last_auto_loaded_page_id = 0;
+            if (!p.preview_image_bytes.empty() &&
+                ctx_ != nullptr &&
+                canvas_.set_page_images(ctx_, p.preview_image_bytes, {}, {})) {
+                state_.previewing_job_id = p.job.id;
+                state_.previewing_work_title = p.job.work_title;
+                state_.previewing_filename = p.preview_filename;
+                state_.active_dom.reset();
+                state_.active_raw_png.clear();
+                state_.active_clean_png.clear();
+                state_.active_comp_png.clear();
+                state_.selected_page_id = 0;
+                state_.selected_node_idx = -1;
+                state_.node_draft.clear();
+                state_.undo_stack.clear();
+                state_.view_mode = StageViewMode::Raw;
+            } else {
+                state_.clear_preview();
+            }
             close_modal();
             push_toast_(tr_cstr(lang, "翻译任务已启动", "Translation Job Started"), p.job.work_title + " · " + p.job.chapter_title, ToastLevel::Info);
             fx_.trigger(SakugaBurstKind::SlashSwitch, vp_center, state_.viewport, palette_, "開始!");
@@ -1155,10 +1191,24 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 push_toast_(tr_cstr(lang, "取消任务失败", "Cancel Job Failed"), ev.error, ToastLevel::Error);
                 return;
             }
+            if (!state_.previewing_job_id.empty() &&
+                (p.job.id.empty() || state_.previewing_job_id == p.job.id)) {
+                state_.clear_preview();
+                if (state_.selected_work_id > 0) {
+                    bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+                } else if (!state_.works.empty()) {
+                    select_work_(state_.works[0].id, true);
+                } else {
+                    canvas_.clear_images(ctx_);
+                }
+            }
             push_toast_(tr_cstr(lang, "任务已取消", "Job Canceled"), p.job.id, ToastLevel::Warn);
             bridge_.refresh_bootstrap();
         },
         [&](JobsUpdatedPayload& p) {
+            if (!ev.ok) {
+                return;
+            }
             const std::string prev_id = state_.last_active_job_id;
             const std::string prev_status = state_.last_active_job_status;
 
@@ -1169,25 +1219,68 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             if (state_.active_job.has_value()) {
                 state_.last_active_job_id = state_.active_job->id;
                 state_.last_active_job_status = state_.active_job->status;
+
+                if (state_.active_job->status == "running" &&
+                    !state_.previewing_job_id.empty() &&
+                    state_.previewing_job_id == state_.active_job->id) {
+                    for (const auto& u : state_.active_job->units) {
+                        if (u.stage == "page_done" && u.page_id > 0 && u.page_id != state_.last_auto_loaded_page_id) {
+                            state_.last_auto_loaded_page_id = u.page_id;
+                            if (state_.active_job->work_id > 0) {
+                                state_.selected_work_id = state_.active_job->work_id;
+                                state_.pages_review_only = false;
+                                state_.left_tab = LeftDockTab::Pages;
+                                bridge_.refresh_bootstrap();
+                                bridge_.fetch_pages(state_.active_job->work_id, false);
+                            }
+                            state_.view_mode = StageViewMode::Split;
+                            select_page_(u.page_id);
+                            break;
+                        }
+                    }
+                }
             } else if (!prev_id.empty() && (prev_status == "running" || prev_status == "queued")) {
                 for (const auto& j : state_.jobs) {
                     if (j.id == prev_id) {
                         state_.last_active_job_status = j.status;
                         if (j.status == "completed") {
+                            state_.clear_preview();
+                            state_.pages_review_only = false;
                             const std::string detail = (lang == UiLang::Zh)
                                 ? (j.work_title + "（共 " + std::to_string(j.completed_units) + " 页）")
                                 : (j.work_title + " (" + std::to_string(j.completed_units) + " pages)");
                             push_toast_(tr_cstr(lang, "翻译任务已完成", "Translation Complete"), detail, ToastLevel::Success, 5.5f);
                             fx_.trigger(SakugaBurstKind::JobComplete, vp_center, state_.viewport, palette_, "完了!");
                             if (window_) etch::flash_window(window_, etch::WindowFlashKind::Brief);
-                            bridge_.refresh_bootstrap();
                             if (j.work_id > 0) {
                                 state_.selected_work_id = j.work_id;
-                                bridge_.fetch_pages(j.work_id, state_.pages_review_only);
+                                state_.left_tab = LeftDockTab::Pages;
                             }
-                        } else if (j.status == "failed") {
-                            push_toast_(tr_cstr(lang, "翻译任务失败", "Job Failed"), j.error.empty() ? j.message : j.error, ToastLevel::Error, 6.0f);
-                            fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                            bridge_.refresh_bootstrap();
+                            if (j.work_id > 0) {
+                                bridge_.fetch_pages(j.work_id, false);
+                            }
+                            if (!j.page_ids.empty()) {
+                                state_.selected_page_id = j.page_ids[0];
+                                state_.last_auto_loaded_page_id = j.page_ids[0];
+                                state_.view_mode = StageViewMode::Split;
+                                bridge_.fetch_page_full(j.page_ids[0]);
+                            }
+                        } else if (j.status == "failed" || j.status == "canceled") {
+                            if (j.status == "failed") {
+                                push_toast_(tr_cstr(lang, "翻译任务失败", "Job Failed"), j.error.empty() ? j.message : j.error, ToastLevel::Error, 6.0f);
+                                fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                            }
+                            if (!state_.previewing_job_id.empty() && state_.previewing_job_id == j.id) {
+                                state_.clear_preview();
+                                if (state_.selected_work_id > 0) {
+                                    bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+                                } else if (!state_.works.empty()) {
+                                    select_work_(state_.works[0].id, true);
+                                } else {
+                                    canvas_.clear_images(ctx_);
+                                }
+                            }
                         }
                         break;
                     }
@@ -1621,6 +1714,18 @@ void StudioApp::tick_background_polls_(float dt) {
             bridge_.fetch_setup_status();
         }
     }
+
+    const bool has_live_job = state_.active_job.has_value() &&
+                              (state_.active_job->status == "running" || state_.active_job->status == "queued");
+    if (has_live_job && !state_.sse_connected) {
+        state_.jobs_poll_accum_s += safe_dt;
+        if (state_.jobs_poll_accum_s >= 2.5f) {
+            state_.jobs_poll_accum_s = 0.0f;
+            bridge_.fetch_jobs();
+        }
+    } else {
+        state_.jobs_poll_accum_s = 0.0f;
+    }
 }
 
 void StudioApp::tick_toasts_(float dt) noexcept {
@@ -1684,6 +1789,7 @@ const TextNodeView* StudioApp::current_node_() const noexcept {
 }
 
 void StudioApp::select_work_(int64_t work_id, bool auto_load_first_page) {
+    state_.clear_preview();
     state_.selected_work_id = work_id;
     if (state_.demo_mode) {
         for (auto& p : state_.pages) p.work_id = work_id;
@@ -1697,6 +1803,7 @@ void StudioApp::select_work_(int64_t work_id, bool auto_load_first_page) {
 }
 
 void StudioApp::select_page_(int64_t page_id) {
+    state_.clear_preview();
     state_.selected_page_id = page_id;
     state_.undo_stack.clear();
     if (state_.demo_mode) {
@@ -2262,11 +2369,21 @@ void StudioApp::render_title_bar_() {
     const UiLang lang = state_.ui_lang;
     const Work* w = current_work_();
     const PageSummary* pg = current_page_summary_();
-    std::string crumb = w ? w->title
-                          : (state_.demo_mode ? tr_cstr(lang, "演示工作区", "Demo Workspace")
-                                              : tr_cstr(lang, "未选择作品", "No Work Selected"));
-    if (pg && !pg->filename.empty()) {
-        crumb += "  /  " + pg->filename;
+    std::string crumb;
+    if (!state_.previewing_job_id.empty()) {
+        crumb = !state_.previewing_work_title.empty()
+                    ? state_.previewing_work_title
+                    : tr_cstr(lang, "正在导入翻译", "Importing Translation");
+        if (!state_.previewing_filename.empty()) {
+            crumb += "  /  " + state_.previewing_filename;
+        }
+    } else {
+        crumb = w ? w->title
+                  : (state_.demo_mode ? tr_cstr(lang, "演示工作区", "Demo Workspace")
+                                      : tr_cstr(lang, "未选择作品", "No Work Selected"));
+        if (pg && !pg->filename.empty()) {
+            crumb += "  /  " + pg->filename;
+        }
     }
     etch::begin_box({
         .width = etch::Sizing::fit(0.0f, 260.0f),
@@ -2613,7 +2730,7 @@ void StudioApp::render_center_column_() {
             }
 
             const bool busy = state_.busy_rerender || state_.busy_retranslate || state_.busy_translate_box ||
-                              (state_.active_job.has_value() && state_.active_job->status == "running");
+                              is_canvas_busy_for_active_job(state_);
             const MangaCanvasInteraction inter = canvas_.render({
                 .ctx = ctx_,
                 .viewport_hint = hint,
@@ -2795,6 +2912,10 @@ void StudioApp::render_status_bar_() {
     if (state_.active_dom) {
         std::snprintf(page_info, sizeof(page_info), "%s · %dx%d · %.0f%%",
                       tool_name, state_.active_dom->width, state_.active_dom->height,
+                      state_.last_canvas_zoom * 100.0f);
+    } else if (canvas_.has_images() && canvas_.page_width() > 0u) {
+        std::snprintf(page_info, sizeof(page_info), "%s · %ux%u · %.0f%%",
+                      tool_name, canvas_.page_width(), canvas_.page_height(),
                       state_.last_canvas_zoom * 100.0f);
     } else {
         std::snprintf(page_info, sizeof(page_info), "%s · %s", tool_name, tr_cstr(lang, "就绪", "Ready"));

@@ -48,6 +48,7 @@ public:
     const StudioInlayPanels& inlay_panels() const noexcept { return inlay_panels_; }
     MangaCanvas& canvas() noexcept { return canvas_; }
     SakugaFxEngine& fx() noexcept { return fx_; }
+    DaemonBridge& bridge() noexcept { return bridge_; }
 
     void trigger_demo_burst(const char* custom_sfx = nullptr) noexcept;
     void open_modal(ActiveModal modal) noexcept;
