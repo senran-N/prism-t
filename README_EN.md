@@ -1,44 +1,59 @@
-# Prism-T
+<p align="center">
+  <img src="assets/prism-t-256.png" width="96" height="96" alt="Prism-T logo" />
+</p>
 
-[中文](README.md) | English
+<h1 align="center">Prism-T</h1>
 
-Prism-T is a local-first localization and typesetting pipeline for Japanese manga, vertical webtoons, and Western comics. Every page is represented as a reversible `Comic DOM` that separates the restored clean plate (`Z0`), localized typography (`Z1`), and foreground occluders (`Z2`), strictly preserving unmasked original pixels bit-for-bit (`L_inf == 0`), with a native GPU Desktop Studio and native multi-layer `.psd` / `.cbz` export.
+<p align="center">
+  <a href="README.md">中文</a> | English
+</p>
+
+<p align="center">
+  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-5B50F0?style=flat-square" alt="Release v0.1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-00B4D8?style=flat-square" alt="Platform Windows x64" />
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/Community-LINUX%20DO-1D1A4A?style=flat-square" alt="LINUX DO Community" /></a>
+</p>
+
+Prism-T is a local-first localization and typesetting pipeline for Japanese manga, vertical webtoons, and Western comics. Each page is modeled as a reversible `Comic DOM` separating the restored clean plate (`Z0`), localized typography (`Z1`), and foreground occluders (`Z2`), preserving unmasked original pixels bit-for-bit (`L_inf == 0`), paired with a native GPU Desktop Studio and multi-layer `.psd` / `.cbz` export.
 
 ---
 
-## Overview
+## Key Capabilities
 
 - **Scale-Invariant Preflight & Seamless Webtoon Stitching**
-  - Estimates sensor noise $\hat{\sigma}_n$ via 2D Haar wavelet lower-quartile MAD and detects layout profiles (`manga_rtl`, `webtoon_vertical`, `comic_ltr`) from image statistics;
-  - Tests vertical slice boundaries for cross-seam bubbles/text, stitches active strips into virtual continuous canvases, and losslessly slices them back to original offsets after rendering.
+  - Estimates image noise $\hat{\sigma}_n$ via 2D Haar wavelet lower-quartile MAD and classifies layout profiles (`manga_rtl`, `webtoon_vertical`, `comic_ltr`) from image statistics.
+  - Tests vertical slice seams for split bubbles or lettering, stitches active strips into continuous virtual canvases, and slices rendered results back to exact original offsets.
 
 - **Closed-Form Stroke Matting & Multi-Layer Outline Erasure**
-  - Combines Comic Text Detector neural segmentation, full-perimeter exterior color contrast, and topological outer-rim shell recovery to erase double-outlined lettering (fill + inner rim + outer rim) across multi-zone backgrounds without bleeding into margins;
-  - Separates Kanji and Furigana (`ルビ` / `義訓ルビ`) via 2-GMM BIC selection and rectifies curved text lines with Bookstein Thin-Plate Splines (TPS).
+  - Combines Comic Text Detector segmentation, exterior background-ring contrast, and topological outer-rim recovery to erase double-outlined lettering across dark panels and colored artwork without margin bleed.
+  - Separates Kanji and Furigana (`ルビ` / `義訓ルビ`) via 2-GMM BIC selection and rectifies curved text ridges with Bookstein Thin-Plate Splines (TPS).
 
 - **Multi-Path Clean-Plate Solver (`Z0`) & 4D Optical Compositing**
-  - Routes each region across cross-edition optical-flow fusion (`CLAHE + SIFT + USAC_MAGSAC + DIS`), Laplace harmonic fill, 2D FFT crystal halftone reconstruction (Fisher's $g$-test), Weickert anisotropic diffusion, and native FFT masked-only LaMa;
-  - Never feeds whole pages into VAE/diffusion re-encoders; only recorded mask pixels are modified;
-  - Performs inverse semi-transparent unmixing, `Z2` foreground occluder extraction, and intrinsic illumination shading (`Albedo × Shading`).
+  - Routes each region across cross-edition optical-flow fusion (`CLAHE + SIFT + USAC_MAGSAC + DIS`), Laplace harmonic fill, 2D FFT crystal halftone reconstruction (Fisher's $g$-test), Weickert anisotropic diffusion, and masked-only native FFT LaMa (deferred past fast CPU paths).
+  - Modifies only recorded text-mask pixels and never passes full pages through VAE or diffusion re-encoders.
+  - Supports inverse semi-transparent unmixing, `Z2` foreground occluder re-application, and intrinsic illumination shading (`Albedo × Shading`).
 
-- **SDF Knuth-Plass Typesetting & Optical Ink Conservation**
-  - Computes exact Euclidean Signed Distance Fields (SDF) of bubble interiors and solves contour-hugging line breaks with generalized Knuth-Plass dynamic programming;
-  - Implements JIS X 4051 / GB/T 15834 Kinsoku line-breaking rules, vertical punctuation rotation, paired `Gikun Ruby`, and Brent root-finding (`brentq`) stroke scaling to match source ink mass.
+- **Stroke-Calibrated Typography, SDF Typesetting & Non-Destructive `keep_original`**
+  - Computes exact Euclidean Signed Distance Fields (SDF) inside bubbles and solves contour-hugging line breaks with generalized Knuth-Plass dynamic programming, JIS X 4051 / GB/T 15834 Kinsoku rules, vertical emphasis quotes (`〝...〟`), two-character TCY (`??`, `!?`, `!!`), and paired `Gikun Ruby`.
+  - Calibrates continuous OpenType variable-font weights (`100..900` `wght`) from source Coarea stroke width and separates interior fill from outline halos topologically to prevent color inversion on dark artwork.
+  - Uses canonical Unicode Hanzi-variant equivalence (`hanzi_variants.txt`) to skip already-readable surface text (such as `第13話` for Chinese targets) and exclude non-comic browser UI chrome, with per-node `keep_original` preservation (`L_inf == 0`).
 
-- **Context-Aware Narrative Compiler & Streaming Resumable Batching**
-  - Supports vision-grounded holistic compilation (annotated scene overview + native-resolution crop sheet) and OCR-backed text mode with strict JSON Schema validation and verbatim digit/masking-symbol conservation;
-  - Persists cross-chapter character persona clusters (64D cosine re-ID), directed honorific relation graphs, and work glossaries in SQLite WAL;
-  - Supports constant-memory streaming directory translation (`--stream --resume --continue-on-error`), concurrent workers (`PRISM_T_CONCURRENCY`), optional reasoning effort (`PRISM_T_LLM_REASONING_EFFORT`), and whole-page visual semantic audit (`PRISM_T_LLM_VISION_AUDIT`).
+- **Context-Aware Narrative Compiler & Concurrent Resumable Batching**
+  - Supports vision-grounded compilation (annotated page overview + native-resolution crop sheet) and OCR text mode with strict JSON Schema validation and digit/masking-symbol conservation.
+  - Persists cross-chapter character persona clusters (64D cosine re-ID), directed honorific relation graphs, and work glossaries in SQLite WAL.
+  - Supports constant-memory streaming directory translation (`--stream --resume --continue-on-error`), parallelized single-page operators, concurrent workers (`PRISM_T_CONCURRENCY`), optional reasoning effort (`PRISM_T_LLM_REASONING_EFFORT`), and visual audit (`PRISM_T_LLM_VISION_AUDIT`).
 
-- **Native Desktop Application & Multi-Format Export**
-  - Ships a standalone Windows desktop app (`Prism-T`) with bookshelf management, folder & CBZ drag-and-drop import, Raw/Final/Clean-Plate/Split inspection, interactive bubble editing with Undo/Redo, character & glossary management, built-in LLM presets, in-app runtime/model setup, and About/Update checks;
-  - Encodes native binary Adobe Photoshop `.psd` v1 files in pure Go (PackBits RLE + UTF-16BE `8BIMluni` Unicode layer names) with deterministic layer ordering (`00_Original_Raw` → `01_Restored_Clean_Z0` → `02..N_Node_Z1` → `99_Foreground_Occluders_Z2`), alongside single-page PNG, batch folder PNG, and `.cbz` export.
+- **Native GPU Desktop Studio (`Prism-T.exe`) & Multi-Format Export**
+  - Built in C++20 on `Etch 0.1.3`, `Inlay 0.1.3`, and `SDL3` with hidden-until-first-frame presentation (zero startup black flash), asynchronous non-blocking local `prismtd.exe` startup, and Windows Job Object process-tree cleanup on exit.
+  - Provides bookshelf management, folder and `.cbz` drag-and-drop import with instant preview, Raw / Final / Clean `Z0` / Split / Optical Diff views, Undo/Redo, bubble inspector (**Keep Original**, Font Size, continuous **Weight**, original color preservation, reading-order step), 4-tab Settings with built-in LLM presets, guided in-app runtime/model setup (live progress, cancel cleanup, optional CN mirrors), and About/Update checks.
+  - Encodes native Adobe Photoshop `.psd` v1 files in pure Go (PackBits RLE + UTF-16BE `8BIMluni` layer names) ordered as `00_Original_Raw` -> `01_Restored_Clean_Z0` -> `02..N_Node_Z1` -> `99_Foreground_Occluders_Z2`, plus single-page PNG, batch folder PNG, and `.cbz` export.
 
 ### Scope & Non-Goals
 
-- **Honest Translation Backend Boundary**: Prism-T contains no hardcoded translation lookup tables or fake offline translations. End-to-end semantic translation requires an OpenAI-compatible Chat Completions endpoint supporting strict `response_format.type=json_schema`. Without one, run `--analyze-only` for pure visual de-rendering, clean-plate restoration, and layered `.psd` export.
-- **Single-Node Local Architecture**: Built around local SQLite WAL (`data/prism_t.db`) and a loopback Python operator service (`127.0.0.1:18775`) supervised by `prismtd`.
-- **Automated Quality Limits**: Ultra-thin handwritten SFX missed by upstream detectors, extreme multi-layer occlusions, and nuanced literary localization may still benefit from Desktop Studio adjustments or layered `.psd` finishing.
+- **Honest Translation Backend Boundary**: Prism-T contains no hardcoded translation lookup tables or fake offline translations (`hanzi_variants.txt` is strictly single-character script-variant equivalence for skip detection). End-to-end semantic translation requires an OpenAI-compatible Chat Completions endpoint supporting strict `response_format.type=json_schema`. Without one, run `--analyze-only` for visual de-rendering, clean-plate restoration, and layered `.psd` export.
+- **Single-Node Local Architecture**: State is stored in local SQLite WAL (`prism_t.db`) and the Python operator service runs on loopback `127.0.0.1:18775`, designed for single-workstation execution.
+- **Automated Quality Limits**: Ultra-thin handwritten SFX missed by detectors, extreme occlusions, and nuanced literary polishing may still benefit from Desktop Studio edits or layered `.psd` finishing.
 
 ---
 
@@ -47,31 +62,54 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
 ```text
 [CLI / Prism-T Desktop] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> SQLite WAL (prism_t.db)
                               |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
-                               |---> Native Multi-Layer PSD v1 & Seamless CBZ Exporter
-                               |
-                               v  HTTP loopback (127.0.0.1:18775, auto-supervised)
-                         prism-t-engine (Python, FastAPI / SciPy / OpenCV / ONNX / PyTorch)
-                               |---> Scale-Invariant Preprocessor & Webtoon Seam Stitcher
-                               |---> CTD + Closed-Form Matting + Outer-Rim Shell Recovery + TPS OCR
-                               |---> Multi-Path Z0 Clean-Plate Solver (Flow / Laplace / FFT / PDE / LaMa)
-                               +---> 4D Optical Unmixing (Alpha / Z2 / Shading) + SDF Knuth-Plass Typesetter
+                              |---> Native Multi-Layer PSD v1 & Seamless CBZ Exporter
+                              |
+                              v  HTTP loopback (127.0.0.1:18775, auto-supervised)
+                        prism-t-engine (Python, FastAPI / SciPy / OpenCV / ONNX / PyTorch)
+                              |---> Scale-Invariant Preprocessor & Webtoon Seam Stitcher
+                              |---> CTD + Closed-Form Matting + Outer-Rim Shell Recovery + TPS OCR
+                              |---> Multi-Path Z0 Clean-Plate Solver (Flow / Laplace / FFT / PDE / LaMa)
+                              +---> 4D Optical Unmixing (Alpha / Z2 / Shading) + SDF Knuth-Plass Typesetter
 ```
 
 ---
 
 ## Download & Quick Start
 
-### Windows Installer (Recommended)
+### Windows Desktop Release (Recommended)
 
-Download `Prism-T-0.1.0-Setup.exe` (or `Prism-T-0.1.0-win64-portable.zip`) from [GitHub Releases](https://github.com/senran-N/prism-t/releases):
+Download the `v0.1.0` packages from [GitHub Releases (`v0.1.0`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.0):
 
-1. Run the installer and launch **Prism-T** (automatically supervises its local service and stores user data under `%LOCALAPPDATA%\Prism-T`);
-2. Use the in-app setup card to initialize the local visual engine (NVIDIA CUDA or lightweight CPU) and download SHA-256-verified visual model weights;
-3. Pick a built-in LLM provider preset in Settings (and optional HTTP/SOCKS5 proxy), add your API key, and drop a manga folder or `.cbz` onto the window.
+| Asset | Purpose |
+| --- | --- |
+| `Prism-T-0.1.0-Setup.exe` | Windows 10/11 (x64) installer (Simplified Chinese & English wizard, app-local MSVC CRT, standalone `uv.exe`) |
+| `Prism-T-0.1.0-win64-portable.zip` | Portable x64 archive (extract and launch `Prism-T.exe`) |
+| `SHA256SUMS.txt` | SHA-256 verification checksums |
 
-### Building from Source
+First-run workflow:
 
-Requirements: **Go 1.24+**, **Python 3.11+** with [`uv`](https://docs.astral.sh/uv/), and a **C++20 toolchain** (CMake 3.24+, Ninja, Windows x64 Native Tools / `vcvars64.bat`, and sibling `Etch 0.1.3` and `Inlay 0.1.3` repositories). Inno Setup 7 is required to build the Windows installer.
+1. Run the installer and launch **Prism-T**. The app manages `prismtd.exe` silently in the background and stores user data under `%LOCALAPPDATA%\Prism-T`.
+2. Click **Initialize Now** in the Welcome screen or **Settings** to create the isolated Python runtime (NVIDIA CUDA or CPU) and download SHA-256-verified visual model weights. Enable **CN Mirror** when needed for faster PyPI, PyTorch, and Hugging Face downloads.
+3. Select a built-in LLM preset in **Settings -> Model & AI**, enter your API key (plus optional HTTP/SOCKS5 proxy), and drop a manga folder or `.cbz` onto the window.
+
+### Desktop Studio Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `1` / `2` / `3` / `4` / `5` | Stage views: Final / Raw / Clean `Z0` / Split Curtain / Optical Diff (`L_inf`) |
+| `B` / `F` / `Z` / `N` / `0` | Bubble boxes / Reading flow / Optical loupe / Draw manual box / Fit zoom |
+| `[` / `]` | Previous / Next manga page |
+| `Ctrl+Enter` | Commit selected bubble edits and re-render `Z1` |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo page edits |
+| `Ctrl+O` / `Ctrl+,` / `Ctrl+K` | Import manga / Open Settings / Open Command Palette |
+| `Ctrl+B` / `Ctrl+I` / `Ctrl+J` | Toggle Left Catalog / Right Inspector / Jobs Drawer |
+| `Ctrl+Shift+G` / `Ctrl+Shift+L` | Switch Chinese / English UI / Switch Sakuga Paper / Midnight Ink theme |
+
+---
+
+## Building from Source
+
+Requirements: **Go 1.24+**, **Python 3.11+** with [`uv`](https://docs.astral.sh/uv/), and a **C++20 toolchain** (CMake 3.24+, Ninja, Windows x64 Native Tools / `vcvars64.bat`, and sibling `Etch 0.1.3` and `Inlay 0.1.3` repositories). Inno Setup 7 is required to compile the Windows installer.
 
 ```powershell
 # 1. Install Python vision and math operator dependencies
@@ -124,7 +162,7 @@ export PRISM_T_LLM_VISION_AUDIT="true"
 
 ## Documentation
 
-Detailed developer documentation (in Chinese) is located under [`docs/`](docs/):
+Detailed developer documentation (in Chinese) lives under [`docs/`](docs/), and release notes live in [CHANGELOG.md](CHANGELOG.md):
 
 - **[Getting Started & Build Guide](docs/getting-started.md)**
 - **[Architecture & Technical Design](docs/architecture.md)**
@@ -136,20 +174,27 @@ Detailed developer documentation (in Chinese) is located under [`docs/`](docs/):
 ## Testing
 
 ```bash
-# Go unit and integration tests
+# Go static checks, unit tests, and integration tests
+CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 
-# Python operator math-invariant and API tests
-uv --directory engine run pytest -v
+# Python operator math-invariant and typography tests
+uv --directory engine run pytest -q
 
 # Native desktop client build and unit tests
-cmake --build desktop/build
+cmake --build desktop/build --target prismt-desktop prismt_desktop_tests
 ctest --test-dir desktop/build --output-on-failure
 ```
 
 ---
 
-## Model & Open-Source Attribution
+## Community & Attribution
+
+### Community Acknowledgement
+
+Special thanks to the **[LINUX DO](https://linux.do/)** community for open technical discussion, tooling inspiration, and practical feedback. Feel free to share feedback on [LINUX DO](https://linux.do/) or open an issue on [GitHub Issues](https://github.com/senran-N/prism-t/issues).
+
+### Models & Open-Source Components
 
 Pretrained weights are downloaded on demand into the local user data directory and are not bundled in this repository:
 
@@ -157,7 +202,7 @@ Pretrained weights are downloaded on demand into the local user data directory a
 - [AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting) (fine-tuned [LaMa](https://github.com/advimman/lama))
 - [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) (weights licensed under CC BY-NC-SA 4.0; see downloaded `NOTICE`)
 
-Desktop UI & core components: `Etch 0.1.3`, `Inlay 0.1.3`, `SDL3`, `HarfBuzz`, `SQLite`.
+Desktop UI and core components: `Etch 0.1.3`, `Inlay 0.1.3`, `SDL3`, `HarfBuzz`, `SQLite`.
 
 ---
 
