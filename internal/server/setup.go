@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,10 +18,26 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"prism-t/internal/config"
 	"prism-t/internal/engine"
 	"prism-t/internal/version"
+)
+
+const (
+	setupCanceledMessage   = "已取消环境初始化，可切换网络节点/镜像或改选 CPU 模式后重试"
+	setupSlowNetworkSuffix = "（当前网络较慢，可切换节点或勾选国内镜像重试）"
+
+	defaultPyTorchCUDAIndex = "https://download.pytorch.org/whl/cu128"
+	defaultPyTorchCPUIndex  = "https://download.pytorch.org/whl/cpu"
+
+	cnPyPIIndex        = "https://pypi.tuna.tsinghua.edu.cn/simple"
+	cnPyTorchCUDAIndex = "https://mirrors.nju.edu.cn/pytorch/whl/cu128"
+	cnPyTorchCPUIndex  = "https://mirrors.nju.edu.cn/pytorch/whl/cpu"
+
+	officialHFPrefix = "https://huggingface.co/"
+	cnHFMirrorPrefix = "https://hf-mirror.com/"
 )
 
 // ModelAssetSpec mirrors engine/prism_t_engine/models.py ASSETS and ASSET_DIGESTS.
@@ -121,6 +137,7 @@ type SetupStatus struct {
 
 type SetupInstallRequest struct {
 	Profile        string `json:"profile"`
+	Mirror         string `json:"mirror"`
 	InstallRuntime *bool  `json:"install_runtime"`
 	DownloadModels *bool  `json:"download_models"`
 }
@@ -129,6 +146,8 @@ type setupManager struct {
 	mu          sync.Mutex
 	assets      []ModelAssetSpec
 	installing  bool
+	runSeq      uint64
+	cancelFn    context.CancelFunc
 	stage       string
 	message     string
 	progress    float64
@@ -218,6 +237,10 @@ func (m *setupManager) Status(cfg config.Config) SetupStatus {
 				message = "本地运行环境与模型已就绪"
 			}
 			progress = 1.0
+		} else if stage == "canceled" {
+			if message == "" {
+				message = setupCanceledMessage
+			}
 		} else {
 			stage = "needs_setup"
 			if message == "" {
@@ -255,9 +278,12 @@ func (m *setupManager) Status(cfg config.Config) SetupStatus {
 	}
 }
 
-func (m *setupManager) setState(stage, message string, progress float64, errMsg string) {
+func (m *setupManager) setRunState(seq uint64, stage, message string, progress float64, errMsg string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.runSeq != seq {
+		return
+	}
 	m.stage = stage
 	m.message = message
 	if progress >= 0 {
@@ -269,6 +295,69 @@ func (m *setupManager) setState(stage, message string, progress float64, errMsg 
 	m.errMsg = errMsg
 }
 
+func normalizeSetupMirror(raw string) (string, error) {
+	mirror := strings.ToLower(strings.TrimSpace(raw))
+	if mirror == "" {
+		mirror = "official"
+	}
+	switch mirror {
+	case "official", "cn":
+		return mirror, nil
+	default:
+		return "", fmt.Errorf("invalid mirror %q (valid: official, cn)", raw)
+	}
+}
+
+func resolvePyPIIndexArgs(mirror string) []string {
+	if mirror == "cn" {
+		return []string{"--default-index", cnPyPIIndex}
+	}
+	return nil
+}
+
+func resolvePyTorchIndexURL(profile, mirror string) string {
+	if override := strings.TrimSpace(os.Getenv("PRISM_T_PYTORCH_INDEX_URL")); override != "" {
+		return override
+	}
+	if mirror == "cn" {
+		if profile == "cuda" {
+			return cnPyTorchCUDAIndex
+		}
+		return cnPyTorchCPUIndex
+	}
+	if profile == "cuda" {
+		return defaultPyTorchCUDAIndex
+	}
+	return defaultPyTorchCPUIndex
+}
+
+func resolveModelAssetURLs(rawURL, mirror string) []string {
+	if mirror == "cn" && strings.HasPrefix(rawURL, officialHFPrefix) {
+		rewritten := cnHFMirrorPrefix + strings.TrimPrefix(rawURL, officialHFPrefix)
+		return []string{rewritten, rawURL}
+	}
+	return []string{rawURL}
+}
+
+func (m *setupManager) CancelInstall(cfg config.Config) SetupStatus {
+	m.mu.Lock()
+	cancel := m.cancelFn
+	if m.installing || cancel != nil {
+		m.runSeq++
+		m.cancelFn = nil
+		m.installing = false
+		m.stage = "canceled"
+		m.message = setupCanceledMessage
+		m.errMsg = ""
+	}
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return m.Status(cfg)
+}
+
 func (m *setupManager) StartInstall(req SetupInstallRequest, cfg config.Config, sup *engine.Supervisor) (SetupStatus, error) {
 	profile := strings.ToLower(strings.TrimSpace(req.Profile))
 	if profile == "" {
@@ -278,6 +367,10 @@ func (m *setupManager) StartInstall(req SetupInstallRequest, cfg config.Config, 
 	case "auto", "cpu", "cuda":
 	default:
 		return SetupStatus{}, fmt.Errorf("invalid profile %q (valid: auto, cpu, cuda)", req.Profile)
+	}
+	mirror, err := normalizeSetupMirror(req.Mirror)
+	if err != nil {
+		return SetupStatus{}, err
 	}
 	installRuntime := true
 	if req.InstallRuntime != nil {
@@ -293,7 +386,11 @@ func (m *setupManager) StartInstall(req SetupInstallRequest, cfg config.Config, 
 		m.mu.Unlock()
 		return m.Status(cfg), nil
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.runSeq++
+	seq := m.runSeq
 	m.installing = true
+	m.cancelFn = cancel
 	m.stage = "starting"
 	m.message = "正在准备初始化本地环境..."
 	m.progress = 0.01
@@ -302,12 +399,15 @@ func (m *setupManager) StartInstall(req SetupInstallRequest, cfg config.Config, 
 	copy(assets, m.assets)
 	m.mu.Unlock()
 
-	go m.runInstall(profile, installRuntime, downloadModels, assets, cfg, sup)
+	go m.runInstall(ctx, seq, profile, mirror, installRuntime, downloadModels, assets, cfg, sup)
 	return m.Status(cfg), nil
 }
 
 func (m *setupManager) runInstall(
+	ctx context.Context,
+	seq uint64,
 	profile string,
+	mirror string,
 	installRuntime bool,
 	downloadModels bool,
 	assets []ModelAssetSpec,
@@ -316,11 +416,17 @@ func (m *setupManager) runInstall(
 ) {
 	defer func() {
 		m.mu.Lock()
-		m.installing = false
+		if m.runSeq == seq {
+			m.installing = false
+			m.cancelFn = nil
+		}
 		m.mu.Unlock()
 	}()
 
-	ctx := context.Background()
+	if ctx.Err() != nil {
+		return
+	}
+
 	modelsDir := config.ResolveModelsDir(cfg)
 	_, _, runtimeReady := engine.ResolveEnginePython(cfg.DataDir, cfg.EngineDir)
 
@@ -334,16 +440,26 @@ func (m *setupManager) runInstall(
 				effProfile = "cpu"
 			}
 		}
-		if err := m.installPythonRuntime(ctx, cfg, effProfile); err != nil {
-			m.setState("failed", "Python 运行环境安装失败", -1, err.Error())
+		if err := m.installPythonRuntime(ctx, seq, cfg, effProfile, mirror); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			m.setRunState(seq, "failed", "Python 运行环境安装失败", -1, err.Error())
 			return
 		}
 		modelBaseProgress = 0.45
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
+
 	if downloadModels {
 		if err := os.MkdirAll(modelsDir, 0o755); err != nil {
-			m.setState("failed", "创建模型目录失败", -1, err.Error())
+			if ctx.Err() != nil {
+				return
+			}
+			m.setRunState(seq, "failed", "创建模型目录失败", -1, err.Error())
 			return
 		}
 		var pending []ModelAssetSpec
@@ -362,10 +478,16 @@ func (m *setupManager) runInstall(
 			span := 0.90 - modelBaseProgress
 			perItem := span / float64(len(pending))
 			for idx, spec := range pending {
+				if ctx.Err() != nil {
+					return
+				}
 				itemStart := modelBaseProgress + float64(idx)*perItem
-				m.setState("downloading_models", fmt.Sprintf("正在下载 %s (%d/%d)...", spec.Label, idx+1, len(pending)), itemStart, "")
+				m.setRunState(seq, "downloading_models", fmt.Sprintf("正在下载 %s (%d/%d)...", spec.Label, idx+1, len(pending)), itemStart, "")
 				target := m.modelTargetPath(modelsDir, spec)
-				err := DownloadAndVerifyAsset(ctx, dlClient, spec, target, func(written, total int64) {
+				err := downloadAssetWithMirrors(ctx, dlClient, spec, mirror, target, func(written, total int64, elapsed time.Duration) {
+					if ctx.Err() != nil {
+						return
+					}
 					frac := 0.0
 					if total > 0 {
 						frac = float64(written) / float64(total)
@@ -373,31 +495,82 @@ func (m *setupManager) runInstall(
 							frac = 1
 						}
 					}
-					m.setState("downloading_models", fmt.Sprintf("正在下载 %s (%d/%d)...", spec.Label, idx+1, len(pending)), itemStart+frac*perItem, "")
+					msg := formatModelDownloadMessage(spec.Label, idx+1, len(pending), written, total, elapsed)
+					m.setRunState(seq, "downloading_models", msg, itemStart+frac*perItem, "")
 				})
 				if err != nil {
-					m.setState("failed", fmt.Sprintf("下载模型 %s 失败", spec.Name), -1, err.Error())
+					if ctx.Err() != nil {
+						return
+					}
+					m.setRunState(seq, "failed", fmt.Sprintf("下载模型 %s 失败", spec.Name), -1, err.Error())
 					return
 				}
 			}
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
+
 	if sup != nil {
-		m.setState("starting_engine", "正在启动本地 prism-t-engine...", 0.94, "")
+		m.setRunState(seq, "starting_engine", "正在启动本地 prism-t-engine...", 0.94, "")
 		startCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		err := sup.StartOrRestart(startCtx, cfg)
 		cancel()
 		if err != nil && !errors.Is(err, engine.ErrExternalEngineNotManaged) {
-			m.setState("failed", "启动本地计算引擎失败", -1, err.Error())
+			if ctx.Err() != nil {
+				return
+			}
+			m.setRunState(seq, "failed", "启动本地计算引擎失败", -1, err.Error())
 			return
 		}
 	}
 
-	m.setState("ready", "本地运行环境与模型已就绪", 1.0, "")
+	if ctx.Err() != nil {
+		return
+	}
+	m.setRunState(seq, "ready", "本地运行环境与模型已就绪", 1.0, "")
 }
 
-func (m *setupManager) installPythonRuntime(ctx context.Context, cfg config.Config, profile string) error {
+type uvInstallStep struct {
+	label         string
+	startProg     float64
+	endProg       float64
+	expectedBytes uint64
+	args          []string
+}
+
+func (m *setupManager) runUVStep(ctx context.Context, seq uint64, uvBin, workDir, proxyURL string, step uvInstallStep) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	m.setRunState(seq, "installing_runtime", step.label+"...", step.startProg, "")
+	slowTicks := 0
+	err := runUVCommandWithProgress(ctx, uvBin, workDir, proxyURL, step.args, func(writtenBytes uint64, rateBps float64, elapsed time.Duration, lastLine string) {
+		if ctx.Err() != nil {
+			return
+		}
+		if rateBps < 20*1024 {
+			slowTicks++
+		} else {
+			slowTicks = 0
+		}
+		slow := elapsed > 25*time.Second && rateBps < 20*1024 && slowTicks >= 15
+		prog := computeUVStepProgress(step.startProg, step.endProg, writtenBytes, step.expectedBytes, elapsed)
+		msg := formatUVProgressMessage(step.label, writtenBytes, rateBps, elapsed, lastLine, slow)
+		m.setRunState(seq, "installing_runtime", msg, prog, "")
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Err() == nil {
+		m.setRunState(seq, "installing_runtime", step.label+" 完成", step.endProg, "")
+	}
+	return nil
+}
+
+func (m *setupManager) installPythonRuntime(ctx context.Context, seq uint64, cfg config.Config, profile, mirror string) error {
 	uvBin, ok := engine.LocateUV("")
 	if !ok {
 		return errors.New("uv executable not found (expected bundled runtime/uv.exe or uv in PATH)")
@@ -427,8 +600,13 @@ func (m *setupManager) installPythonRuntime(ctx context.Context, cfg config.Conf
 		venvPy = filepath.Join(venvDir, "Scripts", "python.exe")
 	}
 
-	m.setState("installing_runtime", "正在创建 Python 3.12 独立运行环境...", 0.08, "")
-	if err := runUVCommand(ctx, uvBin, absDataDir, cfg.ProxyURL, "venv", "--python", "3.12", "--clear", venvDir); err != nil {
+	if err := m.runUVStep(ctx, seq, uvBin, absDataDir, cfg.ProxyURL, uvInstallStep{
+		label:         "正在创建 Python 运行环境",
+		startProg:     0.06,
+		endProg:       0.10,
+		expectedBytes: 60 * 1024 * 1024,
+		args:          []string{"venv", "--python", ">=3.12,<3.14", "--clear", venvDir},
+	}); err != nil {
 		return fmt.Errorf("uv venv failed: %w", err)
 	}
 
@@ -443,46 +621,86 @@ func (m *setupManager) installPythonRuntime(ctx context.Context, cfg config.Conf
 		"pydantic>=2.9.0",
 		"rapidocr-onnxruntime>=1.4.0",
 	}
+	pypiIndexArgs := resolvePyPIIndexArgs(mirror)
+	pytorchIndexURL := resolvePyTorchIndexURL(profile, mirror)
 
 	if profile == "cuda" {
-		m.setState("installing_runtime", "正在安装 CUDA 推理依赖 (onnxruntime-gpu)...", 0.18, "")
 		overrideFile := filepath.Join(runtimeDir, "uv-cuda-overrides.txt")
 		if err := os.WriteFile(overrideFile, []byte("onnxruntime; sys_platform == 'never'\n"), 0o644); err != nil {
 			return fmt.Errorf("write cuda overrides: %w", err)
 		}
-		args := append([]string{"pip", "install", "--python", venvPy, "--overrides", overrideFile}, baseDeps...)
+		args := []string{"pip", "install", "--python", venvPy, "--overrides", overrideFile}
+		args = append(args, pypiIndexArgs...)
+		args = append(args, baseDeps...)
 		args = append(args, "onnxruntime-gpu>=1.20.0,<1.27.0")
-		if err := runUVCommand(ctx, uvBin, absDataDir, cfg.ProxyURL, args...); err != nil {
+		if err := m.runUVStep(ctx, seq, uvBin, absDataDir, cfg.ProxyURL, uvInstallStep{
+			label:         "正在安装 CUDA 推理依赖 (onnxruntime-gpu)",
+			startProg:     0.10,
+			endProg:       0.22,
+			expectedBytes: 450 * 1024 * 1024,
+			args:          args,
+		}); err != nil {
 			return fmt.Errorf("install CUDA base dependencies: %w", err)
 		}
-		m.setState("installing_runtime", "正在安装 PyTorch CUDA (cu128)...", 0.30, "")
-		if err := runUVCommand(ctx, uvBin, absDataDir, cfg.ProxyURL,
-			"pip", "install", "--python", venvPy,
-			"--index-url", "https://download.pytorch.org/whl/cu128",
-			"torch>=2.9.0",
-		); err != nil {
+
+		if err := m.runUVStep(ctx, seq, uvBin, absDataDir, cfg.ProxyURL, uvInstallStep{
+			label:         "正在安装 PyTorch CUDA (cu128)",
+			startProg:     0.22,
+			endProg:       0.41,
+			expectedBytes: 2850 * 1024 * 1024,
+			args: []string{
+				"pip", "install", "--python", venvPy,
+				"--index-url", pytorchIndexURL,
+				"torch>=2.9.0",
+			},
+		}); err != nil {
 			return fmt.Errorf("install PyTorch cu128: %w", err)
 		}
 	} else {
-		m.setState("installing_runtime", "正在安装 CPU 推理依赖 (onnxruntime)...", 0.18, "")
-		args := append([]string{"pip", "install", "--python", venvPy}, baseDeps...)
+		args := []string{"pip", "install", "--python", venvPy}
+		args = append(args, pypiIndexArgs...)
+		args = append(args, baseDeps...)
 		args = append(args, "onnxruntime>=1.20.0,<1.27.0")
-		if err := runUVCommand(ctx, uvBin, absDataDir, cfg.ProxyURL, args...); err != nil {
+		if err := m.runUVStep(ctx, seq, uvBin, absDataDir, cfg.ProxyURL, uvInstallStep{
+			label:         "正在安装 CPU 推理依赖 (onnxruntime)",
+			startProg:     0.10,
+			endProg:       0.22,
+			expectedBytes: 180 * 1024 * 1024,
+			args:          args,
+		}); err != nil {
 			return fmt.Errorf("install CPU base dependencies: %w", err)
 		}
-		m.setState("installing_runtime", "正在安装 PyTorch CPU...", 0.30, "")
-		if err := runUVCommand(ctx, uvBin, absDataDir, cfg.ProxyURL,
-			"pip", "install", "--python", venvPy,
-			"--index-url", "https://download.pytorch.org/whl/cpu",
-			"torch>=2.9.0",
-		); err != nil {
+
+		if err := m.runUVStep(ctx, seq, uvBin, absDataDir, cfg.ProxyURL, uvInstallStep{
+			label:         "正在安装 PyTorch CPU",
+			startProg:     0.22,
+			endProg:       0.41,
+			expectedBytes: 260 * 1024 * 1024,
+			args: []string{
+				"pip", "install", "--python", venvPy,
+				"--index-url", pytorchIndexURL,
+				"torch>=2.9.0",
+			},
+		}); err != nil {
 			return fmt.Errorf("install PyTorch CPU: %w", err)
 		}
 	}
 
-	m.setState("installing_runtime", "正在安装 prism-t-engine 算子包...", 0.40, "")
-	if err := runUVCommand(ctx, uvBin, absDataDir, cfg.ProxyURL, "pip", "install", "--python", venvPy, "--no-deps", absEngineDir); err != nil {
+	engineArgs := []string{"pip", "install", "--python", venvPy, "--no-deps"}
+	engineArgs = append(engineArgs, pypiIndexArgs...)
+	engineArgs = append(engineArgs, absEngineDir)
+	if err := m.runUVStep(ctx, seq, uvBin, absDataDir, cfg.ProxyURL, uvInstallStep{
+		label:         "正在安装 prism-t-engine 算子包",
+		startProg:     0.41,
+		endProg:       0.45,
+		expectedBytes: 25 * 1024 * 1024,
+		args:          engineArgs,
+	}); err != nil {
 		return fmt.Errorf("install prism-t-engine package: %w", err)
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	profilePath := filepath.Join(runtimeDir, "profile.txt")
@@ -498,25 +716,376 @@ func (m *setupManager) installPythonRuntime(ctx context.Context, cfg config.Conf
 	return nil
 }
 
-func runUVCommand(ctx context.Context, uvBin, workDir, proxyURL string, args ...string) error {
+type uvProgressCallback func(writtenBytes uint64, rateBps float64, elapsed time.Duration, lastLine string)
+
+type uvOutputTracker struct {
+	mu       sync.Mutex
+	maxTail  int
+	tail     []byte
+	lineBuf  []byte
+	lastLine string
+}
+
+func newUVOutputTracker(maxTail int) *uvOutputTracker {
+	if maxTail <= 0 {
+		maxTail = 1200
+	}
+	return &uvOutputTracker{maxTail: maxTail}
+}
+
+func (t *uvOutputTracker) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.tail = append(t.tail, p...)
+	keepLimit := t.maxTail * 3
+	if len(t.tail) > keepLimit {
+		t.tail = append([]byte(nil), t.tail[len(t.tail)-(t.maxTail*2):]...)
+	}
+
+	for _, b := range p {
+		if b == '\n' || b == '\r' {
+			if cleaned := sanitizeProgressLine(string(t.lineBuf), 120); cleaned != "" {
+				t.lastLine = cleaned
+			}
+			t.lineBuf = t.lineBuf[:0]
+			continue
+		}
+		if len(t.lineBuf) < 512 {
+			t.lineBuf = append(t.lineBuf, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (t *uvOutputTracker) LastLine() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.lastLine != "" {
+		return t.lastLine
+	}
+	return sanitizeProgressLine(string(t.lineBuf), 120)
+}
+
+func (t *uvOutputTracker) Tail() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	raw := strings.TrimSpace(stripANSI(string(t.tail)))
+	if len(raw) <= t.maxTail {
+		return raw
+	}
+	cut := raw[len(raw)-t.maxTail:]
+	for len(cut) > 0 && !utf8.RuneStart(cut[0]) {
+		cut = cut[1:]
+	}
+	return strings.TrimSpace(cut)
+}
+
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\x1b' {
+			if i+1 < len(s) && s[i+1] == '[' {
+				i += 2
+				for i < len(s) && !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(s) {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func sanitizeProgressLine(s string, maxRunes int) string {
+	cleaned := strings.Join(strings.Fields(stripANSI(s)), " ")
+	if cleaned == "" || maxRunes <= 0 {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+func runUVCommandWithProgress(
+	ctx context.Context,
+	uvBin, workDir, proxyURL string,
+	args []string,
+	onProgress uvProgressCallback,
+) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	cmd := exec.CommandContext(ctx, uvBin, args...)
 	cmd.Dir = workDir
 	cmd.Env = withProxyEnv(os.Environ(), proxyURL)
 	engine.HideCommandWindow(cmd)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		tail := strings.TrimSpace(out.String())
-		if len(tail) > 1200 {
-			tail = tail[len(tail)-1200:]
-		}
-		if tail != "" {
-			return fmt.Errorf("%w: %s", err, tail)
-		}
+
+	tracker := newUVOutputTracker(1200)
+	cmd.Stdout = tracker
+	cmd.Stderr = tracker
+
+	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	proc := cmd.Process
+	tree, _ := attachSetupProcessTree(proc)
+	defer tree.Close()
+
+	waitDone := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			tree.Close()
+		case <-waitDone:
+		}
+	}()
+
+	tickerDone := make(chan struct{})
+	go func() {
+		defer close(tickerDone)
+		if onProgress == nil {
+			return
+		}
+		start := time.Now()
+		lastTick := start
+		var maxWritten uint64
+		var prevWritten uint64
+		var smoothedRate float64
+		hasRate := false
+
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-waitDone:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				dt := now.Sub(lastTick).Seconds()
+				if dt <= 0 {
+					dt = 1
+				}
+				lastTick = now
+
+				if w, ok := readSetupProcessWriteBytes(proc); ok && w > maxWritten {
+					maxWritten = w
+				}
+				delta := float64(maxWritten - prevWritten)
+				prevWritten = maxWritten
+				instRate := delta / dt
+				if !hasRate {
+					smoothedRate = instRate
+					hasRate = true
+				} else {
+					smoothedRate = 0.45*instRate + 0.55*smoothedRate
+				}
+				if smoothedRate < 10 {
+					smoothedRate = 0
+				}
+				onProgress(maxWritten, smoothedRate, now.Sub(start), tracker.LastLine())
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	close(waitDone)
+	<-tickerDone
+	<-cancelDone
+
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		tail := tracker.Tail()
+		if tail != "" {
+			return fmt.Errorf("%w: %s", waitErr, tail)
+		}
+		return waitErr
+	}
 	return nil
+}
+
+func computeUVStepProgress(startProg, endProg float64, writtenBytes, expectedBytes uint64, elapsed time.Duration) float64 {
+	if endProg <= startProg {
+		return startProg
+	}
+	maxProg := endProg - 0.01
+	if maxProg < startProg {
+		maxProg = startProg
+	}
+	var byteFrac float64
+	if writtenBytes > 0 && expectedBytes > 0 {
+		ratio := float64(writtenBytes) / float64(expectedBytes)
+		byteFrac = 1.0 - math.Exp(-1.6*ratio)
+	}
+	var timeFrac float64
+	if elapsed > 0 {
+		timeFrac = 0.15 * (1.0 - math.Exp(-elapsed.Seconds()/30.0))
+	}
+	frac := math.Max(byteFrac, timeFrac)
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	prog := startProg + frac*(endProg-startProg)
+	if prog > maxProg {
+		prog = maxProg
+	}
+	if prog < startProg {
+		prog = startProg
+	}
+	return prog
+}
+
+func formatByteSize(b uint64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.0f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatTransferRate(bps float64) string {
+	const (
+		kb = 1024.0
+		mb = 1024.0 * kb
+	)
+	switch {
+	case bps >= mb:
+		return fmt.Sprintf("%.1f MB/s", bps/mb)
+	case bps >= kb:
+		return fmt.Sprintf("%.0f KB/s", bps/kb)
+	case bps > 0:
+		return fmt.Sprintf("%.0f B/s", bps)
+	default:
+		return "0 KB/s"
+	}
+}
+
+func formatElapsedClock(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int(d.Seconds())
+	if totalSec >= 3600 {
+		return fmt.Sprintf("%02d:%02d:%02d", totalSec/3600, (totalSec%3600)/60, totalSec%60)
+	}
+	return fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60)
+}
+
+func formatUVProgressMessage(stepLabel string, writtenBytes uint64, rateBps float64, elapsed time.Duration, lastLine string, slowNetwork bool) string {
+	var msg string
+	if writtenBytes > 0 {
+		msg = fmt.Sprintf("%s · 已写入 %s · %s · 已用 %s",
+			stepLabel,
+			formatByteSize(writtenBytes),
+			formatTransferRate(rateBps),
+			formatElapsedClock(elapsed),
+		)
+	} else {
+		phase := "正在解析依赖..."
+		if cleaned := sanitizeProgressLine(lastLine, 48); cleaned != "" {
+			phase = cleaned
+		}
+		msg = fmt.Sprintf("%s · %s · 已用 %s", stepLabel, phase, formatElapsedClock(elapsed))
+	}
+	if slowNetwork {
+		msg += setupSlowNetworkSuffix
+	}
+	return msg
+}
+
+func formatModelDownloadMessage(label string, index, count int, written, total int64, elapsed time.Duration) string {
+	prefix := fmt.Sprintf("正在下载 %s (%d/%d)", label, index, count)
+	if written <= 0 {
+		return prefix + "..."
+	}
+	const mb = 1024 * 1024
+	var sizePart string
+	if total > 0 {
+		if total >= mb || written >= mb {
+			sizePart = fmt.Sprintf("%.1f / %.1f MB", float64(written)/float64(mb), float64(total)/float64(mb))
+		} else {
+			sizePart = fmt.Sprintf("%s / %s", formatByteSize(uint64(written)), formatByteSize(uint64(total)))
+		}
+	} else {
+		sizePart = formatByteSize(uint64(written))
+	}
+	secs := elapsed.Seconds()
+	if secs >= 0.05 {
+		rate := float64(written) / secs
+		return fmt.Sprintf("%s · %s · %s", prefix, sizePart, formatTransferRate(rate))
+	}
+	return fmt.Sprintf("%s · %s", prefix, sizePart)
+}
+
+func downloadAssetWithMirrors(
+	ctx context.Context,
+	client *http.Client,
+	spec ModelAssetSpec,
+	mirror string,
+	targetPath string,
+	onProgress func(written, total int64, elapsed time.Duration),
+) error {
+	urls := resolveModelAssetURLs(spec.URL, mirror)
+	var lastErr error
+	for _, candidateURL := range urls {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		trySpec := spec
+		trySpec.URL = candidateURL
+		dlStart := time.Now()
+		err := DownloadAndVerifyAsset(ctx, client, trySpec, targetPath, func(written, total int64) {
+			if onProgress != nil {
+				onProgress(written, total, time.Since(dlStart))
+			}
+		})
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return lastErr
 }
 
 func withProxyEnv(base []string, proxyURL string) []string {
@@ -592,6 +1161,7 @@ func DownloadAndVerifyAsset(
 	var written int64
 	total := resp.ContentLength
 	var lastReport int64
+	lastReportTime := time.Now()
 	for {
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
@@ -602,8 +1172,10 @@ func DownloadAndVerifyAsset(
 			}
 			_, _ = hasher.Write(chunk)
 			written += int64(n)
-			if onProgress != nil && (written-lastReport >= 256*1024 || rErr == io.EOF) {
+			now := time.Now()
+			if onProgress != nil && (written-lastReport >= 256*1024 || now.Sub(lastReportTime) >= 500*time.Millisecond || rErr == io.EOF) {
 				lastReport = written
+				lastReportTime = now
 				onProgress(written, total)
 			}
 		}
@@ -864,6 +1436,10 @@ func (s *Server) handleSetupInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, status)
+}
+
+func (s *Server) handleSetupCancel(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.setup.CancelInstall(s.currentConfig()))
 }
 
 func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {

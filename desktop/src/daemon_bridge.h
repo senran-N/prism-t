@@ -148,6 +148,7 @@ struct BatchExportedPayload {
 struct SetupStatusLoadedPayload {
     SetupStatus status;
     bool from_install_start = false;
+    bool from_install_cancel = false;
 };
 
 struct UpdateCheckedPayload {
@@ -251,7 +252,8 @@ public:
     uint32_t export_file(std::string url_path, std::string save_to_disk_path, std::string label);
     uint32_t batch_export_work_pngs(int64_t work_id, std::vector<PageSummary> pages, std::string target_dir);
     uint32_t fetch_setup_status();
-    uint32_t start_setup_install(std::string profile, bool install_runtime, bool download_models);
+    uint32_t start_setup_install(std::string profile, bool install_runtime, bool download_models, std::string mirror = "official");
+    uint32_t cancel_setup_install();
     uint32_t check_for_updates();
 
 private:

@@ -110,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	// Protected write / studio mutation & settings routes (require admin token)
 	mux.HandleFunc("GET /api/v1/admin/auth", s.requireAuth(s.handleAuthCheck))
 	mux.HandleFunc("POST /api/v1/setup/install", s.requireAuth(s.handleSetupInstall))
+	mux.HandleFunc("POST /api/v1/setup/cancel", s.requireAuth(s.handleSetupCancel))
 	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("POST /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
 	mux.HandleFunc("POST /api/v1/settings/test-llm", s.requireAuth(s.handleTestLLM))

@@ -1780,6 +1780,9 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 if (p.from_install_start) {
                     push_toast_(tr_cstr(lang, "初始化启动失败", "Setup Start Failed"), ev.error, ToastLevel::Error);
                     fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                } else if (p.from_install_cancel) {
+                    push_toast_(tr_cstr(lang, "取消初始化失败", "Cancel Setup Failed"), ev.error, ToastLevel::Error);
+                    fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 }
                 return;
             }
@@ -1796,6 +1799,13 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                                 ? tr_cstr(lang, "正在后台准备视觉引擎与权重...", "Preparing visual runtime and weights...")
                                 : state_.setup_status.message,
                             ToastLevel::Info, 4.0f);
+            } else if (p.from_install_cancel) {
+                state_.setup_poll_accum_s = 0.0f;
+                push_toast_(tr_cstr(lang, "已取消初始化", "Setup Canceled"),
+                            state_.setup_status.message.empty()
+                                ? tr_cstr(lang, "已中止当前初始化任务", "Setup initialization canceled")
+                                : state_.setup_status.message,
+                            ToastLevel::Info, 4.0f);
             } else if (prev_installing && !state_.setup_status.installing) {
                 if (state_.setup_status.ready) {
                     push_toast_(tr_cstr(lang, "环境与模型初始化完成", "Setup Complete"),
@@ -1803,6 +1813,12 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                                 ToastLevel::Success, 5.5f);
                     fx_.trigger(SakugaBurstKind::JobComplete, vp_center, state_.viewport, palette_, "完了!");
                     bridge_.refresh_bootstrap();
+                } else if (state_.setup_status.stage == "canceled") {
+                    push_toast_(tr_cstr(lang, "已取消初始化", "Setup Canceled"),
+                                state_.setup_status.message.empty()
+                                    ? tr_cstr(lang, "已中止当前初始化任务", "Setup initialization canceled")
+                                    : state_.setup_status.message,
+                                ToastLevel::Info, 4.0f);
                 } else if (!state_.setup_status.error.empty()) {
                     push_toast_(tr_cstr(lang, "环境初始化遇到错误", "Setup Error"), state_.setup_status.error, ToastLevel::Error, 6.0f);
                     fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
@@ -2441,7 +2457,16 @@ void StudioApp::trigger_setup_install_() {
     const char* profile = kSetupProfiles[static_cast<size_t>(std::clamp(state_.setup_profile_idx, 0, static_cast<int>(kSetupProfiles.size()) - 1))];
     const bool need_runtime = !state_.setup_status.runtime_ready;
     const bool need_models = !state_.setup_status.models_ready;
-    bridge_.start_setup_install(profile, need_runtime || !need_models, need_models || !need_runtime);
+    const char* mirror = state_.setup_use_cn_mirror ? "cn" : "official";
+    bridge_.start_setup_install(profile, need_runtime || !need_models, need_models || !need_runtime, mirror);
+}
+
+void StudioApp::trigger_setup_cancel_() {
+    if (state_.demo_mode) {
+        return;
+    }
+    refresh_local_token_if_needed_();
+    bridge_.cancel_setup_install();
 }
 
 void StudioApp::trigger_update_check_(bool open_about_modal) {

@@ -3147,6 +3147,308 @@ void test_settings_modal_tabs_and_controls() {
     etch::set_current_context(nullptr);
 }
 
+#ifdef _WIN32
+void test_daemon_bridge_setup_mirror_and_cancel() {
+    using namespace prismt;
+
+    WSADATA wsa = {};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listen_sock != INVALID_SOCKET);
+    if (listen_sock == INVALID_SOCKET) {
+        WSACleanup();
+        return;
+    }
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(listen(listen_sock, 4) == 0);
+    sockaddr_in bound = {};
+    int bound_len = sizeof(bound);
+    CHECK(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    std::mutex req_mu;
+    std::vector<std::string> captured_reqs;
+
+    std::thread mock_http([listen_sock, &req_mu, &captured_reqs]() {
+        for (int req_i = 0; req_i < 2; ++req_i) {
+            SOCKET client = accept(listen_sock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) break;
+            std::string req;
+            char buf[4096];
+            size_t content_len = 0u;
+            size_t hdr_end = std::string::npos;
+            for (;;) {
+                const int n = recv(client, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (hdr_end == std::string::npos) {
+                    hdr_end = req.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        const size_t cl_pos = req.find("Content-Length:");
+                        if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                            content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl_pos + 15, nullptr, 10));
+                        }
+                    }
+                }
+                if (hdr_end != std::string::npos && req.size() >= hdr_end + 4u + content_len) {
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(req_mu);
+                captured_reqs.push_back(req);
+            }
+            std::string body;
+            if (req.find("POST /api/v1/setup/install ") == 0u) {
+                body = R"({"ready":false,"runtime_ready":false,"models_ready":false,"installing":true,"stage":"runtime","message":"已写入 1.03 GB · 2.4 MB/s · 已用 04:12","progress":0.42})";
+            } else if (req.find("POST /api/v1/setup/cancel ") == 0u) {
+                body = R"({"ready":false,"runtime_ready":false,"models_ready":false,"installing":false,"stage":"canceled","message":"已取消初始化任务","progress":0.42})";
+            } else {
+                body = R"({"error":"unexpected route"})";
+            }
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            send(client, resp.data(), static_cast<int>(resp.size()), 0);
+            closesocket(client);
+        }
+        closesocket(listen_sock);
+    });
+
+    DaemonBridge bridge("http://127.0.0.1:" + std::to_string(port), "setup_tok_789");
+    bridge.start(nullptr, false);
+
+    bridge.start_setup_install("cuda", true, true, "cn");
+    bridge.cancel_setup_install();
+
+    std::vector<DaemonEvent> got;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (got.size() < 2u && std::chrono::steady_clock::now() < deadline) {
+        auto batch = bridge.poll_events(8u);
+        for (auto& e : batch) got.push_back(std::move(e));
+        if (got.size() < 2u) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    bridge.stop();
+    mock_http.join();
+    WSACleanup();
+
+    CHECK(captured_reqs.size() == 2u);
+    if (captured_reqs.size() == 2u) {
+        CHECK(captured_reqs[0].find("POST /api/v1/setup/install ") == 0u);
+        CHECK(captured_reqs[0].find("setup_tok_789") != std::string::npos);
+        CHECK(captured_reqs[0].find(R"("mirror":"cn")") != std::string::npos);
+        const size_t body0_pos = captured_reqs[0].find("\r\n\r\n");
+        if (body0_pos != std::string::npos) {
+            const auto parsed_body = parse_json(captured_reqs[0].substr(body0_pos + 4u));
+            CHECK(parsed_body.ok);
+            if (parsed_body.ok) {
+                CHECK(parsed_body.value.get_string("profile") == "cuda");
+                CHECK(parsed_body.value.get_bool("install_runtime", false));
+                CHECK(parsed_body.value.get_bool("download_models", false));
+                CHECK(parsed_body.value.get_string("mirror") == "cn");
+            }
+        }
+
+        CHECK(captured_reqs[1].find("POST /api/v1/setup/cancel ") == 0u);
+        CHECK(captured_reqs[1].find("setup_tok_789") != std::string::npos);
+        CHECK(captured_reqs[1].find("{}") != std::string::npos);
+    }
+
+    CHECK(got.size() == 2u);
+    if (got.size() == 2u) {
+        const auto* p0 = std::get_if<SetupStatusLoadedPayload>(&got[0].payload);
+        CHECK(got[0].ok && p0 != nullptr);
+        if (p0) {
+            CHECK(p0->from_install_start);
+            CHECK(!p0->from_install_cancel);
+            CHECK(p0->status.installing);
+            CHECK(p0->status.stage == "runtime");
+            CHECK(std::fabs(p0->status.progress - 0.42) < 1e-6);
+            CHECK(p0->status.message == "已写入 1.03 GB · 2.4 MB/s · 已用 04:12");
+        }
+
+        const auto* p1 = std::get_if<SetupStatusLoadedPayload>(&got[1].payload);
+        CHECK(got[1].ok && p1 != nullptr);
+        if (p1) {
+            CHECK(!p1->from_install_start);
+            CHECK(p1->from_install_cancel);
+            CHECK(!p1->status.installing);
+            CHECK(p1->status.stage == "canceled");
+            CHECK(p1->status.message == "已取消初始化任务");
+        }
+    }
+}
+#endif
+
+void test_setup_ux_welcome_and_settings_controls() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = true,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    constexpr uint32_t kW = 1440u;
+    constexpr uint32_t kH = 900u;
+    const etch::Vec2 vp{static_cast<float>(kW), static_cast<float>(kH)};
+
+    LaunchOptions opts;
+    opts.demo_mode = true;
+    opts.width = kW;
+    opts.height = kH;
+
+    StudioApp app;
+    app.init(ctx, nullptr, opts);
+
+    auto step = [&](etch::Vec2 ptr = {NAN, NAN}, bool down = false, etch::Vec2 scroll = {}) {
+        etch::begin_frame(ctx, {
+            .viewport_w = kW,
+            .viewport_h = kH,
+            .dt_seconds = 1.0f / 60.0f,
+            .pointer_pos = ptr,
+            .pointer_down = down,
+            .scroll_delta = scroll,
+        });
+        app.tick_and_render(1.0f / 60.0f, vp);
+        etch::end_frame(ctx);
+    };
+    auto click_id = [&](uint32_t elem_id) {
+        step();
+        const etch::Rect b = etch::element_bounds(elem_id);
+        CHECK(b.w > 8.0f && b.h > 8.0f);
+        const etch::Vec2 center{b.x + b.w * 0.5f, b.y + b.h * 0.5f};
+        step(center, false);
+        step(center, true);
+        step(center, false);
+        step();
+    };
+
+    // Put studio into Welcome + First-Run Setup state (online daemon, setup not ready)
+    app.state().demo_mode = false;
+    app.state().daemon_online = true;
+    app.state().setup_loaded = true;
+    app.state().setup_status.ready = false;
+    app.state().setup_status.runtime_ready = false;
+    app.state().setup_status.models_ready = false;
+    app.state().setup_status.installing = false;
+    app.state().works.clear();
+    app.state().pages.clear();
+    app.state().active_dom.reset();
+    app.state().selected_work_id = 0;
+    app.state().selected_page_id = 0;
+    app.canvas().clear_images(ctx);
+    CHECK(!app.state().setup_use_cn_mirror);
+
+    // 1. Welcome screen idle: toggle CN mirror chip and verify Start button renders
+    step();
+    CHECK(etch::element_bounds(etch::id("prismt_wel_setup_go")).w > 40.0f);
+    click_id(etch::id("prismt_wel_mirror"));
+    CHECK(app.state().setup_use_cn_mirror);
+
+    // 2. Welcome screen installing: progress bar + % + Cancel button without overlap (Zh & En)
+    app.state().setup_status.installing = true;
+    app.state().setup_was_installing = true;
+    app.state().setup_status.progress = 0.64;
+    app.state().setup_status.message = "已写入 1.03 GB · 2.4 MB/s · 已用 04:12";
+    step();
+    const etch::Rect wel_bar = etch::element_bounds(etch::id("prismt_wel_setup_bar"));
+    const etch::Rect wel_cancel = etch::element_bounds(etch::id("prismt_wel_setup_cancel"));
+    CHECK(wel_bar.w > 40.0f && wel_bar.h >= 5.0f);
+    CHECK(wel_cancel.w > 30.0f && wel_cancel.h >= 24.0f);
+    CHECK(wel_bar.x + wel_bar.w < wel_cancel.x);
+
+    // 3. Explicit cancel response event -> clean Info toast (not Error) + canceled hint state
+    app.state().toasts.clear();
+    {
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<SetupStatusLoadedPayload>();
+        p.from_install_cancel = true;
+        p.status.ready = false;
+        p.status.installing = false;
+        p.status.stage = "canceled";
+        p.status.message = "用户已取消初始化";
+        app.bridge().post_event(std::move(ev));
+    }
+    step();
+    CHECK(!app.state().setup_status.installing);
+    CHECK(app.state().setup_status.stage == "canceled");
+    CHECK(!app.state().toasts.empty());
+    if (!app.state().toasts.empty()) {
+        CHECK(app.state().toasts.back().level == ToastLevel::Info);
+        CHECK(app.state().toasts.back().title == "已取消初始化");
+        CHECK(app.state().toasts.back().detail == "用户已取消初始化");
+    }
+
+    // 4. Polling transition prev_installing -> !installing && stage == "canceled" -> clean Info toast (not Error)
+    app.state().toasts.clear();
+    app.state().setup_status.installing = true;
+    app.state().setup_was_installing = true;
+    {
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<SetupStatusLoadedPayload>();
+        p.from_install_cancel = false;
+        p.status.ready = false;
+        p.status.installing = false;
+        p.status.stage = "canceled";
+        p.status.message = "初始化流程已中止";
+        p.status.error = "context canceled";
+        app.bridge().post_event(std::move(ev));
+    }
+    step();
+    CHECK(!app.state().setup_status.installing);
+    CHECK(!app.state().toasts.empty());
+    if (!app.state().toasts.empty()) {
+        CHECK(app.state().toasts.back().level == ToastLevel::Info);
+        CHECK(app.state().toasts.back().title == "已取消初始化");
+    }
+
+    // 5. Settings -> Performance Card 3: scroll down into view, toggle CN mirror sync, verify installing row
+    app.state().active_modal = ActiveModal::Settings;
+    app.state().settings_draft.active_tab = SettingsTab::Performance;
+    app.state().setup_status.installing = false;
+    app.state().setup_status.error.clear();
+    for (int i = 0; i < 12; ++i) step();
+    const uint32_t perf_body_id = etch::id_index(etch::id("prismt_set_body"), static_cast<uint32_t>(SettingsTab::Performance));
+    const etch::Rect perf_body = etch::element_bounds(perf_body_id);
+    CHECK(perf_body.w > 200.0f && perf_body.h > 200.0f);
+    const etch::Vec2 perf_mid{perf_body.x + perf_body.w * 0.5f, perf_body.y + perf_body.h * 0.5f};
+    for (int i = 0; i < 12; ++i) {
+        step(perf_mid, false, {0.0f, -8.0f});
+    }
+    step(perf_mid, false);
+    const etch::Rect mirror_b = etch::element_bounds(etch::id("prismt_set_setup_mirror"));
+    CHECK(mirror_b.y >= perf_body.y && mirror_b.y + mirror_b.h <= perf_body.y + perf_body.h);
+    CHECK(app.state().setup_use_cn_mirror);
+    click_id(etch::id("prismt_set_setup_mirror"));
+    CHECK(!app.state().setup_use_cn_mirror);
+    CHECK(etch::element_bounds(etch::id("prismt_set_setup_go")).w > 60.0f);
+
+    app.state().setup_status.installing = true;
+    app.state().setup_status.progress = 0.78;
+    app.state().setup_status.message = "已写入 1.85 GB · 5.1 MB/s · 已用 02:08";
+    step();
+    const etch::Rect set_bar = etch::element_bounds(etch::id("prismt_set_setup_bar"));
+    const etch::Rect set_cancel = etch::element_bounds(etch::id("prismt_set_setup_cancel"));
+    CHECK(set_bar.w > 40.0f && set_bar.h >= 5.0f);
+    CHECK(set_cancel.w > 40.0f && set_cancel.h >= 24.0f);
+    CHECK(set_bar.x + set_bar.w < set_cancel.x);
+
+    app.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
 }
 
 int main() {
@@ -3166,9 +3468,11 @@ int main() {
     test_studio_state_catalog_sync_units();
 #ifdef _WIN32
     test_daemon_bridge_mark_page_reviewed();
+    test_daemon_bridge_setup_mirror_and_cancel();
 #endif
     test_studio_app_catalog_sync_behavior();
     test_settings_modal_tabs_and_controls();
+    test_setup_ux_welcome_and_settings_controls();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);

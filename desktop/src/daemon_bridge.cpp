@@ -1214,11 +1214,12 @@ uint32_t DaemonBridge::fetch_setup_status() {
     });
 }
 
-uint32_t DaemonBridge::start_setup_install(std::string profile, bool install_runtime, bool download_models) {
+uint32_t DaemonBridge::start_setup_install(std::string profile, bool install_runtime, bool download_models, std::string mirror) {
     JsonValue body_json = JsonValue::object();
     body_json.set("profile", profile.empty() ? std::string("auto") : std::move(profile));
     body_json.set("install_runtime", install_runtime);
     body_json.set("download_models", download_models);
+    body_json.set("mirror", mirror.empty() ? std::string("official") : std::move(mirror));
     const std::string body = body_json.dump();
 
     return enqueue([this, body](uint32_t req_id) {
@@ -1228,6 +1229,25 @@ uint32_t DaemonBridge::start_setup_install(std::string profile, bool install_run
         const auto r = http_.post_json("/api/v1/setup/install", body, 30000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "start setup install failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (auto parsed = parse_json(r.body); parsed.ok) {
+            payload.status = parse_setup_status(parsed.value);
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::cancel_setup_install() {
+    return enqueue([this](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<SetupStatusLoadedPayload>();
+        payload.from_install_cancel = true;
+        const auto r = http_.post_json("/api/v1/setup/cancel", "{}", 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "cancel setup install failed");
             post_event_with_id(req_id, std::move(ev));
             return;
         }

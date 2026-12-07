@@ -1189,35 +1189,69 @@ void StudioApp::render_welcome_stage_() {
             comic_badge(etch::str_cstr(mcnt), palette_.surface, palette_.primary, palette_.border_strong, fonts_);
             etch::end_box();
 
-            etch::text(ss.installing
-                           ? (ss.message.empty() ? tr(lang, "正在安装运行环境并下载视觉模型权重...", "Installing engine runtime and downloading visual models...") : to_etch_str(ss.message))
-                           : tr(lang, "尚未完成视觉引擎或模型权重安装。点击下方按钮一键准备本地环境（支持断点续传与代理）。",
-                                "Visual engine runtime or model weights are not installed yet. Click below for one-click setup."), {
-                .color = palette_.ink_secondary,
-                .font_size_px = 11.5f,
-                .font_id = fonts_.sans,
-                .wrap = true,
-            });
-
             if (ss.installing) {
+                etch::text(ss.message.empty()
+                               ? tr(lang, "正在安装运行环境并下载视觉模型权重...", "Installing engine runtime and downloading visual models...")
+                               : to_etch_str(ss.message), {
+                    .color = palette_.ink_secondary,
+                    .font_size_px = 11.0f,
+                    .font_id = fonts_.mono,
+                    .wrap = true,
+                    .opentype_flags = etch::OpenTypeFlag_TabularNums,
+                });
+
+                const double clamped_prog = std::clamp(ss.progress, 0.0, 1.0);
+                char pct_buf[16] = {};
+                std::snprintf(pct_buf, sizeof(pct_buf), "%d%%", static_cast<int>(std::lround(clamped_prog * 100.0)));
+
+                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f, .align_y = etch::AlignY::Center});
                 etch::progress_bar({
                     .id = etch::id("prismt_wel_setup_bar"),
-                    .fraction = static_cast<float>(std::clamp(ss.progress, 0.05, 1.0)),
+                    .fraction = static_cast<float>(clamped_prog),
                     .width = etch::Sizing::grow(),
                     .height = etch::Sizing::fixed(6.0f),
                     .radius = etch::Corners::all(3.0f),
                     .track_color = palette_.surface,
                     .fill_color = palette_.impact,
                 });
+                etch::text(etch::str_cstr(pct_buf), {
+                    .color = palette_.ink,
+                    .font_size_px = 11.0f,
+                    .font_id = fonts_.mono,
+                    .wrap = false,
+                    .opentype_flags = etch::OpenTypeFlag_TabularNums,
+                });
+                if (comic_button(etch::id("prismt_wel_setup_cancel"), tr(lang, "取消", "Cancel"), icons_.close,
+                                 ComicBtnStyle::Danger, palette_, fonts_, nullptr, state_.viewport, false, 26.0f)) {
+                    trigger_setup_cancel_();
+                }
+                etch::end_box();
             } else {
-                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
+                etch::text(tr(lang, "尚未完成视觉引擎或模型权重安装。点击下方按钮一键准备本地环境（支持断点续传与代理）。",
+                              "Visual engine runtime or model weights are not installed yet. Click below for one-click setup."), {
+                    .color = palette_.ink_secondary,
+                    .font_size_px = 11.5f,
+                    .font_id = fonts_.sans,
+                    .wrap = true,
+                });
+
+                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 6.0f});
                 for (size_t i = 0u; i < kSetupProfiles.size(); ++i) {
-                    const etch::Str plbl = (i == 0u) ? tr(lang, "自动", "Auto") : etch::str_cstr(kSetupProfiles[i]);
+                    const etch::Str plbl = (i == 0u) ? tr(lang, "自动", "Auto")
+                                         : ((i == 1u) ? etch::str_lit("CUDA") : etch::str_lit("CPU"));
                     if (compact_chip(etch::id_index(etch::id("prismt_wel_prof"), static_cast<uint32_t>(i)),
                                      plbl, etch::kInvalidIcon, state_.setup_profile_idx == static_cast<int>(i),
                                      palette_.primary, palette_, fonts_, 24.0f)) {
                         state_.setup_profile_idx = static_cast<int>(i);
                     }
+                }
+                if (compact_chip(etch::id("prismt_wel_mirror"),
+                                 tr(lang, "国内镜像", "CN Mirror"), icons_.globe,
+                                 state_.setup_use_cn_mirror, palette_.primary, palette_, fonts_, 24.0f,
+                                 tr_cstr(lang,
+                                         "启用国内镜像加速下载（清华 TUNA PyPI · 南京大学 PyTorch · HF-Mirror）",
+                                         "Accelerate downloads via CN mirrors (TUNA PyPI · NJU PyTorch · HF-Mirror)"))) {
+                    state_.setup_use_cn_mirror = !state_.setup_use_cn_mirror;
                 }
                 etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
                 if (comic_button(etch::id("prismt_wel_setup_go"), tr(lang, "一键初始化", "Initialize Now"), icons_.download,
@@ -1232,6 +1266,13 @@ void StudioApp::render_welcome_stage_() {
                     .color = palette_.danger,
                     .font_size_px = 10.5f,
                     .font_id = fonts_.mono,
+                    .wrap = true,
+                });
+            } else if (!ss.installing && ss.stage == "canceled" && !ss.message.empty()) {
+                etch::text(to_etch_str(ss.message), {
+                    .color = palette_.dark ? palette_.amber : palette_.ink_secondary,
+                    .font_size_px = 11.0f,
+                    .font_id = fonts_.sans,
                     .wrap = true,
                 });
             }

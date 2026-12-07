@@ -4,6 +4,7 @@
 #include <SDL3/SDL_keycode.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -86,7 +87,8 @@ bool modal_chip(
     bool active,
     etch::Color accent,
     const MangaPalette& p,
-    const StudioFonts& fonts) noexcept
+    const StudioFonts& fonts,
+    const char* tooltip = nullptr) noexcept
 {
     const bool hov = etch::hovered(id);
     if (hov) etch::set_cursor(etch::Cursor::Hand);
@@ -113,6 +115,9 @@ bool modal_chip(
         .wrap = false,
     });
     etch::end_box();
+    if (tooltip && tooltip[0] != '\0') {
+        etch::set_tooltip(id, etch::str_cstr(tooltip));
+    }
     return etch::clicked(id);
 }
 
@@ -1634,51 +1639,86 @@ void StudioApp::render_settings_modal_(float opacity) {
             }
             etch::end_box();
 
-            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 6.0f});
-            etch::text(tr(lang, "安装配置：", "Install Profile:"), {.color = palette_.ink_muted, .font_size_px = 11.0f, .font_id = fonts_.sans});
-            for (size_t i = 0u; i < kSetupProfiles.size(); ++i) {
-                const etch::Str plbl = (i == 0u) ? tr(lang, "自动", "Auto")
-                                     : ((i == 1u) ? etch::str_lit("CUDA") : etch::str_lit("CPU"));
-                if (modal_chip(etch::id_index(etch::id("prismt_set_setup_prof"), static_cast<uint32_t>(i)),
-                               plbl, state_.setup_profile_idx == static_cast<int>(i),
-                               palette_.primary, palette_, fonts_)) {
-                    state_.setup_profile_idx = static_cast<int>(i);
-                }
-            }
-            etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
-            if (!ss.installing) {
-                if (comic_button(etch::id("prismt_set_setup_go"),
-                                 tr(lang, "一键安装 / 修复模型", "Install / Repair Models"),
-                                 icons_.download, ss.ready ? ComicBtnStyle::Secondary : ComicBtnStyle::Accent,
-                                 palette_, fonts_, &fx_, state_.viewport, false, 28.0f)) {
-                    trigger_setup_install_();
-                }
-            }
-            etch::end_box();
-
             if (ss.installing) {
                 etch::text(ss.message.empty() ? tr(lang, "正在安装视觉引擎与模型权重...", "Installing visual runtime and models...") : to_etch_str(ss.message), {
                     .color = palette_.ink_secondary,
                     .font_size_px = 11.0f,
                     .font_id = fonts_.mono,
                     .wrap = true,
+                    .opentype_flags = etch::OpenTypeFlag_TabularNums,
                 });
+
+                const double clamped_prog = std::clamp(ss.progress, 0.0, 1.0);
+                char pct_buf[16] = {};
+                std::snprintf(pct_buf, sizeof(pct_buf), "%d%%", static_cast<int>(std::lround(clamped_prog * 100.0)));
+
+                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f, .align_y = etch::AlignY::Center});
                 etch::progress_bar({
                     .id = etch::id("prismt_set_setup_bar"),
-                    .fraction = static_cast<float>(std::clamp(ss.progress, 0.05, 1.0)),
+                    .fraction = static_cast<float>(clamped_prog),
                     .width = etch::Sizing::grow(),
                     .height = etch::Sizing::fixed(6.0f),
                     .radius = etch::Corners::all(3.0f),
                     .track_color = palette_.chrome,
                     .fill_color = palette_.impact,
                 });
-            } else if (!ss.error.empty()) {
-                etch::text(to_etch_str(ss.error), {
-                    .color = palette_.danger,
-                    .font_size_px = 10.5f,
+                etch::text(etch::str_cstr(pct_buf), {
+                    .color = palette_.ink,
+                    .font_size_px = 11.0f,
                     .font_id = fonts_.mono,
-                    .wrap = true,
+                    .wrap = false,
+                    .opentype_flags = etch::OpenTypeFlag_TabularNums,
                 });
+                if (comic_button(etch::id("prismt_set_setup_cancel"),
+                                 tr(lang, "取消安装", "Cancel"), icons_.close,
+                                 ComicBtnStyle::Danger, palette_, fonts_, nullptr, state_.viewport, false, 26.0f)) {
+                    trigger_setup_cancel_();
+                }
+                etch::end_box();
+            } else {
+                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 6.0f});
+                etch::text(tr(lang, "安装配置：", "Install Profile:"), {.color = palette_.ink_muted, .font_size_px = 11.0f, .font_id = fonts_.sans});
+                for (size_t i = 0u; i < kSetupProfiles.size(); ++i) {
+                    const etch::Str plbl = (i == 0u) ? tr(lang, "自动", "Auto")
+                                         : ((i == 1u) ? etch::str_lit("CUDA") : etch::str_lit("CPU"));
+                    if (modal_chip(etch::id_index(etch::id("prismt_set_setup_prof"), static_cast<uint32_t>(i)),
+                                   plbl, state_.setup_profile_idx == static_cast<int>(i),
+                                   palette_.primary, palette_, fonts_)) {
+                        state_.setup_profile_idx = static_cast<int>(i);
+                    }
+                }
+                if (modal_chip(etch::id("prismt_set_setup_mirror"),
+                               tr(lang, "国内镜像", "CN Mirror"),
+                               state_.setup_use_cn_mirror, palette_.primary, palette_, fonts_,
+                               tr_cstr(lang,
+                                       "启用国内镜像加速下载（清华 TUNA PyPI · 南京大学 PyTorch · HF-Mirror）",
+                                       "Accelerate downloads via CN mirrors (TUNA PyPI · NJU PyTorch · HF-Mirror)"))) {
+                    state_.setup_use_cn_mirror = !state_.setup_use_cn_mirror;
+                }
+                etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+                if (comic_button(etch::id("prismt_set_setup_go"),
+                                 tr(lang, "一键安装 / 修复模型", "Install / Repair Models"),
+                                 icons_.download, ss.ready ? ComicBtnStyle::Secondary : ComicBtnStyle::Accent,
+                                 palette_, fonts_, &fx_, state_.viewport, false, 28.0f)) {
+                    trigger_setup_install_();
+                }
+                etch::end_box();
+
+                if (!ss.error.empty()) {
+                    etch::text(to_etch_str(ss.error), {
+                        .color = palette_.danger,
+                        .font_size_px = 10.5f,
+                        .font_id = fonts_.mono,
+                        .wrap = true,
+                    });
+                } else if (ss.stage == "canceled" && !ss.message.empty()) {
+                    etch::text(to_etch_str(ss.message), {
+                        .color = palette_.dark ? palette_.amber : palette_.ink_secondary,
+                        .font_size_px = 11.0f,
+                        .font_id = fonts_.sans,
+                        .wrap = true,
+                    });
+                }
             }
             etch::end_box(); // end Card 3
         }

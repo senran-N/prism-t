@@ -118,6 +118,7 @@ private:
     void start_export_dialog_(PendingDialogKind kind);
     void launch_daemon_now_();
     void trigger_setup_install_();
+    void trigger_setup_cancel_();
     void trigger_update_check_(bool open_about_modal = false);
     void trigger_source_probe_(const std::string& manga_id_override = {});
     void start_source_chapter_translate_(const SourceChapterEntry& ch);

@@ -547,6 +547,7 @@ struct StudioState {
     bool setup_was_installing = false;
     float setup_poll_accum_s = 0.0f;
     int setup_profile_idx = 0;
+    bool setup_use_cn_mirror = false;
     UpdateCheckResult update_check;
     bool checking_update = false;
 
