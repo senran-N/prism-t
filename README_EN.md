@@ -30,9 +30,9 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
   - Persists cross-chapter character persona clusters (64D cosine re-ID), directed honorific relation graphs, and work glossaries in SQLite WAL;
   - Supports constant-memory streaming directory translation (`--stream --resume --continue-on-error`), concurrent workers (`PRISM_T_CONCURRENCY`), optional reasoning effort (`PRISM_T_LLM_REASONING_EFFORT`), and whole-page visual semantic audit (`PRISM_T_LLM_VISION_AUDIT`).
 
-- **Native GPU Desktop Studio & Multi-Layer `.psd` Export**
-  - Ships a native C++20 GPU desktop client under `desktop/`, built with CMake and Ninja on sibling `Etch` (SDL3 GPU D3D12/Vulkan/Metal, HarfBuzz, Slug Beziers, custom HLSL shaders) and `Inlay` (`InlayDoc` Markdown/TeX/Mermaid, `InlaySurface` QuickJS-NG TSX, `InlayInbox`, `InlayImageLoader`) for bookshelf browsing, live read-while-translating, interactive node editing, fast re-rendering without re-inpainting, and local folder or remote source import;
-  - Encodes native binary Adobe Photoshop `.psd` v1 files in pure Go (PackBits RLE + UTF-16BE `8BIMluni` Unicode layer names) with deterministic layer ordering: `00_Original_Raw` → `01_Restored_Clean_Z0` → `02..N_Node_Z1` → `99_Foreground_Occluders_Z2`.
+- **Native Desktop Application & Multi-Format Export**
+  - Ships a standalone Windows desktop app (`Prism-T`) with bookshelf management, folder & CBZ drag-and-drop import, Raw/Final/Clean-Plate/Split inspection, interactive bubble editing with Undo/Redo, character & glossary management, built-in LLM presets, in-app runtime/model setup, and About/Update checks;
+  - Encodes native binary Adobe Photoshop `.psd` v1 files in pure Go (PackBits RLE + UTF-16BE `8BIMluni` Unicode layer names) with deterministic layer ordering (`00_Original_Raw` → `01_Restored_Clean_Z0` → `02..N_Node_Z1` → `99_Foreground_Occluders_Z2`), alongside single-page PNG, batch folder PNG, and `.cbz` export.
 
 ### Scope & Non-Goals
 
@@ -45,8 +45,8 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
 ## Architecture
 
 ```text
-[CLI / Desktop Studio] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> data/prism_t.db (SQLite WAL)
-  (desktop/, Etch+Inlay)       |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
+[CLI / Prism-T Desktop] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> SQLite WAL (prism_t.db)
+                              |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
                                |---> Native Multi-Layer PSD v1 & Seamless CBZ Exporter
                                |
                                v  HTTP loopback (127.0.0.1:18775, auto-supervised)
@@ -59,9 +59,19 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
 
 ---
 
-## Quick Start
+## Download & Quick Start
 
-Requirements: **Go 1.24+**, **Python 3.11+** with [`uv`](https://docs.astral.sh/uv/), and a **C++20 toolchain** (CMake 3.24+, Ninja, Windows x64 Native Tools / `vcvars64.bat`, and sibling `Etch` and `Inlay` repositories). Supports NVIDIA CUDA acceleration or CPU execution.
+### Windows Installer (Recommended)
+
+Download `Prism-T-0.1.0-Setup.exe` (or `Prism-T-0.1.0-win64-portable.zip`) from [GitHub Releases](https://github.com/senran-N/prism-t/releases):
+
+1. Run the installer and launch **Prism-T** (automatically supervises its local service and stores user data under `%LOCALAPPDATA%\Prism-T`);
+2. Use the in-app setup card to initialize the local visual engine (NVIDIA CUDA or lightweight CPU) and download SHA-256-verified visual model weights;
+3. Pick a built-in LLM provider preset in Settings (and optional HTTP/SOCKS5 proxy), add your API key, and drop a manga folder or `.cbz` onto the window.
+
+### Building from Source
+
+Requirements: **Go 1.24+**, **Python 3.11+** with [`uv`](https://docs.astral.sh/uv/), and a **C++20 toolchain** (CMake 3.24+, Ninja, Windows x64 Native Tools / `vcvars64.bat`, and sibling `Etch 0.1.3` and `Inlay 0.1.3` repositories). Inno Setup 7 is required to build the Windows installer.
 
 ```powershell
 # 1. Install Python vision and math operator dependencies
@@ -73,15 +83,16 @@ uv --directory engine run python -m prism_t_engine.models
 # 3. Build the static CGO-free Go control-plane binary
 $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 
-# 4. Build the native GPU desktop client (inside Windows x64 Native Tools / vcvars64.bat)
+# 4. Build the native desktop client (inside Windows x64 Native Tools / vcvars64.bat)
 cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build desktop/build
 
-# 5. Launch Desktop Studio (starts prismtd.exe serve --listen 127.0.0.1:3090 if needed)
-.\start-studio.bat
+# 5. Launch Prism-T, or build the 0.1.0 Windows installer and portable ZIP
+.\desktop\build\Prism-T.exe
+.\scripts\build-release.ps1 -Version 0.1.0
 ```
 
-> On Linux or macOS, build the control plane with `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`. On Windows PowerShell, you can also run `.\scripts\start-studio.ps1` or start `desktop/build/prismt-desktop.exe` directly with flags such as `--lang zh|en` (defaults to Chinese, live-switchable via the title-bar `中/EN` pill or `Ctrl+Shift+G`), `--demo`, `--server`, `--token`, `--headless <png>`, `--dark`/`--light`, or `--autostart`. If `PRISM_T_ADMIN_TOKEN` is unset on first launch, `prismtd` writes a random admin token to `data/admin.key`.
+> On Linux or macOS, build the control plane with `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`. If `PRISM_T_ADMIN_TOKEN` is unset on first launch, `prismtd` writes a random admin token to `admin.key` in the user data directory.
 
 ### Common CLI Commands
 
@@ -138,13 +149,15 @@ ctest --test-dir desktop/build --output-on-failure
 
 ---
 
-## Model Attribution
+## Model & Open-Source Attribution
 
-Pretrained weights are downloaded on demand into `data/models/` and are not bundled in this repository:
+Pretrained weights are downloaded on demand into the local user data directory and are not bundled in this repository:
 
 - [Comic Text Detector](https://github.com/dmMaze/comic-text-detector)
 - [AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting) (fine-tuned [LaMa](https://github.com/advimman/lama))
 - [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) (weights licensed under CC BY-NC-SA 4.0; see downloaded `NOTICE`)
+
+Desktop UI & core components: `Etch 0.1.3`, `Inlay 0.1.3`, `SDL3`, `HarfBuzz`, `SQLite`.
 
 ---
 

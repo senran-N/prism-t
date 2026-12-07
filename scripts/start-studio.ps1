@@ -9,7 +9,13 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DaemonExe = Join-Path $RepoRoot "prismtd.exe"
-$DesktopExe = Join-Path $RepoRoot "desktop\build\prismt-desktop.exe"
+$DesktopExe = Join-Path $RepoRoot "desktop\build\Prism-T.exe"
+if (-not (Test-Path $DesktopExe)) {
+    $LegacyDesktopExe = Join-Path $RepoRoot "desktop\build\prismt-desktop.exe"
+    if (Test-Path $LegacyDesktopExe) {
+        $DesktopExe = $LegacyDesktopExe
+    }
+}
 $ServerUrl = "http://$ListenAddr"
 $HealthUrl = "$ServerUrl/api/v1/health"
 

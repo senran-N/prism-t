@@ -34,7 +34,9 @@ engine/.pytest_cache/
 
 # Desktop client build artifacts
 desktop/build/
+desktop/build-release/
 desktop/.ci/
+dist/
 
 # Local test/export outputs
 engine/.runtime_cpu*/

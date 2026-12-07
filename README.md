@@ -30,9 +30,9 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
   - 内置跨章节角色人设状态机（64 维外观聚类、双向称谓关系图）、专有名词术语表、跨节点分句续接拓扑、可选轻量推理（`PRISM_T_LLM_REASONING_EFFORT`）与整页二审（`PRISM_T_LLM_VISION_AUDIT`）；
   - 支持目录流式断点续译（`--stream --resume --continue-on-error`）与多路并发（`PRISM_T_CONCURRENCY`），逐页原子落盘并同步写入本地 SQLite 数据库。
 
-- **原生 GPU 桌面工作台（Desktop Studio）与多图层导出**
-  - `desktop/` 提供 C++20 原生 GPU 桌面客户端，基于同级仓库 `Etch`（SDL3 GPU D3D12/Vulkan/Metal、HarfBuzz、Slug 贝塞尔与自定义 HLSL 着色器）和 `Inlay`（`InlayDoc` Markdown/TeX/Mermaid、`InlaySurface` QuickJS-NG TSX、`InlayInbox` 与 `InlayImageLoader`），支持书架管理、边译边看、画布交互调字/调框、局部重排无需重跑去字、流式图源与本地目录导入；
-  - 原生纯 Go 实现 Adobe Photoshop `.psd` v1 编码（PackBits RLE + UTF-16BE `8BIMluni` 图层名），固定分层为 `00_Original_Raw` → `01_Restored_Clean_Z0` → `02..N_Node_Z1` → `99_Foreground_Occluders_Z2`。
+- **原生桌面工作台与多形态导出**
+  - 提供独立 Windows 桌面应用（`Prism-T`），支持作品书架、拖入文件夹或 CBZ 导入、边译边看、原图/成图/纯去字底图/斜切对比、画布直接调框改字与撤销重做、角色与术语管理、内置主流大模型预设、应用内环境与视觉模型一键部署，以及版本更新检查；
+  - 原生纯 Go 实现 Adobe Photoshop `.psd` v1 编码（PackBits RLE + UTF-16BE `8BIMluni` 图层名），固定分层为 `00_Original_Raw` → `01_Restored_Clean_Z0` → `02..N_Node_Z1` → `99_Foreground_Occluders_Z2`，同时支持单页 PNG、整部批量图片目录与 `.cbz` 导出。
 
 ### 适用边界与非目标
 
@@ -45,8 +45,8 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 ## 系统架构
 
 ```text
-[CLI / Desktop Studio] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> data/prism_t.db (SQLite WAL)
-  (desktop/, Etch+Inlay)       |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
+[CLI / Prism-T Desktop] ---> prismtd (Go, CGO_ENABLED=0, :3090) ---> SQLite WAL (prism_t.db)
+                              |---> OpenAI-Compatible LLM Endpoint (Narrative Compiler & Audit)
                                |---> Native Multi-Layer PSD v1 & Seamless CBZ Exporter
                                |
                                v  HTTP loopback (127.0.0.1:18775, auto-supervised)
@@ -59,9 +59,19 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 
 ---
 
-## 快速开始
+## 安装与快速开始
 
-环境要求：**Go 1.24+**、**Python 3.11+**（含 [`uv`](https://docs.astral.sh/uv/)）、**C++20 工具链**（CMake 3.24+、Ninja、Windows x64 Native Tools / `vcvars64.bat` 与同级仓库 `Etch` / `Inlay`）。支持 NVIDIA CUDA GPU 加速或纯 CPU 运行。
+### Windows 安装包（推荐）
+
+前往 [GitHub Releases](https://github.com/senran-N/prism-t/releases) 下载 `Prism-T-0.1.0-Setup.exe`（或便携版 `Prism-T-0.1.0-win64-portable.zip`）：
+
+1. 运行安装程序并启动 **Prism-T**（首次启动自动在后台管理本地服务，用户数据保存在 `%LOCALAPPDATA%\Prism-T`）；
+2. 在欢迎页或设置中一键初始化本地视觉引擎与权重模型（支持自动检测 NVIDIA CUDA 或 CPU 轻量模式）；
+3. 在「设置」中选择内置大模型预设并填入 API 密钥（如需要可配置 HTTP/SOCKS5 代理），即可拖入漫画文件夹或 `.cbz` 开始翻译。
+
+### 从源码构建
+
+环境要求：**Go 1.24+**、**Python 3.11+**（含 [`uv`](https://docs.astral.sh/uv/)）、**C++20 工具链**（CMake 3.24+、Ninja、Windows x64 Native Tools / `vcvars64.bat` 与同级仓库 `Etch 0.1.3` / `Inlay 0.1.3`）。如需打包 Windows 安装程序，另需 Inno Setup 7。
 
 ```powershell
 # 1. 安装 Python 视觉与数学算子依赖
@@ -73,15 +83,16 @@ uv --directory engine run python -m prism_t_engine.models
 # 3. 编译纯 Go 零 CGO 控制平面单二进制
 $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 
-# 4. 构建原生 GPU 桌面工作台（在 Windows x64 Native Tools / vcvars64.bat 环境下执行）
+# 4. 构建桌面客户端（在 Windows x64 Native Tools / vcvars64.bat 环境下执行）
 cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build desktop/build
 
-# 5. 一键启动桌面工作台（按需拉起 prismtd.exe serve --listen 127.0.0.1:3090 并启动 prismt-desktop.exe）
-.\start-studio.bat
+# 5. 运行桌面端（自动托管本地 prismtd.exe），或构建 0.1.0 发布安装包
+.\desktop\build\Prism-T.exe
+.\scripts\build-release.ps1 -Version 0.1.0
 ```
 
-> Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。也可在 PowerShell 中运行 `.\scripts\start-studio.ps1`，或直接运行 `desktop/build/prismt-desktop.exe`（默认中文界面，支持 `--lang zh|en`、`--demo`、`--server`、`--token`、`--headless <png>`、`--dark`/`--light`、`--autostart`，运行中可点击 `中/EN` 或按 `Ctrl+Shift+G` 实时切换中英界面）。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于 `data/admin.key`。
+> Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于用户数据目录的 `admin.key`。
 
 ### 常用命令行操作
 
@@ -166,13 +177,15 @@ ctest --test-dir desktop/build --output-on-failure
 
 ---
 
-## 模型与第三方致谢
+## 模型与第三方开源致谢
 
-模型权重按需下载至本地 `data/models/`，不随代码仓库分发，下载器会记录来源 URL 与 SHA-256 校验信息：
+模型权重按需下载至本地用户数据目录，不随代码仓库分发，下载器会记录来源 URL 与 SHA-256 校验信息：
 
 - [Comic Text Detector](https://github.com/dmMaze/comic-text-detector)（漫画文字检测与分割）
 - [AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting)（基于 [LaMa](https://github.com/advimman/lama) 的漫画背景修复模型）
 - [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small)（日文源字识别 ONNX 权重，其权重受 CC BY-NC-SA 4.0 许可约束，详见下载目录 `NOTICE`）
+
+桌面界面与基础组件致谢：`Etch 0.1.3`、`Inlay 0.1.3`、`SDL3`、`HarfBuzz`、`SQLite`。
 
 ---
 
