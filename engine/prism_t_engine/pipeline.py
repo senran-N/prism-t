@@ -39,6 +39,7 @@ from .deep_fusion import (
     warp_diegetic_layer_perspective_or_spine,
 )
 from .layout_dag import build_narrative_dag_and_ground_speakers
+from . import ocr_tps as _ocr_tps
 from .ocr_tps import _detached_source_bands, detect_and_recognize_page_regions, recognize_region_crop
 from .source_evidence import (collect_outline_fragment_readings, collect_page_source_readings, collect_source_readings,
                               complete_horizontal_word, horizontal_word_polygon, rectify_source_line)
@@ -47,6 +48,7 @@ from .preprocess import (
     detect_spread_gutter,
     estimate_noise_sigma,
     estimate_substrate_noise,
+    fast_edt,
     substrate_squared_distance,
     estimate_paper_tint,
     otsu_threshold_and_eta,
@@ -55,11 +57,13 @@ from .restoration import (
     align_cross_edition_clean_plate,
     reconstruction_unknown,
     detached_light_paper_samples,
+    finish_path3_clean_plate_roi,
     recover_flat_substrate_ink,
     recover_screened_sign,
     repair_observed_paper_residue,
     restore_clean_plate_roi,
     restore_light_lettering_on_gradient,
+    try_fast_clean_plate_roi,
     unmix_stroke_boundary,
 )
 from .schemas import (
@@ -430,6 +434,13 @@ def _trailing_light_mark_count(polygons: list, mark_groups: list[np.ndarray]) ->
     return 0
 
 
+_PAGE_PREP_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="prism-page-prep")
+_NODE_POOL = ThreadPoolExecutor(
+    max_workers=max(2, min(6, (os.cpu_count() or 4) // 2)),
+    thread_name_prefix="prism-nodes",
+)
+
+
 def _compute_layout_state(
     req: AnalyzeRequest, pre_detected_regions: list[dict] | None = None
 ) -> tuple[PageDOM, dict]:
@@ -437,32 +448,62 @@ def _compute_layout_state(
     raw_rgb = decode_image_b64(req.image_png_b64, mode="RGB")
     H, W = raw_rgb.shape[:2]
 
-    profile, is_color = detect_format_profile(raw_rgb, req.format_profile)
-    paper_tint = estimate_paper_tint(raw_rgb)
-    if req.is_spread or req.gutter_x is not None:
-        is_spread = req.is_spread
-        gutter_x = req.gutter_x if req.gutter_x is not None else W // 2
-    else:
-        is_spread, gutter_x = detect_spread_gutter(raw_rgb)
-
-    default_vertical = profile == "manga_rtl"
-    log.info("analyze %dx%d: profile=%s; loading text segmentation", W, H, profile)
-    text_probability, detected_lines, detected_blocks = comic_text_evidence(raw_rgb) if pre_detected_regions is None else (None, None, None)
     light_ink = None
     light_mark_groups: list[np.ndarray] = []
-    if text_probability is not None and not is_color and not req.recognize_text:
-        text_probability, detected_lines, light_ink = supplement_textured_light_ink(
-            raw_rgb, text_probability, detected_lines, light_mark_groups,
+    if pre_detected_regions is None:
+        def _prep_meta():
+            prof, col = detect_format_profile(raw_rgb, req.format_profile)
+            tint = estimate_paper_tint(raw_rgb)
+            if req.is_spread or req.gutter_x is not None:
+                spr = req.is_spread
+                gx = req.gutter_x if req.gutter_x is not None else W // 2
+            else:
+                spr, gx = detect_spread_gutter(raw_rgb)
+            return prof, col, tint, spr, gx
+
+        def _prep_independent():
+            ocr_inst = _ocr_tps._get_rapidocr()
+            if ocr_inst is None:
+                return None
+            ind, _ = _ocr_tps._rapid_detect(ocr_inst, cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR))
+            return list(ind) if ind is not None else []
+
+        fut_meta = _PAGE_PREP_POOL.submit(_prep_meta)
+        fut_ind = _PAGE_PREP_POOL.submit(_prep_independent)
+        text_probability, detected_lines, detected_blocks = comic_text_evidence(raw_rgb)
+        profile, is_color, paper_tint, is_spread, gutter_x = fut_meta.result()
+        default_vertical = profile == "manga_rtl"
+        log.info("analyze %dx%d: profile=%s; loading text segmentation", W, H, profile)
+        if text_probability is not None and not is_color and not req.recognize_text:
+            text_probability, detected_lines, light_ink = supplement_textured_light_ink(
+                raw_rgb, text_probability, detected_lines, light_mark_groups,
+            )
+        precomputed_independent = fut_ind.result()
+        log.info("analyze: segmentation ready after %.2fs; recognizing text", time.perf_counter() - t0)
+        regions = detect_and_recognize_page_regions(
+            raw_rgb,
+            default_vertical=default_vertical,
+            text_probability=text_probability,
+            recognize_text=req.recognize_text,
+            detected_lines=detected_lines,
+            detected_blocks=detected_blocks,
+            use_paper_lettering=(is_color and not req.recognize_text and profile == "comic_ltr"),
+            separate_display_rows=(profile == "webtoon_vertical"),
+            precomputed_independent=precomputed_independent,
         )
-    log.info("analyze: segmentation ready after %.2fs; recognizing text", time.perf_counter() - t0)
-    regions = (
-        pre_detected_regions
-        if pre_detected_regions is not None
-        else detect_and_recognize_page_regions(raw_rgb, default_vertical=default_vertical, text_probability=text_probability, recognize_text=req.recognize_text,
-                                               detected_lines=detected_lines, detected_blocks=detected_blocks,
-                                               use_paper_lettering=(is_color and not req.recognize_text and profile == "comic_ltr"),
-                                               separate_display_rows=(profile == "webtoon_vertical"))
-    )
+    else:
+        profile, is_color = detect_format_profile(raw_rgb, req.format_profile)
+        paper_tint = estimate_paper_tint(raw_rgb)
+        if req.is_spread or req.gutter_x is not None:
+            is_spread = req.is_spread
+            gutter_x = req.gutter_x if req.gutter_x is not None else W // 2
+        else:
+            is_spread, gutter_x = detect_spread_gutter(raw_rgb)
+        default_vertical = profile == "manga_rtl"
+        log.info("analyze %dx%d: profile=%s; loading text segmentation", W, H, profile)
+        text_probability, detected_lines, detected_blocks = None, None, None
+        log.info("analyze: segmentation ready after %.2fs; recognizing text", time.perf_counter() - t0)
+        regions = pre_detected_regions
     log.info("analyze: OCR returned %d regions after %.2fs", len(regions), time.perf_counter() - t0)
     vert_geom_span = sum(float(r["bbox"][3]) for r in regions if r["orientation"] == "vertical")
     horiz_geom_span = sum(float(r["bbox"][2]) for r in regions if r["orientation"] != "vertical")
@@ -492,8 +533,7 @@ def _compute_layout_state(
     if len(regions) <= 1:
         raw_bubbles = [_raw_bubble_for(r) for r in regions]
     else:
-        with ThreadPoolExecutor(max_workers=min(len(regions), 4)) as bpool:
-            raw_bubbles = list(bpool.map(_raw_bubble_for, regions))
+        raw_bubbles = list(_NODE_POOL.map(_raw_bubble_for, regions))
 
     bubble_infos: list[list] = []
     for region_index, reg in enumerate(regions):
@@ -539,9 +579,9 @@ def _compute_layout_state(
             probability = text_probability[y0:y1, x0:x1]
             cut, _ = otsu_threshold_and_eta(probability)
             observed_text = probability > cut
-            radius = distance_transform_edt(observed_text)
+            radius = fast_edt(observed_text)
             radius = float(np.median(radius[observed_text])) if observed_text.any() else 0
-            background = mask & (distance_transform_edt(~observed_text) > radius)
+            background = mask & (fast_edt(~observed_text) > radius)
             if background.any():
                 lab = cv2.cvtColor(raw_rgb[y0:y1, x0:x1].astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
                 samples = lab[background]
@@ -728,7 +768,7 @@ def _compute_layout_state(
                 pts_m = np.array([[p[0] - ux0, p[1] - uy0] for p in bubble_infos[m][0]], dtype=np.int32)
                 cv2.fillPoly(union_mask, [pts_m], 1)
 
-            sdf_u = distance_transform_edt(union_mask > 0)
+            sdf_u = fast_edt(union_mask > 0)
             max_u = max(1.0, float(np.max(sdf_u)))
             sdf_s = cv2.GaussianBlur(
                 sdf_u.astype(np.float32), (0, 0), max(1.2, 0.06 * max_u)
@@ -1275,9 +1315,7 @@ def _compute_layout_state(
     if len(active_items) <= 1:
         stage1_meta = [res for res in (_prepare_node_layout(it) for it in active_items) if res is not None]
     else:
-        max_workers = min(len(active_items), max(2, min(6, (os.cpu_count() or 4) // 2)))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            stage1_meta = [res for res in pool.map(_prepare_node_layout, active_items) if res is not None]
+        stage1_meta = [res for res in _NODE_POOL.map(_prepare_node_layout, active_items) if res is not None]
 
     if pre_detected_regions is None and text_probability is not None and len(stage1_meta) >= 2:
         page_cut, _ = otsu_threshold_and_eta(text_probability)
@@ -1459,7 +1497,7 @@ def _restore_from_state(
             stroke_alpha = refine_text_alpha(
                 roi_rgb, text_probability[ry0 : ry0 + rh, rx0 : rx0 + rw], text_domain, observed_ink=coarse_roi
             )
-            distances = distance_transform_edt(stroke_alpha > 0)
+            distances = fast_edt(stroke_alpha > 0)
             radii = distances[distances > 0]
             stroke_w = float(2 * np.median(radii)) if radii.size else 1.0
             stroke_mod = float(np.median(np.abs(2 * radii - stroke_w)) / stroke_w) if radii.size else 0.0
@@ -1595,6 +1633,8 @@ def _restore_from_state(
 
         inpaint_unknown = None
         needs_lama = False
+        fast_restored = None
+        path3_state = None
         active_erasure = (stroke_alpha > 0) & (z2_mask == 0)
         if gradient is not None:
             inpaint_unknown = active_erasure
@@ -1603,20 +1643,30 @@ def _restore_from_state(
                 active_erasure, coarse_roi,
                 stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi,
             )
-            if (not enclosed) and ref_crop is None and np.any(active_erasure):
-                known_open = ~inpaint_unknown
-                if np.any(known_open):
-                    from .restoration import validation_collar
-                    ring_open = validation_collar(active_erasure, known_open)
-                    rp = roi_rgb[ring_open].astype(np.float64) if np.any(ring_open) else roi_rgb[known_open].astype(np.float64)
-                    center_open = np.median(rp, axis=0)
-                    sig_open = estimate_substrate_noise(roi_rgb, known_open)
-                    null_d = substrate_squared_distance(rp, center_open, sig_open)
-                    is_flat = all(np.quantile(null_d, q) <= chi2.ppf(q, 3) for q in (0.75, 0.95))
-                    if not is_flat:
-                        needs_lama = True
+            restoration_substrate = bmask_sub
+            if not is_color and reg.get("detached_ink_measured"):
+                paper = detached_light_paper_samples(roi_rgb, stroke_alpha > 0, inpaint_unknown)
+                if paper is not None:
+                    restoration_substrate = paper
+            fast_restored, path3_state = try_fast_clean_plate_roi(
+                roi_rgb,
+                stroke_alpha,
+                z2_occluder_mask=z2_mask,
+                aligned_ref_roi=ref_crop,
+                substrate_mask=restoration_substrate,
+                context_exclusion=inpaint_unknown,
+                screened_surface=on_screened_sign,
+            )
+            if fast_restored is None and path3_state is not None:
+                if path3_state[4]:
+                    needs_lama = True
+                else:
+                    fast_restored = finish_path3_clean_plate_roi(
+                        roi_rgb, path3_state, precomputed_lama_roi=None,
+                    )
+                    path3_state = None
 
-        return {
+        ctx = {
             "m": m,
             "roi": (rx0, ry0, rw, rh),
             "roi_rgb": roi_rgb,
@@ -1634,46 +1684,23 @@ def _restore_from_state(
             "ref_crop": ref_crop,
             "inpaint_unknown": inpaint_unknown,
             "needs_lama": needs_lama,
+            "fast_restored": fast_restored,
+            "path3_state": path3_state,
             "excluded_ink": excluded_roi,
             "light_ink_domain": light_ink_domain,
             "flat_ink": flat_ink,
             "gradient": gradient,
             "closed_outlines": closed_outlines,
             "outline_style": outline_style,
+            "finished": None,
         }
+        if not needs_lama:
+            ctx["finished"] = _phase2c_finish(ctx, None)
+        return ctx
 
-    if len(kept_meta) <= 1:
-        phase2_contexts = [_phase2a_prepare(m) for m in kept_meta]
-    else:
-        max_workers = min(len(kept_meta), max(2, min(6, (os.cpu_count() or 4) // 2)))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            phase2_contexts = list(pool.map(_phase2a_prepare, kept_meta))
-
-    lama_full: np.ndarray | None = None
-    if any(ctx["needs_lama"] for ctx in phase2_contexts):
-        page_lama_mask = stroke_owners > 0
-        page_z2_mask = np.zeros((H, W), dtype=bool)
-        lama_target_mask = np.zeros((H, W), dtype=bool)
-        for ctx in phase2_contexts:
-            rx0, ry0, rw, rh = ctx["roi"]
-            if ctx["z2_mask"] is not None:
-                page_z2_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] |= ctx["z2_mask"] > 0
-            u_node = ctx["inpaint_unknown"]
-            if u_node is not None:
-                u_clean = u_node.copy()
-                if ctx["z2_mask"] is not None:
-                    u_clean &= ctx["z2_mask"] == 0
-                if ctx["enclosed"] and ctx["bmask_sub"] is not None and np.any(ctx["bmask_sub"] > 0):
-                    u_clean &= ctx["bmask_sub"] > 0
-                page_lama_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] |= u_clean
-            if ctx["needs_lama"]:
-                lama_target_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] = True
-        page_lama_mask &= ~page_z2_mask
-        lama_full = learned_clean_plate_full_context(
-            raw_rgb, page_lama_mask, active_mask=lama_target_mask
-        )
-
-    def _phase2c_finish(ctx: dict) -> tuple[dict, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    def _phase2c_finish(
+        ctx: dict, lama_full_arg: np.ndarray | None
+    ) -> tuple[dict, tuple[np.ndarray, np.ndarray, np.ndarray]]:
         m = ctx["m"]
         reg = m["_reg"]
         tx, ty, tw, th = reg["bbox"]
@@ -1719,22 +1746,13 @@ def _restore_from_state(
             boundary_opacity = np.zeros(stroke_alpha.shape, np.float32)
         else:
             inpaint_unknown_out = inpaint_unknown
-            pre_lama = lama_full[ry0 : ry0 + rh, rx0 : rx0 + rw] if (lama_full is not None and ctx["needs_lama"]) else None
-            restoration_substrate = bmask_sub
-            if not is_color and reg.get("detached_ink_measured"):
-                paper = detached_light_paper_samples(roi_rgb, stroke_alpha > 0, inpaint_unknown_out)
-                if paper is not None:
-                    restoration_substrate = paper
-            clean_z0, rest_path, rest_res, inferred_background = restore_clean_plate_roi(
-                roi_rgb,
-                stroke_alpha,
-                z2_occluder_mask=z2_mask,
-                aligned_ref_roi=ref_crop,
-                substrate_mask=restoration_substrate,
-                context_exclusion=inpaint_unknown_out,
-                precomputed_lama_roi=pre_lama,
-                screened_surface=on_screened_sign,
-            )
+            if ctx["fast_restored"] is not None:
+                clean_z0, rest_path, rest_res, inferred_background = ctx["fast_restored"]
+            else:
+                pre_lama = lama_full_arg[ry0 : ry0 + rh, rx0 : rx0 + rw] if (lama_full_arg is not None and ctx["needs_lama"]) else None
+                clean_z0, rest_path, rest_res, inferred_background = finish_path3_clean_plate_roi(
+                    roi_rgb, ctx["path3_state"], precomputed_lama_roi=pre_lama,
+                )
             eff_alpha = stroke_alpha
             foreign = stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi
             protected = foreign | (z2_mask > 0)
@@ -1770,7 +1788,8 @@ def _restore_from_state(
             cand_style_ink = (eff_alpha > 0.1) & (z2_mask == 0)
             if int(np.count_nonzero(cand_style_ink)) >= 16 and np.any(~cand_style_ink):
                 style_ink = cand_style_ink
-        source_radii = distance_transform_edt(source_ink)[source_ink]
+        source_dist = fast_edt(source_ink)
+        source_radii = source_dist[source_ink]
         source_width = float(2 * np.median(source_radii)) if source_radii.size else 0.0
         source_modulation = float(np.median(np.abs(2 * source_radii - source_width)) / source_width) if source_radii.size else 0.0
         foreign_owners = stroke_owners[ry0 : ry0 + rh, rx0 : rx0 + rw] > orig_ink_roi
@@ -1800,7 +1819,7 @@ def _restore_from_state(
         if on_screened_sign and source_radii.size:
             # The source glyph interrupts the screen, so the screen is
             # substrate pigment and must not modulate the replacement ink.
-            core = source_ink & (distance_transform_edt(source_ink) >= np.quantile(source_radii, 0.75))
+            core = source_ink & (source_dist >= np.quantile(source_radii, 0.75))
             pigment = np.rint(np.median(roi_rgb[core], axis=0)).astype(int).tolist()
             style_spec.fg_color_rgba = pigment + [255]
             style_spec.font_category = "gothic"
@@ -1940,12 +1959,43 @@ def _restore_from_state(
         }
         return node_dict, (clean_z0, recorded_alpha, z2_mask)
 
-    if len(phase2_contexts) <= 1:
-        finished = [_phase2c_finish(ctx) for ctx in phase2_contexts]
+    if len(kept_meta) <= 1:
+        phase2_contexts = [_phase2a_prepare(m) for m in kept_meta]
     else:
-        max_workers = min(len(phase2_contexts), max(2, min(6, (os.cpu_count() or 4) // 2)))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            finished = list(pool.map(_phase2c_finish, phase2_contexts))
+        phase2_contexts = list(_NODE_POOL.map(_phase2a_prepare, kept_meta))
+
+    pending_indices = [idx for idx, ctx in enumerate(phase2_contexts) if ctx["needs_lama"]]
+    if pending_indices:
+        page_lama_mask = stroke_owners > 0
+        page_z2_mask = np.zeros((H, W), dtype=bool)
+        lama_target_mask = np.zeros((H, W), dtype=bool)
+        for ctx in phase2_contexts:
+            rx0, ry0, rw, rh = ctx["roi"]
+            if ctx["z2_mask"] is not None:
+                page_z2_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] |= ctx["z2_mask"] > 0
+            u_node = ctx["inpaint_unknown"]
+            if u_node is not None:
+                u_clean = u_node.copy()
+                if ctx["z2_mask"] is not None:
+                    u_clean &= ctx["z2_mask"] == 0
+                if ctx["enclosed"] and ctx["bmask_sub"] is not None and np.any(ctx["bmask_sub"] > 0):
+                    u_clean &= ctx["bmask_sub"] > 0
+                page_lama_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] |= u_clean
+            if ctx["needs_lama"]:
+                lama_target_mask[ry0 : ry0 + rh, rx0 : rx0 + rw] = True
+        page_lama_mask &= ~page_z2_mask
+        lama_full = learned_clean_plate_full_context(
+            raw_rgb, page_lama_mask, active_mask=lama_target_mask
+        )
+        pending_ctxs = [phase2_contexts[idx] for idx in pending_indices]
+        if len(pending_ctxs) <= 1:
+            pending_done = [_phase2c_finish(ctx, lama_full) for ctx in pending_ctxs]
+        else:
+            pending_done = list(_NODE_POOL.map(lambda c: _phase2c_finish(c, lama_full), pending_ctxs))
+        for idx, done in zip(pending_indices, pending_done):
+            phase2_contexts[idx]["finished"] = done
+
+    finished = [ctx["finished"] for ctx in phase2_contexts]
 
     ordered_meta = [item for item, _ in finished]
     raw_layers = [layers for _, layers in finished]
@@ -2709,9 +2759,7 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     if len(decoded_inputs) <= 1:
         prepared = [_render_item(it) for it in decoded_inputs]
     else:
-        max_workers = min(len(decoded_inputs), max(2, min(6, (os.cpu_count() or 4) // 2)))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            prepared = list(pool.map(_render_item, decoded_inputs))
+        prepared = list(_NODE_POOL.map(_render_item, decoded_inputs))
 
     if not any_valid_cache:
         peer_groups: dict[tuple[str, str], list[int]] = {}

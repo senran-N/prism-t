@@ -11,6 +11,23 @@ from .schemas import FormatProfile, ResolvedFormatProfile
 _GAUSSIAN_MAD_SCALE = 0.6744897501960817
 
 
+def fast_edt(mask: np.ndarray) -> np.ndarray:
+    """Exact L2 Euclidean Distance Transform via OpenCV Felzenszwalb-Huttenlocher.
+
+    Matches `scipy.ndimage.distance_transform_edt` to float32 machine epsilon (~2e-7)
+    while running 5-10x faster and releasing the GIL.
+    """
+    m = np.asarray(mask, dtype=np.uint8)
+    if m.size == 0:
+        return np.empty(m.shape, dtype=np.float32)
+    if not m.any():
+        return np.zeros(m.shape, dtype=np.float32)
+    if m.all():
+        from scipy.ndimage import distance_transform_edt
+        return distance_transform_edt(m > 0).astype(np.float32)
+    return cv2.distanceTransform(m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+
+
 def estimate_substrate_noise(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
     """Estimate channel uncertainty using only observable substrate pairs.
 
@@ -23,13 +40,96 @@ def estimate_substrate_noise(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
     A single object boundary cannot inflate this quartile into global variation.
     """
     h, w = known.shape
-    values = rgb.astype(float)
     sigma = np.full(3, 1 / np.sqrt(12))
 
     # Every statistic must exclude the unavailable pixels. Computing the
     # page-wide Haar scale here let hidden text change restoration weights.
     eh, ew = h // 2 * 2, w // 2 * 2
     complete = known[:eh:2, :ew:2] & known[1:eh:2, :ew:2] & known[:eh:2, 1:ew:2] & known[1:eh:2, 1:ew:2]
+    is_u8_rgb = rgb.dtype == np.uint8 and rgb.ndim == 3 and rgb.shape[2] == 3
+    if is_u8_rgb:
+        if complete.any():
+            r00 = rgb[:eh:2, :ew:2].astype(np.int16)
+            r01 = rgb[:eh:2, 1:ew:2].astype(np.int16)
+            r10 = rgb[1:eh:2, :ew:2].astype(np.int16)
+            r11 = rgb[1:eh:2, 1:ew:2].astype(np.int16)
+            hh_i16 = np.abs(r00 - r01 - r10 + r11)  # exact 2 * hh in [0, 510]
+            ch, cw = complete.shape
+            side = max(1, int(np.ceil(np.sqrt(min(ch, cw)))))
+            bh, bw = ch // side, cw // side
+            tile_mads_batches: list[np.ndarray] = []
+            partial_mads: list[np.ndarray] = []
+            if bh > 0 and bw > 0:
+                comp_grid = (
+                    complete[: bh * side, : bw * side]
+                    .reshape(bh, side, bw, side)
+                    .transpose(0, 2, 1, 3)
+                    .reshape(bh * bw, side * side)
+                )
+                hh_grid = (
+                    hh_i16[: bh * side, : bw * side]
+                    .reshape(bh, side, bw, side, 3)
+                    .transpose(0, 2, 1, 3, 4)
+                    .reshape(bh * bw, side * side, 3)
+                )
+                full_mask = comp_grid.all(axis=1)
+                if full_mask.any():
+                    tile_mads_batches.append(0.5 * np.median(hh_grid[full_mask], axis=1))
+                part_mask = ~full_mask & comp_grid.any(axis=1)
+                if part_mask.any():
+                    p_comp = comp_grid[part_mask]
+                    p_hh = np.where(p_comp[:, :, None], hh_grid[part_mask], np.int16(1024))
+                    p_hh.sort(axis=1)
+                    cnts = p_comp.sum(axis=1)
+                    rows = np.arange(len(cnts))
+                    lo = (cnts - 1) // 2
+                    hi = cnts // 2
+                    part_med = 0.25 * (
+                        p_hh[rows, lo].astype(np.float64) + p_hh[rows, hi].astype(np.float64)
+                    )
+                    tile_mads_batches.append(part_med)
+            if bw * side < cw:
+                for y in range(0, bh * side, side):
+                    available = complete[y : y + side, bw * side :]
+                    if available.any():
+                        partial_mads.append(0.5 * np.median(hh_i16[y : y + side, bw * side :][available], axis=0))
+            if bh * side < ch:
+                for x in range(0, cw, side):
+                    available = complete[bh * side :, x : x + side]
+                    if available.any():
+                        partial_mads.append(0.5 * np.median(hh_i16[bh * side :, x : x + side][available], axis=0))
+            if partial_mads:
+                tile_mads_batches.append(np.asarray(partial_mads, dtype=np.float64))
+            if tile_mads_batches:
+                tile_mads = (
+                    tile_mads_batches[0] if len(tile_mads_batches) == 1 else np.vstack(tile_mads_batches)
+                )
+                sigma = np.maximum(sigma, np.quantile(tile_mads, 0.25, axis=0) / _GAUSSIAN_MAD_SCALE)
+
+        hist = np.zeros((3, 256), dtype=np.int64)
+        for dy, dx in ((0, 1), (1, 0)):
+            hh_p, ww_p = h - dy, w - dx
+            pairs = known[:hh_p, :ww_p] & known[dy:, dx:]
+            if pairs.any():
+                diff = cv2.absdiff(rgb[:hh_p, :ww_p], rgb[dy:, dx:])[pairs]
+                for c in range(3):
+                    hist[c] += np.bincount(diff[:, c], minlength=256)
+        total_pairs = int(hist[0].sum())
+        if total_pairs > 0:
+            pos = 0.75 * (total_pairs - 1)
+            lo_i = int(np.floor(pos))
+            hi_i = int(np.ceil(pos))
+            frac = pos - lo_i
+            q75 = np.empty(3, dtype=np.float64)
+            for c in range(3):
+                cdf = np.cumsum(hist[c])
+                v_lo, v_hi = np.searchsorted(cdf, [lo_i + 1, hi_i + 1])
+                q75[c] = float(v_lo) + frac * (float(v_hi) - float(v_lo))
+            local = (q75 + 1.0) / (np.sqrt(2.0) * ndtri(0.875))
+            sigma = np.maximum(sigma, local)
+        return sigma
+
+    values = rgb.astype(float)
     if complete.any():
         hh = np.abs(
             0.5 * (values[:eh:2, :ew:2] - values[:eh:2, 1:ew:2] - values[1:eh:2, :ew:2] + values[1:eh:2, 1:ew:2])
@@ -37,8 +137,8 @@ def estimate_substrate_noise(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
         ch, cw = complete.shape
         side = max(1, int(np.ceil(np.sqrt(min(ch, cw)))))
         bh, bw = ch // side, cw // side
-        tile_mads_batches: list[np.ndarray] = []
-        partial_mads: list[np.ndarray] = []
+        tile_mads_batches = []
+        partial_mads = []
         if bh > 0 and bw > 0:
             comp_grid = (
                 complete[: bh * side, : bw * side]
@@ -75,39 +175,15 @@ def estimate_substrate_noise(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
             )
             sigma = np.maximum(sigma, np.quantile(tile_mads, 0.25, axis=0) / _GAUSSIAN_MAD_SCALE)
 
-    if rgb.dtype == np.uint8 and rgb.ndim == 3 and rgb.shape[2] == 3:
-        hist = np.zeros((3, 256), dtype=np.int64)
-        rgb_i16 = rgb.astype(np.int16)
-        for dy, dx in ((0, 1), (1, 0)):
-            hh_p, ww_p = h - dy, w - dx
-            pairs = known[:hh_p, :ww_p] & known[dy:, dx:]
-            if pairs.any():
-                diff = np.abs(rgb_i16[:hh_p, :ww_p] - rgb_i16[dy:, dx:])[pairs]
-                for c in range(3):
-                    hist[c] += np.bincount(diff[:, c], minlength=256)
-        total_pairs = int(hist[0].sum())
-        if total_pairs > 0:
-            pos = 0.75 * (total_pairs - 1)
-            lo_i = int(np.floor(pos))
-            hi_i = int(np.ceil(pos))
-            frac = pos - lo_i
-            q75 = np.empty(3, dtype=np.float64)
-            for c in range(3):
-                cdf = np.cumsum(hist[c])
-                v_lo, v_hi = np.searchsorted(cdf, [lo_i + 1, hi_i + 1])
-                q75[c] = float(v_lo) + frac * (float(v_hi) - float(v_lo))
-            local = (q75 + 1.0) / (np.sqrt(2.0) * ndtri(0.875))
-            sigma = np.maximum(sigma, local)
-    else:
-        differences = []
-        for dy, dx in ((0, 1), (1, 0)):
-            hh_p, ww_p = h - dy, w - dx
-            pairs = known[:hh_p, :ww_p] & known[dy:, dx:]
-            if pairs.any():
-                differences.append(np.abs(values[:hh_p, :ww_p] - values[dy:, dx:])[pairs])
-        if differences:
-            local = (np.quantile(np.concatenate(differences), 0.75, axis=0) + 1) / (np.sqrt(2) * ndtri(0.875))
-            sigma = np.maximum(sigma, local)
+    differences = []
+    for dy, dx in ((0, 1), (1, 0)):
+        hh_p, ww_p = h - dy, w - dx
+        pairs = known[:hh_p, :ww_p] & known[dy:, dx:]
+        if pairs.any():
+            differences.append(np.abs(values[:hh_p, :ww_p] - values[dy:, dx:])[pairs])
+    if differences:
+        local = (np.quantile(np.concatenate(differences), 0.75, axis=0) + 1) / (np.sqrt(2) * ndtri(0.875))
+        sigma = np.maximum(sigma, local)
     return sigma
 
 
@@ -167,9 +243,16 @@ def otsu_threshold_and_eta(values: np.ndarray) -> tuple[float, float]:
         vmax = float(flat32.max())
         if vmax - vmin <= 1e-9:
             return vmin, 0.0
-        scale = bins / (vmax - vmin)
-        idx = np.clip(((flat32 - vmin) * scale).astype(np.int32), 0, bins - 1)
-        hist = np.bincount(idx, minlength=bins).astype(np.float64)
+        if n >= 4096 and np.isfinite(vmin) and np.isfinite(vmax):
+            src32 = np.ascontiguousarray(flat32)
+            hist = cv2.calcHist([src32], [0], None, [bins], [vmin, vmax]).ravel().astype(np.float64)
+            rem = float(n) - float(hist.sum())
+            if rem > 0.0:
+                hist[-1] += rem
+        else:
+            scale = bins / (vmax - vmin)
+            idx = np.clip(((flat32 - vmin) * scale).astype(np.int32), 0, bins - 1)
+            hist = np.bincount(idx, minlength=bins).astype(np.float64)
     bin_edges = np.linspace(vmin, vmax, bins + 1)
     prob = hist / n
     centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
@@ -207,11 +290,10 @@ def is_color_page(img_rgb: np.ndarray) -> bool:
     critical_squared = -2.0 * np.log(family_false_alarm / radius_squared.size)
     # Require page-level chromatic support beyond isolated JPEG chroma ringing / tiny emblem specks
     # and above the CIE76 perceptual Just-Noticeable Difference (Delta E*ab = 2.3).
+    if float(np.quantile(radius_squared, 0.995)) <= critical_squared:
+        return False
     chroma = np.hypot(a_chan, b_chan)
-    return bool(
-        float(np.quantile(radius_squared, 0.995)) > critical_squared
-        and float(np.quantile(chroma, 0.995)) > 2.3
-    )
+    return bool(float(np.quantile(chroma, 0.995)) > 2.3)
 
 
 def estimate_paper_tint(img_rgb: np.ndarray) -> list[int]:
@@ -310,15 +392,14 @@ def detect_format_profile(
     # long-strip webtoons exceed two stacked standard frames (> 2 * 1/sqrt(2) * sqrt(2) = 2.0)
     if h > 2.0 * w:
         return "webtoon_vertical", color_flag
+    if not color_flag:
+        return "manga_rtl", False
 
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     anisotropy = _mst_reading_anisotropy(gray)
     if anisotropy > 0.05:
         return "manga_rtl", color_flag
-    if anisotropy < -0.05 and color_flag:
-        return "comic_ltr", color_flag
-
-    return ("comic_ltr" if color_flag else "manga_rtl"), color_flag
+    return "comic_ltr", color_flag
 
 
 def detect_seam_split_need(top_rgb: np.ndarray, bottom_rgb: np.ndarray) -> bool:

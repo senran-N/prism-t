@@ -10,9 +10,60 @@ from scipy.ndimage import binary_fill_holes, distance_transform_edt, maximum, ma
 from scipy.stats import chi2, fisher_exact
 
 from .models import create_ort_session, lama_model, model_path, resolve_ort_providers, run_ort_on_pinned_thread
-from .preprocess import otsu_threshold_and_eta, estimate_noise_sigma, estimate_substrate_noise, substrate_squared_distance
+from .preprocess import (
+    estimate_noise_sigma,
+    estimate_substrate_noise,
+    fast_edt,
+    otsu_threshold_and_eta,
+    substrate_squared_distance,
+)
 
 _lama_inference_lock = threading.Lock()
+_CHI2_75_3 = float(chi2.ppf(0.75, 3))
+_CHI2_01_2 = float(chi2.isf(0.01, 2))
+_CHI2_01_3 = float(chi2.isf(0.01, 3))
+
+
+def prepare_unique_rgb_cache(
+    rgb: np.ndarray, lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """When `rgb` has <= N/4 distinct 24-bit colors, return (u_norm, u_lab_f64, u_rgb, inv_2d).
+
+    Enables bit-exact O(|U|) palette and Mahalanobis evaluation instead of O(H*W).
+    """
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
+        return None
+    h, w = rgb.shape[:2]
+    n_pix = h * w
+    if n_pix < 64:
+        return None
+    packed = (
+        (rgb[:, :, 0].astype(np.uint32) << 16)
+        | (rgb[:, :, 1].astype(np.uint32) << 8)
+        | rgb[:, :, 2].astype(np.uint32)
+    ).ravel()
+    _, first_idx, inv_flat = np.unique(packed, return_index=True, return_inverse=True)
+    if len(first_idx) * 4 > n_pix:
+        return None
+    lab, _, normalized = lab_cache
+    u_norm = normalized.reshape(-1, 3)[first_idx]
+    u_lab = lab.reshape(-1, 3)[first_idx].astype(np.float64)
+    u_rgb = rgb.reshape(-1, 3)[first_idx]
+    return u_norm, u_lab, u_rgb, inv_flat.reshape(h, w)
+
+
+def _weighted_u8_median(u_rgb: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """Exact per-channel median of uint8 RGB values with positive integer multiplicities."""
+    total = int(counts.sum())
+    lo_rank = (total - 1) // 2 + 1
+    hi_rank = total // 2 + 1
+    out = np.empty(3, dtype=np.float64)
+    for c in range(3):
+        hist = np.bincount(u_rgb[:, c], weights=counts, minlength=256)
+        cdf = np.cumsum(hist)
+        v_lo, v_hi = np.searchsorted(cdf, [lo_rank, hi_rank])
+        out[c] = 0.5 * (float(v_lo) + float(v_hi))
+    return out
 
 
 def stroke_palette(
@@ -20,6 +71,7 @@ def stroke_palette(
     support: np.ndarray,
     *,
     lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    unique_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """BIC-select a Lab pigment mixture; return RGB medians and pixel labels.
 
@@ -38,26 +90,44 @@ def stroke_palette(
         lab = cv2.cvtColor(rgb.astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
         noise = max(estimate_noise_sigma(lab[:, :, 0]), 100 / (255 * np.sqrt(12)))
     is_uint8 = rgb.dtype == np.uint8
+    exact_u_rgb: np.ndarray | None = None
+    inv_via_cache: tuple[np.ndarray, np.ndarray] | None = None
     if is_uint8:
-        sy, sx = np.nonzero(support)
-        rgb_s = rgb[sy, sx]
-        packed = (
-            (rgb_s[:, 0].astype(np.uint32) << 16)
-            | (rgb_s[:, 1].astype(np.uint32) << 8)
-            | rgb_s[:, 2].astype(np.uint32)
-        )
-        _, first_idx, inverse, counts = np.unique(packed, return_index=True, return_inverse=True, return_counts=True)
-        if len(first_idx) > 512:
-            # Quantize noisy/shaded 24-bit color histograms to 6-bit/channel (4-step bins)
-            # during BIC/Lloyd fitting for ~30x speedup; final medians still use exact RGB.
-            packed_q = (
-                ((rgb_s[:, 0].astype(np.uint32) >> 2) << 12)
-                | ((rgb_s[:, 1].astype(np.uint32) >> 2) << 6)
-                | (rgb_s[:, 2].astype(np.uint32) >> 2)
+        used_ucache = False
+        if unique_cache is not None:
+            _, u_lab_all, u_rgb_all, inv_2d = unique_cache
+            sup_inv = inv_2d[support]
+            c_all = np.bincount(sup_inv, minlength=len(u_lab_all))
+            active_u = np.flatnonzero(c_all)
+            if len(active_u) <= 512:
+                colors = u_lab_all[active_u]
+                exact_u_rgb = u_rgb_all[active_u]
+                counts = c_all[active_u]
+                n, dims = int(sup_inv.size), 3
+                inv_via_cache = (active_u, sup_inv)
+                used_ucache = True
+        if not used_ucache:
+            sy, sx = np.nonzero(support)
+            rgb_s = rgb[sy, sx]
+            packed = (
+                (rgb_s[:, 0].astype(np.uint32) << 16)
+                | (rgb_s[:, 1].astype(np.uint32) << 8)
+                | rgb_s[:, 2].astype(np.uint32)
             )
-            _, first_idx, inverse, counts = np.unique(packed_q, return_index=True, return_inverse=True, return_counts=True)
-        colors = lab[sy[first_idx], sx[first_idx]].astype(np.float64)
-        n, dims = len(sy), 3
+            _, first_idx, inverse, counts = np.unique(packed, return_index=True, return_inverse=True, return_counts=True)
+            if len(first_idx) > 512:
+                # Quantize noisy/shaded 24-bit color histograms to 6-bit/channel (4-step bins)
+                # during BIC/Lloyd fitting for ~30x speedup; final medians still use exact RGB.
+                packed_q = (
+                    ((rgb_s[:, 0].astype(np.uint32) >> 2) << 12)
+                    | ((rgb_s[:, 1].astype(np.uint32) >> 2) << 6)
+                    | (rgb_s[:, 2].astype(np.uint32) >> 2)
+                )
+                _, first_idx, inverse, counts = np.unique(packed_q, return_index=True, return_inverse=True, return_counts=True)
+            else:
+                exact_u_rgb = rgb_s[first_idx]
+            colors = lab[sy[first_idx], sx[first_idx]].astype(np.float64)
+            n, dims = len(sy), 3
     else:
         values = lab[support].astype(np.float64)
         # Fit distinct observed colors with multiplicities instead of repeated pixels.
@@ -65,7 +135,8 @@ def stroke_palette(
         n, dims = len(values), values.shape[1]
     variance_floor = noise ** 2
     total_weight = float(n)
-    weighted_colors = colors * counts[:, None]
+    counts_f = counts.astype(np.float64)
+    weighted_colors = colors * counts_f[:, None]
     best = None
     pigment_roles = ("fill", "inner_outline", "outer_outline", "anti_alias", "background")
     colors_sq = np.sum(colors * colors, axis=1)
@@ -78,7 +149,7 @@ def stroke_palette(
             centers = [weighted_colors.sum(axis=0) / total_weight]
             min_d = np.sum((colors - centers[0]) ** 2, axis=1)
             while len(centers) < k:
-                centers.append(colors[int(np.argmax(min_d * counts))])
+                centers.append(colors[int(np.argmax(min_d * counts_f))])
                 if len(centers) < k:
                     d_new = np.sum((colors - centers[-1]) ** 2, axis=1)
                     min_d = np.minimum(min_d, d_new)
@@ -91,36 +162,53 @@ def stroke_palette(
                 if previous is not None and np.array_equal(previous, labels):
                     break
                 previous = labels
-                c_sums = np.bincount(labels, weights=counts, minlength=k)
+                c_sums = np.bincount(labels, weights=counts_f, minlength=k)
+                nonzero = c_sums > 0
+                inv_c = np.zeros(k, dtype=np.float64)
+                inv_c[nonzero] = 1.0 / c_sums[nonzero]
                 for dim in range(dims):
                     w_sums = np.bincount(labels, weights=weighted_colors[:, dim], minlength=k)
-                    nonzero = c_sums > 0
-                    centers[nonzero, dim] = w_sums[nonzero] / c_sums[nonzero]
+                    centers[nonzero, dim] = w_sums[nonzero] * inv_c[nonzero]
         residual = colors - centers[labels]
-        variance = max(variance_floor, float(np.sum(counts[:, None] * residual ** 2) / (n * dims)))
-        weights = np.bincount(labels, weights=counts, minlength=k) / n
-        ll = np.sum(counts * (np.log(np.maximum(weights[labels], np.finfo(float).tiny))
+        variance = max(variance_floor, float(np.sum(counts_f[:, None] * residual ** 2) / (n * dims)))
+        weights = np.bincount(labels, weights=counts_f, minlength=k) / n
+        ll = np.sum(counts_f * (np.log(np.maximum(weights[labels], np.finfo(float).tiny))
                     - dims / 2 * np.log(2 * np.pi * variance)
                     - np.sum(residual ** 2, axis=1) / (2 * variance)))
         bic = (k * dims + k) * np.log(max(n, 2)) - 2 * ll
         if best is None or bic < best[0]:
-            best = bic, labels[inverse]
+            best = bic, labels
+    best_color_labels = best[1]
     if is_uint8:
-        best_labels = best[1]
-        unique_clusters = np.unique(best_labels)
-        pigments = np.array([np.median(rgb_s[best_labels == j], axis=0) for j in unique_clusters])
+        unique_clusters = np.unique(best_color_labels)
         remap = np.empty(int(unique_clusters[-1]) + 1, dtype=np.int32)
         remap[unique_clusters] = np.arange(len(unique_clusters), dtype=np.int32)
-        labels = np.full(support.shape, -1, dtype=np.int32)
-        labels[sy, sx] = remap[best_labels]
-        return pigments, labels
-    labels = np.full(support.shape, -1, np.int32)
-    labels[support] = best[1]
-    pigments = np.array([np.median(rgb[labels == j], axis=0) for j in np.unique(best[1])])
+        dense_color_labels = remap[best_color_labels]
+        if exact_u_rgb is not None:
+            pigments = np.array([
+                _weighted_u8_median(exact_u_rgb[best_color_labels == j], counts[best_color_labels == j])
+                for j in unique_clusters
+            ])
+        else:
+            best_pix_labels = best_color_labels[inverse]
+            pigments = np.array([np.median(rgb_s[best_pix_labels == j], axis=0) for j in unique_clusters])
+        labels_out = np.full(support.shape, -1, dtype=np.int32)
+        if inv_via_cache is not None:
+            active_u, sup_inv = inv_via_cache
+            u_to_cluster = np.full(len(unique_cache[1]), -1, dtype=np.int32)
+            u_to_cluster[active_u] = dense_color_labels
+            labels_out[support] = u_to_cluster[sup_inv]
+        else:
+            labels_out[sy, sx] = dense_color_labels[inverse]
+        return pigments, labels_out
+    best_pix = best_color_labels[inverse]
+    labels_out = np.full(support.shape, -1, dtype=np.int32)
+    labels_out[support] = best_pix
+    pigments = np.array([np.median(rgb[labels_out == j], axis=0) for j in np.unique(best_pix)])
     # Relabel occupied clusters densely (empty Lloyd components are irrelevant).
-    for new, old in enumerate(np.unique(best[1])):
-        labels[support & (labels == old)] = new
-    return pigments, labels
+    for new, old in enumerate(np.unique(best_pix)):
+        labels_out[support & (labels_out == old)] = new
+    return pigments, labels_out
 
 
 def prepare_lab_crop(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -142,7 +230,10 @@ def stroke_pigment_distance(rgb: np.ndarray, support: np.ndarray,
                             reference: np.ndarray | None = None,
                             *,
                             normalized: np.ndarray | None = None,
-                            lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray,np.ndarray]:
+                            lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+                            eval_mask: np.ndarray | None = None,
+                            unique_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+                            ref_hist_cache: np.ndarray | None = None) -> tuple[np.ndarray,np.ndarray]:
     """Whiten each observed Lab pigment by its own color covariance.
 
     Antialias mixtures and scan variation are directional in color space.
@@ -152,32 +243,99 @@ def stroke_pigment_distance(rgb: np.ndarray, support: np.ndarray,
     With a reference, only pigments enriched relative to that visible sample
     survive; common artwork colors cannot anchor an entirely missed glyph.
     """
-    if lab_cache is None and normalized is None:
+    orig_normalized_none = normalized is None
+    if lab_cache is None and orig_normalized_none:
         lab_cache = prepare_lab_crop(rgb)
-    pigments, labels = stroke_palette(rgb, support, lab_cache=lab_cache)
+    if unique_cache is None and orig_normalized_none and lab_cache is not None and eval_mask is None:
+        unique_cache = prepare_unique_rgb_cache(rgb, lab_cache)
+    pigments, labels = stroke_palette(rgb, support, lab_cache=lab_cache, unique_cache=unique_cache)
+    n_pigments = len(pigments)
+    if n_pigments == 0:
+        return np.empty((0, 3)), np.full(support.shape, np.inf)
     if normalized is None:
         normalized = lab_cache[2] if lab_cache is not None else normalized_lab_crop(rgb)
-    distance=np.full(support.shape,np.inf)
-    retained=[]
-    for index in range(len(pigments)):
-        samples=normalized[labels==index]
-        center=np.mean(samples,axis=0)
-        residual=samples-center
-        covariance=residual.T@residual/len(samples)
-        eigenvalues,basis=np.linalg.eigh(covariance)
-        whitening=basis/np.sqrt(np.maximum(eigenvalues,1.))
-        delta=(normalized-center)@whitening
-        squared=np.sum(delta*delta,axis=2)
+
+    n_support = int(np.count_nonzero(support)) if reference is not None else 0
+    n_ref = int(np.count_nonzero(reference)) if reference is not None else 0
+    p_cut = 0.05 / max(1, n_pigments)
+
+    if unique_cache is not None and orig_normalized_none and eval_mask is None:
+        u_norm, _, _, inv_2d = unique_cache
+        n_u = u_norm.shape[0]
+        sup_hist = np.bincount(inv_2d[support], minlength=n_u) if reference is not None else None
         if reference is not None:
-            compatible=squared<=chi2.ppf(.75,3)
-            inside=int(np.count_nonzero(compatible&support))
-            outside=int(np.count_nonzero(compatible&reference))
-            table=[[inside,int(support.sum())-inside],[outside,int(reference.sum())-outside]]
-            if fisher_exact(table,alternative='greater').pvalue>=.05/max(1,len(pigments)):
+            ref_hist = ref_hist_cache if ref_hist_cache is not None else np.bincount(inv_2d[reference], minlength=n_u)
+        else:
+            ref_hist = None
+        dist_u = np.full(n_u, np.inf, dtype=np.float64)
+        retained = []
+        for index in range(n_pigments):
+            samples = normalized[labels == index]
+            center = np.mean(samples, axis=0)
+            residual = samples - center
+            covariance = residual.T @ residual / len(samples)
+            eigenvalues, basis = np.linalg.eigh(covariance)
+            whitening = basis / np.sqrt(np.maximum(eigenvalues, 1.0))
+            delta_u = (u_norm - center) @ whitening
+            sq_u = np.sum(delta_u * delta_u, axis=1)
+            if reference is not None:
+                compatible_u = sq_u <= _CHI2_75_3
+                inside = int(sup_hist[compatible_u].sum())
+                outside = int(ref_hist[compatible_u].sum())
+                table = [[inside, n_support - inside], [outside, n_ref - outside]]
+                if fisher_exact(table, alternative="greater").pvalue >= p_cut:
+                    continue
+            retained.append(pigments[index])
+            dist_u = np.minimum(dist_u, sq_u)
+        return np.array(retained).reshape(-1, 3), dist_u[inv_2d]
+
+    if eval_mask is not None and reference is None:
+        ey, ex = np.nonzero(eval_mask)
+        distance = np.full(support.shape, np.inf)
+        if ey.size == 0:
+            return pigments.copy(), distance
+        norm_sub = normalized[ey, ex]
+        dist_sub = np.full(ey.size, np.inf, dtype=np.float64)
+        for index in range(n_pigments):
+            samples = normalized[labels == index]
+            center = np.mean(samples, axis=0)
+            residual = samples - center
+            covariance = residual.T @ residual / len(samples)
+            eigenvalues, basis = np.linalg.eigh(covariance)
+            whitening = basis / np.sqrt(np.maximum(eigenvalues, 1.0))
+            proj = norm_sub @ whitening
+            proj -= center @ whitening
+            proj *= proj
+            squared = proj[:, 0] + proj[:, 1] + proj[:, 2]
+            dist_sub = np.minimum(dist_sub, squared)
+        distance[ey, ex] = dist_sub
+        return np.array(pigments).reshape(-1, 3), distance
+
+    h_s, w_s = support.shape
+    norm_2d = normalized.reshape(-1, 3)
+    distance = np.full(support.shape, np.inf)
+    retained = []
+    for index in range(n_pigments):
+        samples = normalized[labels == index]
+        center = np.mean(samples, axis=0)
+        residual = samples - center
+        covariance = residual.T @ residual / len(samples)
+        eigenvalues, basis = np.linalg.eigh(covariance)
+        whitening = basis / np.sqrt(np.maximum(eigenvalues, 1.0))
+        proj = norm_2d @ whitening
+        proj -= center @ whitening
+        proj *= proj
+        squared = (proj[:, 0] + proj[:, 1] + proj[:, 2]).reshape(h_s, w_s)
+        if reference is not None:
+            compatible = squared <= _CHI2_75_3
+            inside = int(np.count_nonzero(compatible & support))
+            outside = int(np.count_nonzero(compatible & reference))
+            table = [[inside, n_support - inside], [outside, n_ref - outside]]
+            if fisher_exact(table, alternative="greater").pvalue >= p_cut:
                 continue
         retained.append(pigments[index])
-        distance=np.minimum(distance,squared)
-    return np.array(retained).reshape(-1,3),distance
+        distance = np.minimum(distance, squared)
+    return np.array(retained).reshape(-1, 3), distance
 
 
 _COMIC_DETECTOR_LOAD_LOCK = threading.Lock()
@@ -301,7 +459,7 @@ def light_ink_on_dark_substrate(filtered: np.ndarray, evidence: np.ndarray) -> n
         radius = int(np.ceil(np.sqrt(area / np.pi)))
         region = np.s_[max(0, y-radius):min(height, y+h+radius), max(0, x-radius):min(width, x+w+radius)]
         component = labels[region] == ident
-        surround = distance_transform_edt(~component) <= radius
+        surround = fast_edt(~component) <= radius
         surround &= ~evidence[region] & ~component
         if np.count_nonzero(surround) < area:
             continue
@@ -314,9 +472,9 @@ def light_ink_outline_domain(rgb: np.ndarray, ink: np.ndarray) -> tuple[np.ndarr
     """Include a dark stroke outline when its radial distribution separates from the texture."""
     if not ink.any():
         return ink.copy(), False
-    distance = distance_transform_edt(~ink)
+    distance = fast_edt(~ink)
     edge = distance <= np.sqrt(2.0)  # One adjacent raster sample in either direction.
-    width = int(np.quantile(distance_transform_edt(ink)[ink], 0.75))
+    width = int(np.quantile(fast_edt(ink)[ink], 0.75))
     if width < 2:
         return edge, False
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -401,7 +559,7 @@ def complete_light_ink_marks(
                 sub = np.s_[max(0, sy-radius):min(height, sy+sh+radius),
                             max(0, sx-radius):min(width, sx+sw+radius)]
                 mark = labels[sub] == candidate
-                collar = (distance_transform_edt(~mark) <= radius) & ~mark & ~recovered[sub]
+                collar = (fast_edt(~mark) <= radius) & ~mark & ~recovered[sub]
                 if collar.sum() < area:
                     continue
                 q1, q3 = np.quantile(filtered[sub][mark], [0.25, 0.75])
@@ -481,7 +639,7 @@ def recover_closed_light_outlines(
     dark = support & (filtered <= np.quantile(filtered[support], 0.25))
     fill_color = np.rint(np.median(rgb[dark], axis=0)).astype(int).tolist()
     rim_color = np.rint(np.median(rgb[rim], axis=0)).astype(int).tolist()
-    rim_width = 2 * float(np.median(distance_transform_edt(rim)[rim]))
+    rim_width = 2 * float(np.median(fast_edt(rim)[rim]))
     # The smoothed contour can lie inside the original antialiased rim.
     expanded = cv2.dilate(support.astype(np.uint8), kernel) > 0
     expanded &= domain
@@ -499,12 +657,12 @@ def recover_closed_light_outlines(
             continue
         region = np.s_[max(0, y-reach):y+h+reach, max(0, x-reach):x+w+reach]
         stroke = labels[region] == label
-        distance = distance_transform_edt(~stroke)
+        distance = fast_edt(~stroke)
         ring = (distance > 0) & (distance <= reach)
         rim_samples = bright[region] & ring
         if not rim_samples.any() or rim_samples.sum() < ring.sum() / 4:
             continue
-        if np.quantile(distance_transform_edt(~rim_samples)[stroke], .75) > reach:
+        if np.quantile(fast_edt(~rim_samples)[stroke], .75) > reach:
             continue
         recovered[region] |= (distance <= reach) & search[region]
     return expanded | recovered, fill_color, rim_color, rim_width
@@ -553,7 +711,7 @@ def recover_outlined_exclamations(
         by1 = min(height, stats[ident, cv2.CC_STAT_TOP] + stats[ident, cv2.CC_STAT_HEIGHT] + r)
         region = np.s_[by0:by1, bx0:bx1]
         ink = (labels[region] == stem) | (labels[region] == ident)
-        collar = (distance_transform_edt(~ink) <= r) & ~ink
+        collar = (fast_edt(~ink) <= r) & ~ink
         if not collar.any() or np.quantile(gray[region][collar], .25) <= np.quantile(gray[region][ink], .75):
             return None
         support[region] |= ink | collar
@@ -630,7 +788,7 @@ def text_line_polygons(ink_probability, line_probability, learned_threshold):
             continue
         # Some neighboring letters touch in the glyph map. Include only the
         # parts owned by this line rather than an entire connected paragraph.
-        collar = distance_transform_edt(~hit) <= radius
+        collar = fast_edt(~hit) <= radius
         full = np.isin(local_glyphs, ids) & collar
         yy, xx = np.nonzero(full | hit)
         polygons.append(cv2.boxPoints(cv2.minAreaRect(np.column_stack((xx+x0, yy+y0)).astype(np.float32))))
@@ -641,7 +799,8 @@ def bound_observed_stroke_growth(rgb: np.ndarray, observed: np.ndarray,
                                 anchors: np.ndarray, reference: np.ndarray,
                                 contrast: np.ndarray,
                                 *,
-                                lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray]:
+                                lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+                                unique_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Separate supported pigment ribbons before granting component ownership.
 
     A white outline may meet a white shirt. Its component size says nothing
@@ -649,10 +808,10 @@ def bound_observed_stroke_growth(rgb: np.ndarray, observed: np.ndarray,
     ridges, then partition the enriched pigments and stop at wide medial
     regions. The rejected source samples remain forbidden during collar growth.
     """
-    _, difference = stroke_pigment_distance(rgb, anchors, reference, lab_cache=lab_cache)
+    _, difference = stroke_pigment_distance(rgb, anchors, reference, lab_cache=lab_cache, unique_cache=unique_cache)
     critical = chi2.isf(.05/max(1, int(observed.sum())), 3)
     qualified = observed & (difference <= critical) & ((contrast > critical) | anchors)
-    radii = distance_transform_edt(observed)
+    radii = fast_edt(observed)
     ridges = observed & (radii >= maximum_filter(radii, size=3))
     # Some incomplete neural seeds lie only on a stroke boundary. Project them
     # onto observed ridges rather than estimating width from clipped seeds.
@@ -663,19 +822,21 @@ def bound_observed_stroke_growth(rgb: np.ndarray, observed: np.ndarray,
         anchor_radii = radii[ridges & anchors]
     q1, q3 = np.quantile(anchor_radii, [.25, .75])
     radius_limit = q3 + 1.5*(q3-q1)
-    pigments, labels = stroke_palette(rgb, qualified, lab_cache=lab_cache)
+    pigments, labels = stroke_palette(rgb, qualified, lab_cache=lab_cache, unique_cache=unique_cache)
     permitted = qualified.copy()
     for index in range(len(pigments)):
         mode = labels == index
-        radius = distance_transform_edt(mode)
+        radius = fast_edt(mode)
         wide = mode & (radius > radius_limit)
+        if not wide.any():
+            continue
         count, regions = cv2.connectedComponents(wide.astype(np.uint8), connectivity=8)
         # A letter intersection has a locally larger radius, but that excess
         # occupies less than a measured stroke radius. Demand extended support
         # for a width change, then restore the measured boundary radius around
         # that wide interior. This rejects a shirt, including its thin edge,
         # without clipping isolated T/X junctions or trusting filled neural tubes.
-        extent = maximum(distance_transform_edt(wide), labels=regions, index=np.arange(count))
+        extent = maximum(fast_edt(wide), labels=regions, index=np.arange(count))
         broad_ids = np.flatnonzero(extent > radius_limit)
         broad_ids = broad_ids[broad_ids != 0]
         if broad_ids.size:
@@ -685,7 +846,7 @@ def bound_observed_stroke_growth(rgb: np.ndarray, observed: np.ndarray,
             # Comparing perimeter-on-exterior / total-perimeter is strictly scale-invariant.
             _, mode_cc = cv2.connectedComponents(mode.astype(np.uint8), connectivity=8)
             obs_boundary = radii <= 1.5
-            mode_boundary = distance_transform_edt(mode) <= 1.5
+            mode_boundary = radius <= 1.5
             keep_reject = []
             for bid in broad_ids:
                 cc_ids = np.unique(mode_cc[regions == bid])
@@ -702,7 +863,7 @@ def bound_observed_stroke_growth(rgb: np.ndarray, observed: np.ndarray,
                     keep_reject.append(int(bid))
             if keep_reject:
                 broad = np.isin(regions, keep_reject)
-                permitted &= ~mode | (distance_transform_edt(~broad) > radius_limit)
+                permitted &= ~mode | (fast_edt(~broad) > radius_limit)
     # A rejected solid width cannot regrow. Off-palette samples still get an
     # independent optical-mixture assessment below: real antialias edges need
     # not match any solid pigment, even when contrast extraction observed them.
@@ -745,6 +906,7 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
     selected = np.isin(labels, ids) & domain
     rejected_observed = np.zeros(domain.shape, bool)
     lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    unique_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     flat_substrate = False
     flat_center = None
     flat_sigma = None
@@ -772,6 +934,7 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
                 contrast = np.sum(delta * delta, axis=2)
 
         lab_cache = prepare_lab_crop(rgb)
+        unique_cache = prepare_unique_rgb_cache(rgb, lab_cache)
         if flat_substrate:
             # Uniform paper independently anchors missed glyphs; skip full-ROI Laplace solve.
             selected = observed.copy()
@@ -787,18 +950,18 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
             permitted = observed
             if anchored_pixels.any() and contrast is not None:
                 permitted, rejected_observed = bound_observed_stroke_growth(
-                    rgb, observed, anchored_pixels, ~domain, contrast, lab_cache=lab_cache,
+                    rgb, observed, anchored_pixels, ~domain, contrast, lab_cache=lab_cache, unique_cache=unique_cache,
                 )
             # Guard textured/illustrated scenes so observed highlights on hair or
             # collars cannot chain indefinitely beyond neural stroke proximity.
             if selected.any():
                 if anchored_pixels.any():
-                    anch_radii = distance_transform_edt(anchored_pixels)[anchored_pixels]
+                    anch_radii = fast_edt(anchored_pixels)[anchored_pixels]
                     aq1, aq3 = np.quantile(anch_radii, [0.25, 0.75])
                     anchor_fence = float(aq3 + 1.5 * (aq3 - aq1))
                 else:
                     anchor_fence = 1.0
-                dist_from_neural = distance_transform_edt(~selected)
+                dist_from_neural = fast_edt(~selected)
                 near_neural = (dist_from_neural <= 3.0 * max(anchor_fence, 1.0)) | (probability > 0.25 * cut)
             else:
                 near_neural = probability > 0.25 * cut
@@ -815,7 +978,7 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
                     # A majority of the observed component must agree with an
                     # enriched source pigment and differ from visible background;
                     # one touching pixel cannot claim a connected clothing seam.
-                    _, localized = stroke_pigment_distance(rgb, observed_selected, ~domain, lab_cache=lab_cache)
+                    _, localized = stroke_pigment_distance(rgb, observed_selected, ~domain, lab_cache=lab_cache, unique_cache=unique_cache)
                     critical = chi2.isf(0.05 / max(1, int(observed.sum())), 3)
                     qualified = permitted & (localized <= critical) & (contrast > critical)
                     sizes = np.bincount(ink_labels.ravel())
@@ -826,7 +989,7 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
                 # changing background. Recover neural pixels with the measured
                 # ink palette instead of discarding those glyphs or accepting a
                 # whole probability tube as foreground.
-                pigments_os, difference = stroke_pigment_distance(rgb, observed_selected, lab_cache=lab_cache)
+                pigments_os, difference = stroke_pigment_distance(rgb, observed_selected, lab_cache=lab_cache, unique_cache=unique_cache)
                 cached_pigment_dist = (pigments_os, difference)
                 critical = chi2.isf(0.05 / max(1, int(selected.sum())), 3)
                 recovered = selected & (difference <= critical)
@@ -842,19 +1005,22 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
     # include flat counters/background; feeding that enlarged support back
     # into its own radius estimate amplifies a segmentation mistake.
     measured = observed_selected if observed_ink is not None and observed_selected.any() else selected
-    radii = distance_transform_edt(measured)[measured]
+    radii = fast_edt(measured)[measured]
     q1, q3 = np.quantile(radii, [0.25, 0.75])
     # Tukey's upper fence limits an outline collar using the observed stroke
     # radii, rather than a DPI-dependent dilation kernel.
     collar = q3 + 1.5 * (q3 - q1)
-    outside = distance_transform_edt(~selected)
+    outside = fast_edt(~selected)
+    candidates = outside <= collar
     if lab_cache is None:
         lab_cache = prepare_lab_crop(rgb)
+        unique_cache = prepare_unique_rgb_cache(rgb, lab_cache)
     if cached_pigment_dist is not None and (measured is observed_selected):
         pigments, color_distance = cached_pigment_dist
     else:
-        pigments, color_distance = stroke_pigment_distance(rgb, measured, lab_cache=lab_cache)
-    candidates = outside <= collar
+        pigments, color_distance = stroke_pigment_distance(
+            rgb, measured, lab_cache=lab_cache, eval_mask=(candidates | domain), unique_cache=unique_cache,
+        )
     critical = chi2.isf(0.05 / max(1, int(candidates.sum())), 3)
     extension = candidates & (color_distance <= critical)
     if contrast is not None:
@@ -940,39 +1106,60 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
         orth_critical = chi2.isf(alpha_bonf, 2)
         min_mix_frac = 0.0 if smooth_substrate else 0.25
         best_proj_dom = np.zeros(domain.shape, dtype=np.float64)
-        best_orth_dom = np.full(domain.shape, np.inf, dtype=np.float64)
         best_proj_edge = np.zeros(domain.shape, dtype=np.float64)
-        best_orth_edge = np.full(domain.shape, np.inf, dtype=np.float64)
-        for pigment in pigments:
-            direction = (pigment - background) / uncertainty
-            energy = np.sum(direction ** 2, axis=2)
-            fraction = np.clip(np.sum(delta * direction, axis=2) / np.maximum(energy, np.finfo(float).tiny), 0, 1)
-            residual = np.sum((delta - fraction[:, :, None] * direction) ** 2, axis=2)
-            proj_e = (fraction ** 2) * energy
-            dom_mix_ok = dom_candidates & (fraction >= min_mix_frac) & (proj_e > proj_critical) & (residual <= orth_critical)
-            if dom_ext_contrast is not None:
-                dom_mix_ok &= dom_ext_contrast > critical
-            extension |= dom_mix_ok
-            take_dom = (fraction >= min_mix_frac) & (residual <= chi2.isf(0.01, 2))
-            if dom_ext_contrast is not None:
-                take_dom &= dom_ext_contrast > chi2.isf(0.01, 3)
-            best_proj_dom = np.where(take_dom & (proj_e > best_proj_dom), proj_e, best_proj_dom)
-            best_orth_dom = np.minimum(best_orth_dom, residual)
-            if edge_background is not None:
-                direction_e = (pigment - edge_background) / edge_noise
-                energy_e = np.sum(direction_e ** 2, axis=2)
-                fraction_e = np.clip(np.sum(edge_delta * direction_e, axis=2) / np.maximum(energy_e, np.finfo(float).tiny), 0, 1)
-                residual_e = np.sum((edge_delta - fraction_e[:, :, None] * direction_e) ** 2, axis=2)
-                proj_ee = (fraction_e ** 2) * energy_e
-                edge_mix_ok = edge_candidates & (fraction_e >= min_mix_frac) & (proj_ee > proj_critical) & (residual_e <= orth_critical)
-                if nearest_ext_contrast is not None:
-                    edge_mix_ok &= nearest_ext_contrast > critical
-                extension |= edge_mix_ok
-                take_edge = (fraction_e >= min_mix_frac) & (residual_e <= chi2.isf(0.01, 2))
-                if nearest_ext_contrast is not None:
-                    take_edge &= nearest_ext_contrast > chi2.isf(0.01, 3)
-                best_proj_edge = np.where(take_edge & (proj_ee > best_proj_edge), proj_ee, best_proj_edge)
-                best_orth_edge = np.minimum(best_orth_edge, residual_e)
+        tiny_f = np.finfo(float).tiny
+        dy_m, dx_m = np.nonzero(domain)
+        if dy_m.size:
+            bg_d = background[dy_m, dx_m]
+            delta_d = delta[dy_m, dx_m]
+            dom_cand_d = dom_candidates[dy_m, dx_m]
+            dom_ext_d = dom_ext_contrast[dy_m, dx_m] if dom_ext_contrast is not None else None
+            dom_ext_crit = (dom_ext_d > critical) if dom_ext_d is not None else None
+            dom_ext_01 = (dom_ext_d > _CHI2_01_3) if dom_ext_d is not None else None
+            best_proj_d = np.zeros(dy_m.size, dtype=np.float64)
+            ext_d = np.zeros(dy_m.size, dtype=bool)
+            for pigment in pigments:
+                direction = (pigment - bg_d) / uncertainty
+                energy = np.sum(direction * direction, axis=1)
+                fraction = np.clip(np.sum(delta_d * direction, axis=1) / np.maximum(energy, tiny_f), 0.0, 1.0)
+                residual = np.sum((delta_d - fraction[:, None] * direction) ** 2, axis=1)
+                proj_e = (fraction * fraction) * energy
+                dom_mix_ok = dom_cand_d & (fraction >= min_mix_frac) & (proj_e > proj_critical) & (residual <= orth_critical)
+                if dom_ext_crit is not None:
+                    dom_mix_ok &= dom_ext_crit
+                ext_d |= dom_mix_ok
+                take_dom = (fraction >= min_mix_frac) & (residual <= _CHI2_01_2)
+                if dom_ext_01 is not None:
+                    take_dom &= dom_ext_01
+                best_proj_d = np.where(take_dom & (proj_e > best_proj_d), proj_e, best_proj_d)
+            extension[dy_m, dx_m] |= ext_d
+            best_proj_dom[dy_m, dx_m] = best_proj_d
+        if edge_background is not None:
+            ey_m, ex_m = np.nonzero(edge_candidates)
+            if ey_m.size:
+                ebg_e = edge_background[ey_m, ex_m]
+                edelta_e = edge_delta[ey_m, ex_m]
+                next_e = nearest_ext_contrast[ey_m, ex_m] if nearest_ext_contrast is not None else None
+                next_crit = (next_e > critical) if next_e is not None else None
+                next_01 = (next_e > _CHI2_01_3) if next_e is not None else None
+                best_proj_e = np.zeros(ey_m.size, dtype=np.float64)
+                ext_e = np.zeros(ey_m.size, dtype=bool)
+                for pigment in pigments:
+                    direction_e = (pigment - ebg_e) / edge_noise
+                    energy_e = np.sum(direction_e * direction_e, axis=1)
+                    fraction_e = np.clip(np.sum(edelta_e * direction_e, axis=1) / np.maximum(energy_e, tiny_f), 0.0, 1.0)
+                    residual_e = np.sum((edelta_e - fraction_e[:, None] * direction_e) ** 2, axis=1)
+                    proj_ee = (fraction_e * fraction_e) * energy_e
+                    edge_mix_ok = (fraction_e >= min_mix_frac) & (proj_ee > proj_critical) & (residual_e <= orth_critical)
+                    if next_crit is not None:
+                        edge_mix_ok &= next_crit
+                    ext_e |= edge_mix_ok
+                    take_edge = (fraction_e >= min_mix_frac) & (residual_e <= _CHI2_01_2)
+                    if next_01 is not None:
+                        take_edge &= next_01
+                    best_proj_e = np.where(take_edge & (proj_ee > best_proj_e), proj_ee, best_proj_e)
+                extension[ey_m, ex_m] |= ext_e
+                best_proj_edge[ey_m, ex_m] = best_proj_e
     extension &= ~rejected_observed
     # Every added pixel needs pigment or optical-mixture evidence. Distance
     # alone cannot identify lettering: blind dilation and hole filling erase
@@ -985,19 +1172,21 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
     # Spatially-connected hysteresis extension on the immediate adjacency
     # shell (proportional to measured stroke radius) using Benjamini-Hochberg
     # FDR (q=0.05) to eliminate anti-alias / JPEG ringing speckle confetti.
+    outside_sa_reuse: np.ndarray | None = None
     if contrast is not None and background is not None and len(pigments) > 0:
         fringe_r = min(float(collar), max(float(np.sqrt(2.0)), 0.5 * float(q3)))
         shell_domain = domain | edge_candidates
+        outside_sa_reuse = fast_edt(~strong_attached)
         shell_mask = (
             (~strong_attached)
             & (~rejected_observed)
             & shell_domain
-            & (distance_transform_edt(~strong_attached) <= fringe_r)
+            & (outside_sa_reuse <= fringe_r)
         )
         if shell_mask.any():
             sy, sx = np.nonzero(shell_mask)
             in_dom = domain[sy, sx]
-            pig_match = color_distance[sy, sx] <= chi2.isf(0.01, 3)
+            pig_match = color_distance[sy, sx] <= _CHI2_01_3
             dom_stat = contrast[sy, sx]
             if dom_ext_contrast is not None:
                 dom_stat = np.minimum(dom_stat, dom_ext_contrast[sy, sx])
@@ -1015,7 +1204,10 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
                 fdr_pass[sy, sx] = p_vals <= p_cut
                 _, h_labels = cv2.connectedComponents((strong_attached | fdr_pass).astype(np.uint8), connectivity=8)
                 h_attached = np.unique(h_labels[strong_attached])
-                strong_attached = np.isin(h_labels, h_attached[h_attached != 0])
+                new_attached = np.isin(h_labels, h_attached[h_attached != 0])
+                if not np.array_equal(new_attached, strong_attached):
+                    strong_attached = new_attached
+                    outside_sa_reuse = None
 
     strong_attached = _recover_outer_outline_shell(
         rgb,
@@ -1026,6 +1218,7 @@ def refine_text_alpha(rgb: np.ndarray, probability: np.ndarray, seed: np.ndarray
         q3=float(q3),
         core_pigments=pigments,
         lab_cache=lab_cache,
+        outside_sa=outside_sa_reuse,
     )
 
     return strong_attached.astype(np.float32)
@@ -1041,6 +1234,7 @@ def _recover_outer_outline_shell(
     q3: float,
     core_pigments: np.ndarray,
     lab_cache: tuple[np.ndarray, np.ndarray, np.ndarray],
+    outside_sa: np.ndarray | None = None,
 ) -> np.ndarray:
     """Recover a contrasting outer outline shell (e.g. black outer rim on double-outlined
     subtitles) wrapping around already-anchored strokes without swallowing adjacent artwork.
@@ -1055,7 +1249,8 @@ def _recover_outer_outline_shell(
     if rim_r < 1.5 or not strong_attached.any():
         return strong_attached
 
-    outside_sa = distance_transform_edt(~strong_attached)
+    if outside_sa is None:
+        outside_sa = fast_edt(~strong_attached)
     rim_band = (outside_sa > 0.0) & (outside_sa <= rim_r) & (~rejected_observed)
     rim_hull = strong_attached | rim_band
     if not rim_band.any() or int(np.count_nonzero(~rim_hull)) < 16:
@@ -1065,58 +1260,72 @@ def _recover_outer_outline_shell(
 
     shell_bg = solve_laplace_dirichlet_fast(rgb, rim_hull)
     shell_noise = estimate_substrate_noise(rgb, ~rim_hull)
-    rgb_f = rgb.astype(np.float64)
-    shell_delta = (rgb_f - shell_bg) / shell_noise
-    shell_contrast = np.sum(shell_delta * shell_delta, axis=2)
+    by, bx = np.nonzero(rim_band)
+    band_n = int(by.size)
+    rgb_b = rgb[by, bx].astype(np.float64)
+    shell_bg_b = shell_bg[by, bx]
+    shell_delta_b = (rgb_b - shell_bg_b) / shell_noise
+    shell_contrast_b = np.sum(shell_delta_b * shell_delta_b, axis=1)
 
     # Also compare against the nearest genuinely observed exterior pixel outside `rim_hull`
     # so harmonic diffusion across a two-zone border (e.g. #000000 margin meeting a bright wall)
     # never creates phantom contrast inside the flat dark margin!
     _, nearest_ext = distance_transform_edt(rim_hull, return_indices=True)
-    nearest_ext_rgb = rgb_f[nearest_ext[0], nearest_ext[1]]
+    nearest_ext_rgb_b = rgb[nearest_ext[0][by, bx], nearest_ext[1][by, bx]].astype(np.float64)
     ext_pair_noise = np.sqrt(2.0) * shell_noise
-    nearest_delta = (rgb_f - nearest_ext_rgb) / ext_pair_noise
-    nearest_contrast = np.sum(nearest_delta * nearest_delta, axis=2)
-    eff_contrast = np.minimum(shell_contrast, nearest_contrast)
+    nearest_delta_b = (rgb_b - nearest_ext_rgb_b) / ext_pair_noise
+    nearest_contrast_b = np.sum(nearest_delta_b * nearest_delta_b, axis=1)
+    eff_contrast_b = np.minimum(shell_contrast_b, nearest_contrast_b)
 
     ring_r = min(rim_r, max(2.5, float(q1)))
-    ring1 = (outside_sa > 0.0) & (outside_sa <= ring_r) & (~rejected_observed)
-    ring1_n = int(np.count_nonzero(ring1))
+    ring1_in_b = outside_sa[by, bx] <= ring_r
+    ring1_n = int(np.count_nonzero(ring1_in_b))
     if ring1_n < 16:
         return strong_attached
 
     ring1_crit = chi2.isf(0.05 / ring1_n, 3)
-    ring1_contrast = ring1 & (eff_contrast > ring1_crit)
-    if int(np.count_nonzero(ring1_contrast)) < 12:
+    r1_contrast_in_b = ring1_in_b & (eff_contrast_b > ring1_crit)
+    if int(np.count_nonzero(r1_contrast_in_b)) < 12:
         return strong_attached
 
+    ring1_contrast = np.zeros(strong_attached.shape, dtype=bool)
+    ring1_contrast[by[r1_contrast_in_b], bx[r1_contrast_in_b]] = True
     rim_pigments, rim_labels = stroke_palette(rgb, ring1_contrast, lab_cache=lab_cache)
     if len(rim_pigments) == 0:
         return strong_attached
 
     normalized_lab = lab_cache[2]
-    band_n = int(np.count_nonzero(rim_band))
     band_crit = chi2.isf(0.05 / max(1, band_n), 3)
     band_proj_crit = chi2.isf(0.05 / max(1, band_n), 1)
     band_orth_crit = chi2.isf(0.05 / max(1, band_n), 2)
-    loose_lab_crit = chi2.isf(0.01, 3)
-    loose_orth_crit = chi2.isf(0.01, 2)
+    loose_lab_crit = _CHI2_01_3
+    loose_orth_crit = _CHI2_01_2
+    tiny_f = np.finfo(float).tiny
 
-    confirmed_mask = np.zeros(strong_attached.shape, dtype=bool)
+    r1_idx = np.flatnonzero(ring1_in_b)
+    rgb_r1 = rgb_b[r1_idx]
+    shell_bg_r1 = shell_bg_b[r1_idx]
+    shell_delta_r1 = shell_delta_b[r1_idx]
+    nearest_ext_rgb_r1 = nearest_ext_rgb_b[r1_idx]
+    norm_lab_r1 = normalized_lab[by[r1_idx], bx[r1_idx]]
+    rel_cp_r1 = [(rgb_r1 - cp[None, :]) / shell_noise for cp in core_pigments]
+
+    norm_lab_b: np.ndarray | None = None
+    rel_cp_b: list[np.ndarray] | None = None
+    confirmed_b = np.zeros(band_n, dtype=bool)
     confirmed_pigments: list[np.ndarray] = []
-    confirmed_d2: list[np.ndarray] = []
+    confirmed_d2_b: list[np.ndarray] = []
 
     for j, pig_rgb in enumerate(rim_pigments):
         cluster_m = rim_labels == j
         if int(np.count_nonzero(cluster_m)) < 8:
             continue
         # Local exterior background must genuinely differ from this outer-rim pigment.
-        bg_sep = (
-            (np.sum(((shell_bg - pig_rgb[None, None, :]) / shell_noise) ** 2, axis=2) > loose_lab_crit)
-            & (np.sum(((nearest_ext_rgb - pig_rgb[None, None, :]) / ext_pair_noise) ** 2, axis=2) > loose_lab_crit)
+        bg_sep_r1 = (
+            (np.sum(((shell_bg_r1 - pig_rgb[None, :]) / shell_noise) ** 2, axis=1) > loose_lab_crit)
+            & (np.sum(((nearest_ext_rgb_r1 - pig_rgb[None, :]) / ext_pair_noise) ** 2, axis=1) > loose_lab_crit)
         )
-        testable = ring1 & bg_sep
-        testable_n = int(np.count_nonzero(testable))
+        testable_n = int(np.count_nonzero(bg_sep_r1))
         if testable_n < max(16, int(0.10 * ring1_n)):
             continue
 
@@ -1126,48 +1335,70 @@ def _recover_outer_outline_shell(
         cov = residual.T @ residual / len(samples)
         evals, basis = np.linalg.eigh(cov)
         whiten = basis / np.sqrt(np.maximum(evals, 1.0))
-        d_lab = (normalized_lab - center) @ whiten
-        d2_j = np.sum(d_lab * d_lab, axis=2)
 
-        # Evaluate optical blend between this outer-rim pigment and local exterior background.
-        dir_bg = (pig_rgb[None, None, :] - shell_bg) / shell_noise
-        en_bg = np.sum(dir_bg * dir_bg, axis=2)
-        frac_bg = np.clip(np.sum(shell_delta * dir_bg, axis=2) / np.maximum(en_bg, np.finfo(float).tiny), 0.0, 1.0)
-        res_bg = np.sum((shell_delta - frac_bg[:, :, None] * dir_bg) ** 2, axis=2)
-        blend_bg_match = (frac_bg >= 0.25) & (res_bg <= loose_orth_crit) & (((frac_bg ** 2) * en_bg) > loose_lab_crit)
+        # Test topological encirclement on ring1 first (only a few percent of ROI pixels).
+        d_lab_r1 = (norm_lab_r1 - center) @ whiten
+        d2_r1 = np.sum(d_lab_r1 * d_lab_r1, axis=1)
 
-        # Also recognize inner-to-outer outline anti-alias blends (e.g. white inner rim -> black outer rim).
-        inner_blend_match = np.zeros(strong_attached.shape, dtype=bool)
-        for cp in core_pigments:
+        dir_bg_r1 = (pig_rgb[None, :] - shell_bg_r1) / shell_noise
+        en_bg_r1 = np.sum(dir_bg_r1 * dir_bg_r1, axis=1)
+        frac_bg_r1 = np.clip(np.sum(shell_delta_r1 * dir_bg_r1, axis=1) / np.maximum(en_bg_r1, tiny_f), 0.0, 1.0)
+        res_bg_r1 = np.sum((shell_delta_r1 - frac_bg_r1[:, None] * dir_bg_r1) ** 2, axis=1)
+        blend_bg_r1 = (frac_bg_r1 >= 0.25) & (res_bg_r1 <= loose_orth_crit) & (((frac_bg_r1 * frac_bg_r1) * en_bg_r1) > loose_lab_crit)
+
+        inner_blend_r1 = np.zeros(ring1_n, dtype=bool)
+        for cp, rel_cp in zip(core_pigments, rel_cp_r1):
             d_cp = (pig_rgb - cp) / shell_noise
             en_cp = float(np.dot(d_cp, d_cp))
             if en_cp <= loose_lab_crit:
                 continue
-            rel_cp = (rgb_f - cp[None, None, :]) / shell_noise
-            t_cp = np.clip(np.sum(rel_cp * d_cp[None, None, :], axis=2) / en_cp, 0.0, 1.0)
-            r_cp = np.sum((rel_cp - t_cp[:, :, None] * d_cp[None, None, :]) ** 2, axis=2)
-            inner_blend_match |= (t_cp >= 0.25) & (r_cp <= loose_orth_crit)
+            t_cp = np.clip(np.sum(rel_cp * d_cp[None, :], axis=1) / en_cp, 0.0, 1.0)
+            r_cp = np.sum((rel_cp - t_cp[:, None] * d_cp[None, :]) ** 2, axis=1)
+            inner_blend_r1 |= (t_cp >= 0.25) & (r_cp <= loose_orth_crit)
 
-        wrap_hits = testable & ((d2_j <= loose_lab_crit) | blend_bg_match | inner_blend_match)
+        wrap_hits = bg_sep_r1 & ((d2_r1 <= loose_lab_crit) | blend_bg_r1 | inner_blend_r1)
         wrap_ratio = float(np.count_nonzero(wrap_hits)) / float(testable_n)
         if wrap_ratio < 0.45:
             continue
 
-        # Confirmed outer-outline pigment! Accept solid matches + optical transitions inside rim_band
-        # only where the pixel genuinely contrasts with both Laplace and nearest observed exterior.
-        proj_e_bg = (frac_bg ** 2) * en_bg
-        cand_j = rim_band & (nearest_contrast > band_crit) & (
-            ((d2_j <= band_crit) & (eff_contrast > band_crit))
-            | ((proj_e_bg > band_proj_crit) & (res_bg <= band_orth_crit))
-            | (inner_blend_match & (eff_contrast > band_crit))
-        )
-        confirmed_mask |= cand_j
-        confirmed_pigments.append(pig_rgb)
-        confirmed_d2.append(d2_j)
+        # Confirmed outer-outline pigment! Evaluate full rim_band strictly on band pixels.
+        if norm_lab_b is None:
+            norm_lab_b = normalized_lab[by, bx]
+        if rel_cp_b is None:
+            rel_cp_b = [(rgb_b - cp[None, :]) / shell_noise for cp in core_pigments]
+        d_lab_b = (norm_lab_b - center) @ whiten
+        d2_b = np.sum(d_lab_b * d_lab_b, axis=1)
 
-    if not confirmed_mask.any():
+        dir_bg_b = (pig_rgb[None, :] - shell_bg_b) / shell_noise
+        en_bg_b = np.sum(dir_bg_b * dir_bg_b, axis=1)
+        frac_bg_b = np.clip(np.sum(shell_delta_b * dir_bg_b, axis=1) / np.maximum(en_bg_b, tiny_f), 0.0, 1.0)
+        res_bg_b = np.sum((shell_delta_b - frac_bg_b[:, None] * dir_bg_b) ** 2, axis=1)
+
+        inner_blend_b = np.zeros(band_n, dtype=bool)
+        for cp, rel_cp in zip(core_pigments, rel_cp_b):
+            d_cp = (pig_rgb - cp) / shell_noise
+            en_cp = float(np.dot(d_cp, d_cp))
+            if en_cp <= loose_lab_crit:
+                continue
+            t_cp = np.clip(np.sum(rel_cp * d_cp[None, :], axis=1) / en_cp, 0.0, 1.0)
+            r_cp = np.sum((rel_cp - t_cp[:, None] * d_cp[None, :]) ** 2, axis=1)
+            inner_blend_b |= (t_cp >= 0.25) & (r_cp <= loose_orth_crit)
+
+        proj_e_bg = (frac_bg_b * frac_bg_b) * en_bg_b
+        cand_j_b = (nearest_contrast_b > band_crit) & (
+            ((d2_b <= band_crit) & (eff_contrast_b > band_crit))
+            | ((proj_e_bg > band_proj_crit) & (res_bg_b <= band_orth_crit))
+            | (inner_blend_b & (eff_contrast_b > band_crit))
+        )
+        confirmed_b |= cand_j_b
+        confirmed_pigments.append(pig_rgb)
+        confirmed_d2_b.append(d2_b)
+
+    if not confirmed_b.any():
         return strong_attached
 
+    confirmed_mask = np.zeros(strong_attached.shape, dtype=bool)
+    confirmed_mask[by[confirmed_b], bx[confirmed_b]] = True
     _, grown_labels = cv2.connectedComponents((strong_attached | confirmed_mask).astype(np.uint8), connectivity=8)
     attached = np.unique(grown_labels[strong_attached])
     expanded = np.isin(grown_labels, attached[attached != 0])
@@ -1175,34 +1406,31 @@ def _recover_outer_outline_shell(
     # 1-step BH-FDR anti-alias fringe outside the newly expanded outer outline so no faint
     # dark/colored outer halo remains on the inpainting boundary.
     fringe_r = min(rim_r, max(float(np.sqrt(2.0)), 0.5 * float(q3)))
-    fringe_mask = (
-        (~expanded)
-        & (~rejected_observed)
-        & rim_band
-        & (nearest_contrast > loose_lab_crit)
-        & (distance_transform_edt(~expanded) <= fringe_r)
-    )
-    if fringe_mask.any():
-        fy, fx = np.nonzero(fringe_mask)
-        p_vals = np.ones(len(fy), dtype=np.float64)
-        bg_stat = eff_contrast[fy, fx]
-        for pig_rgb, d2_j in zip(confirmed_pigments, confirmed_d2):
-            pm = d2_j[fy, fx] <= loose_lab_crit
+    dist_exp = fast_edt(~expanded)
+    fringe_in_b = (~expanded[by, bx]) & (nearest_contrast_b > loose_lab_crit) & (dist_exp[by, bx] <= fringe_r)
+    if fringe_in_b.any():
+        f_idx = np.flatnonzero(fringe_in_b)
+        p_vals = np.ones(len(f_idx), dtype=np.float64)
+        bg_stat = eff_contrast_b[f_idx]
+        sbg_f = shell_bg_b[f_idx]
+        sdl_f = shell_delta_b[f_idx]
+        for pig_rgb, d2_b in zip(confirmed_pigments, confirmed_d2_b):
+            pm = d2_b[f_idx] <= loose_lab_crit
             if pm.any():
                 p_vals[pm] = np.minimum(p_vals[pm], chi2.sf(bg_stat[pm], 3))
-            d_bg = (pig_rgb[None, :] - shell_bg[fy, fx]) / shell_noise
+            d_bg = (pig_rgb[None, :] - sbg_f) / shell_noise
             en = np.sum(d_bg * d_bg, axis=1)
-            dl = shell_delta[fy, fx]
-            fr = np.clip(np.sum(dl * d_bg, axis=1) / np.maximum(en, np.finfo(float).tiny), 0.0, 1.0)
-            rs = np.sum((dl - fr[:, None] * d_bg) ** 2, axis=1)
+            fr = np.clip(np.sum(sdl_f * d_bg, axis=1) / np.maximum(en, tiny_f), 0.0, 1.0)
+            rs = np.sum((sdl_f - fr[:, None] * d_bg) ** 2, axis=1)
             ok = (rs <= loose_orth_crit) & (fr > 0.0)
             if ok.any():
-                pe = (fr[ok] ** 2) * en[ok]
+                pe = (fr[ok] * fr[ok]) * en[ok]
                 p_vals[ok] = np.minimum(p_vals[ok], chi2.sf(pe, 1))
         p_cut = _bh_fdr_threshold(p_vals, q=0.05)
         if p_cut > 0.0:
             fdr_pass = np.zeros(strong_attached.shape, dtype=bool)
-            fdr_pass[fy, fx] = p_vals <= p_cut
+            pass_idx = f_idx[p_vals <= p_cut]
+            fdr_pass[by[pass_idx], bx[pass_idx]] = True
             _, h_labels = cv2.connectedComponents((expanded | fdr_pass).astype(np.uint8), connectivity=8)
             h_attached = np.unique(h_labels[expanded])
             expanded = np.isin(h_labels, h_attached[h_attached != 0])
@@ -1231,7 +1459,10 @@ def missing_text_polygons(probability: np.ndarray, existing: list[np.ndarray], t
     for poly in existing:
         cv2.fillPoly(coverage, [np.rint(poly).astype(np.int32)], 1)
     covered = np.bincount(labels.ravel(), weights=coverage.ravel(), minlength=n)
-    peaks = maximum(probability, labels=labels, index=np.arange(n))
+    peaks = np.full(n, -np.inf, dtype=np.float64)
+    fg_m = labels > 0
+    if fg_m.any():
+        np.maximum.at(peaks, labels[fg_m], probability[fg_m])
     # Restrict pairwise work to foreground components not already accounted for.
     unseen = []
     for i in range(len(points)):
@@ -1440,8 +1671,6 @@ def _run_lama_tiles(
                     for idx_b, (y, x) in enumerate(batch_coords):
                         accum[y:y + th, x:x + tw] += pred_np[idx_b] * window[:, :, None]
                         weights[y:y + th, x:x + tw] += window
-            if device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
     if device == "cuda":
         run_torch_cuda_on_pinned_thread(_run_all_tiles)

@@ -9,8 +9,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
-from scipy.ndimage import distance_transform_edt
 from scipy.optimize import brentq
+from .preprocess import fast_edt
 from .schemas import GlyphBox, RubyPair, StyleSpec, TypesetLayout
 
 # JIS X 4051 / GB/T 15834 Kinsoku Shori character sets
@@ -414,7 +414,7 @@ def build_interior_sdf(
 
     # Pad 0 border so image edges act as region boundaries
     padded = np.pad(mask, ((1, 1), (1, 1)), mode="constant", constant_values=0)
-    sdf = distance_transform_edt(padded)[1:-1, 1:-1].astype(np.float32)
+    sdf = fast_edt(padded)[1:-1, 1:-1].astype(np.float32)
     max_idx = int(np.argmax(sdf))
     py, px = divmod(max_idx, w)
     return sdf, (float(px), float(py))
@@ -1667,7 +1667,7 @@ def conserve_optical_ink_mass(
     bin_c = base_bin[y0:y1, x0:x1]
     alpha_c = glyph_alpha[y0:y1, x0:x1]
     pad_bin = np.pad(bin_c, ((1, 1), (1, 1)), mode="constant", constant_values=False)
-    d_in = distance_transform_edt(pad_bin)[1:-1, 1:-1].astype(np.float32)
+    d_in = fast_edt(pad_bin)[1:-1, 1:-1].astype(np.float32)
     max_depth = float(np.max(d_in))
 
     def _embed(crop_res: np.ndarray) -> np.ndarray:
@@ -1726,7 +1726,7 @@ def conserve_optical_ink_mass(
         return _embed(shell_alpha(t_star)), updated
 
     # Thin strokes (max_depth < 2.2): continuous sub-pixel SDF erosion to match exact ink density
-    d_out = distance_transform_edt(~pad_bin)[1:-1, 1:-1].astype(np.float32)
+    d_out = fast_edt(~pad_bin)[1:-1, 1:-1].astype(np.float32)
     sdf = d_in - d_out
 
     def erode_alpha(shift: float) -> np.ndarray:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,10 @@ _ocr_lock = threading.Lock()
 _rapid_inference_lock = threading.Lock()
 _ocr_instances: dict[tuple[str, ...], object] = {}
 _mocr_instances: dict[tuple[str, ...], object] = {}
+_TRACK_POOL = ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="prism-tracks",
+)
 
 
 def _rapid_detect(ocr, bgr):
@@ -579,20 +584,39 @@ def observed_line_is_vertical(polygons: list[np.ndarray], default_vertical: bool
 def _medial_stroke_radii_and_dist(ink: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compute medial-axis stroke radii and interior EDT in one pass."""
     from scipy.ndimage import distance_transform_edt
-    padded = np.pad(ink, 1).astype(np.uint8)
-    distance = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-    center = distance[1:-1, 1:-1]
     h, w = ink.shape
-    ridge = np.zeros((h, w), dtype=bool)
+    row_any = ink.any(axis=1)
+    if not row_any.any():
+        return np.zeros((h, w), dtype=np.float32), np.zeros((h, w), dtype=np.float32)
+    col_any = ink.any(axis=0)
+    y0 = int(np.argmax(row_any))
+    y1 = int(h - np.argmax(row_any[::-1]))
+    x0 = int(np.argmax(col_any))
+    x1 = int(w - np.argmax(col_any[::-1]))
+    sub_ink = ink[y0:y1, x0:x1]
+    sh, sw = sub_ink.shape
+    padded = np.pad(sub_ink, 1).astype(np.uint8)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    sub_center = distance[1:-1, 1:-1]
+    ridge = np.zeros((sh, sw), dtype=bool)
     for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-        forward = distance[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
-        backward = distance[1 - dy : 1 - dy + h, 1 - dx : 1 - dx + w]
-        ridge |= (center >= forward) & (center >= backward) & ((center > forward) | (center > backward))
-    ridge &= ink
+        forward = distance[1 + dy : 1 + dy + sh, 1 + dx : 1 + dx + sw]
+        backward = distance[1 - dy : 1 - dy + sh, 1 - dx : 1 - dx + sw]
+        ridge |= (sub_center >= forward) & (sub_center >= backward) & ((sub_center > forward) | (sub_center > backward))
+    ridge &= sub_ink
+    if sh == h and sw == w:
+        if not ridge.any():
+            return np.zeros((h, w), dtype=np.float32), sub_center
+        _, nearest = distance_transform_edt(~ridge, return_indices=True)
+        return np.where(sub_ink, sub_center[nearest[0], nearest[1]], np.float32(0.0)), sub_center
+    center_full = np.zeros((h, w), dtype=np.float32)
+    center_full[y0:y1, x0:x1] = sub_center
     if not ridge.any():
-        return np.zeros((h, w), dtype=np.float32), center
+        return np.zeros((h, w), dtype=np.float32), center_full
     _, nearest = distance_transform_edt(~ridge, return_indices=True)
-    return np.where(ink, center[nearest[0], nearest[1]], 0.0), center
+    radii_full = np.zeros((h, w), dtype=np.float32)
+    radii_full[y0:y1, x0:x1] = np.where(sub_ink, sub_center[nearest[0], nearest[1]], np.float32(0.0))
+    return radii_full, center_full
 
 
 def medial_stroke_radii(ink: np.ndarray) -> np.ndarray:
@@ -615,7 +639,9 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
     cross an existing end and retain the observed stroke scale can extend it.
     This supplies evidence of geometry, not a claim that every mark is text.
     """
-    from .learned import stroke_palette, stroke_pigment_distance
+    if not tracks:
+        return []
+    from .learned import prepare_unique_rgb_cache, stroke_palette, stroke_pigment_distance
     from .preprocess import estimate_noise_sigma
     height, width = probability.shape
     cut, _ = otsu_threshold_and_eta(probability)
@@ -624,7 +650,6 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
         [max(estimate_noise_sigma(page_lab[:, :, k]), 100 / (255 * np.sqrt(12))) for k in range(3)],
         dtype=np.float64,
     )
-    page_norm = page_lab.astype(np.float64) / page_sigma
 
     def _extend_track(track: np.ndarray) -> np.ndarray:
         corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(track, np.float32)))
@@ -646,8 +671,16 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
         seeds = (inside > 0) & (probability[y0:y1, x0:x1] > cut)
         if not seeds.any() or not np.any(inside == 0):
             return track
-        lab_cache = (page_lab[y0:y1, x0:x1], page_sigma, page_norm[y0:y1, x0:x1])
-        _, palette_labels = stroke_palette(raw, seeds, lab_cache=lab_cache)
+        crop_lab = page_lab[y0:y1, x0:x1]
+        lab_cache = (crop_lab, page_sigma, crop_lab.astype(np.float64) / page_sigma)
+        unique_cache = prepare_unique_rgb_cache(raw, lab_cache)
+        _, palette_labels = stroke_palette(raw, seeds, lab_cache=lab_cache, unique_cache=unique_cache)
+        outside_inside = inside == 0
+        ref_hist_cache = (
+            np.bincount(unique_cache[3][outside_inside], minlength=unique_cache[0].shape[0])
+            if unique_cache is not None
+            else None
+        )
         xs = np.arange(x0, x1, dtype=np.float64)[None, :]
         ys = np.arange(y0, y1, dtype=np.float64)[:, None]
         t = xs * axis[0] + ys * axis[1]
@@ -666,10 +699,13 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
         chi2_cut = float(chi2.isf(0.05 / win_count, 3))
         for label in np.unique(palette_labels[seeds]):
             source = palette_labels == label
-            _, distance = stroke_pigment_distance(raw, source, inside == 0, lab_cache=lab_cache)
+            _, distance = stroke_pigment_distance(
+                raw, source, outside_inside, lab_cache=lab_cache,
+                unique_cache=unique_cache, ref_hist_cache=ref_hist_cache,
+            )
             ink = window & (distance <= chi2_cut)
             measured = ink & (inside > 0)
-            if not measured.any():
+            if not measured.any() or not np.any(ink & source):
                 continue
             local_radius, ink_dist = _medial_stroke_radii_and_dist(ink)
             # Source palette samples are neural observations inside the
@@ -696,7 +732,26 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
             anchor_distance = None
             has_anchor = bool(anchor.any())
             count, components, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
-            for component in range(1, count):
+            if count <= 1:
+                continue
+            # Any component that can satisfy crosses_end or detached_end must touch
+            # either (measured & interior) or the narrow terminal band around lo/hi.
+            cand_mask = measured & interior
+            if has_anchor:
+                cand_mask = cand_mask | (
+                    ink
+                    & (c >= left - cross_pixel)
+                    & (c <= right + cross_pixel)
+                    & (
+                        ((t >= lo - upper_radius) & (t < lo + along_pixel))
+                        | ((t > hi - along_pixel) & (t <= hi + upper_radius))
+                    )
+                )
+            cand_ids = np.unique(components[cand_mask])
+            for comp_raw in cand_ids:
+                component = int(comp_raw)
+                if component == 0:
+                    continue
                 x, y, w, h, _ = stats[component]
                 # Fast 4-corner bounding-box pre-filter: skip components wholly inside [lo, hi].
                 bx0, by0 = x0 + x, y0 + y
@@ -746,7 +801,9 @@ def complete_text_track_endpoints(rgb: np.ndarray, tracks: list[np.ndarray],
                              ((lo, left), (hi, left), (hi, right), (lo, right))], np.float32)
         return track
 
-    return [_extend_track(t) for t in tracks]
+    if len(tracks) <= 1:
+        return [_extend_track(t) for t in tracks]
+    return list(_TRACK_POOL.map(_extend_track, tracks))
 
 
 def observed_background_contrast(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
@@ -1441,11 +1498,15 @@ def recognize_region_crop(
     return "".join(texts) if vertical else " ".join(texts), mean_ent
 
 
+_UNSET = object()
+
+
 def detect_and_recognize_page_regions(
     img_rgb: np.ndarray, default_vertical: bool, text_probability: np.ndarray | None = None, recognize_text: bool = True,
     detected_lines: list[np.ndarray] | None = None, detected_blocks: list[list[float]] | None = None,
     use_paper_lettering: bool = False,
     separate_display_rows: bool = False,
+    precomputed_independent: list[np.ndarray] | None | object = _UNSET,
 ) -> list[dict]:
     """
     Detect text regions on a comic/manga/webtoon page, merge intra-bubble lines into cohesive dialogue blocks,
@@ -1467,12 +1528,25 @@ def detect_and_recognize_page_regions(
     recovered_detached: list[np.ndarray] = []
     detached_ink: dict[int, tuple[int, int, np.ndarray, np.ndarray]] = {}
 
+    cached_page_cut: float | None = None
+    cached_gray_u8: np.ndarray | None = None
+
+    def _get_page_cut() -> float:
+        nonlocal cached_page_cut
+        if cached_page_cut is None:
+            assert text_probability is not None
+            cached_page_cut = float(otsu_threshold_and_eta(text_probability)[0])
+        return cached_page_cut
+
     if detected_lines is not None:
         if text_probability is not None:
             detected_lines=split_disconnected_text_tracks(detected_lines,text_probability)
         if ocr is not None:
-            independent,_ = _rapid_detect(ocr,cv2.cvtColor(img_rgb,cv2.COLOR_RGB2BGR))
-            independent=list(independent) if independent is not None else []
+            if precomputed_independent is _UNSET:
+                independent,_ = _rapid_detect(ocr,cv2.cvtColor(img_rgb,cv2.COLOR_RGB2BGR))
+                independent=list(independent) if independent is not None else []
+            else:
+                independent = list(precomputed_independent) if precomputed_independent is not None else []
             if use_paper_lettering:
                 from .paper_lettering import recover_paper_lettering
                 native_for_paper = independent
@@ -1483,7 +1557,7 @@ def detect_and_recognize_page_regions(
 
                 paper_lettering = recover_paper_lettering(img_rgb, independent, detect_enhanced)
             if text_probability is not None and detected_lines and independent:
-                page_cut_ind, _ = otsu_threshold_and_eta(text_probability)
+                page_cut_ind = _get_page_cut()
                 if page_cut_ind > 0.0:
                     supported_ind = []
                     for p in independent:
@@ -1502,13 +1576,13 @@ def detect_and_recognize_page_regions(
                 independent=split_disconnected_text_tracks(independent,text_probability)
             detected_lines = fuse_text_line_geometry(detected_lines,independent,text_probability)
         if default_vertical and text_probability is not None:
-            gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+            cached_gray_u8 = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
             detected_lines = complete_fragmented_vertical_tracks(
-                detected_lines, text_probability, detector_anchors, gray=gray,
+                detected_lines, text_probability, detector_anchors, gray=cached_gray_u8,
                 detached_windows=detached_windows if not recognize_text else None,
             )
         if (not recognize_text) and text_probability is not None and len(detected_lines) > 1:
-            page_cut_det, _ = otsu_threshold_and_eta(text_probability)
+            page_cut_det = _get_page_cut()
             min_page_dim = float(min(H, W))
             filtered_lines = []
             for p in detected_lines:
@@ -1636,7 +1710,7 @@ def detect_and_recognize_page_regions(
         known_polys = [b[0] for b in raw_boxes]
         accounted = known_polys + suppressed_lines
         missing: list[tuple[np.ndarray, bool]] = []
-        page_cut, _ = otsu_threshold_and_eta(text_probability)
+        page_cut = _get_page_cut()
         known_lines = np.zeros((H,W),np.uint8)
         for poly in known_polys:
             cv2.fillPoly(known_lines,[np.rint(poly).astype(np.int32)],1)
@@ -1671,21 +1745,27 @@ def detect_and_recognize_page_regions(
                 missing.append((p, False))
         else:
             missing = [(p, False) for p in missing_text_polygons(text_probability, accounted,threshold=page_cut,evidence_floor=evidence_floor)]
-        gray_lsd = cv2.cvtColor(img_rgb,cv2.COLOR_RGB2GRAY)
-        line_segments, line_widths, _, _ = cv2.createLineSegmentDetector().detect(gray_lsd)
-        if line_segments is not None and len(line_segments) > 0:
-            lsd_segs = line_segments.reshape(-1, 4).astype(np.float64)
-            lsd_widths = line_widths.reshape(-1).astype(np.float64)
-            lsd_start = lsd_segs[:, :2]
-            lsd_end = lsd_segs[:, 2:]
-            lsd_vec = lsd_end - lsd_start
-            lsd_sq = np.sum(lsd_vec * lsd_vec, axis=1)
-            lsd_thr = lsd_widths * 0.5 + 1.0 / np.sqrt(12.0)
-            lsd_min_x = np.minimum(lsd_start[:, 0], lsd_end[:, 0]) - lsd_thr
-            lsd_max_x = np.maximum(lsd_start[:, 0], lsd_end[:, 0]) + lsd_thr
-            lsd_min_y = np.minimum(lsd_start[:, 1], lsd_end[:, 1]) - lsd_thr
-            lsd_max_y = np.maximum(lsd_start[:, 1], lsd_end[:, 1]) + lsd_thr
+        if missing:
+            if cached_gray_u8 is None:
+                cached_gray_u8 = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+            gray_lsd = cached_gray_u8
+            line_segments, line_widths, _, _ = cv2.createLineSegmentDetector().detect(gray_lsd)
+            if line_segments is not None and len(line_segments) > 0:
+                lsd_segs = line_segments.reshape(-1, 4).astype(np.float64)
+                lsd_widths = line_widths.reshape(-1).astype(np.float64)
+                lsd_start = lsd_segs[:, :2]
+                lsd_end = lsd_segs[:, 2:]
+                lsd_vec = lsd_end - lsd_start
+                lsd_sq = np.sum(lsd_vec * lsd_vec, axis=1)
+                lsd_thr = lsd_widths * 0.5 + 1.0 / np.sqrt(12.0)
+                lsd_min_x = np.minimum(lsd_start[:, 0], lsd_end[:, 0]) - lsd_thr
+                lsd_max_x = np.maximum(lsd_start[:, 0], lsd_end[:, 0]) + lsd_thr
+                lsd_min_y = np.minimum(lsd_start[:, 1], lsd_end[:, 1]) - lsd_thr
+                lsd_max_y = np.maximum(lsd_start[:, 1], lsd_end[:, 1]) + lsd_thr
+            else:
+                lsd_segs = None
         else:
+            gray_lsd = None
             lsd_segs = None
         for polygon, in_block in missing:
             if any(cv2.intersectConvexConvex(polygon, previous)[0] > cv2.contourArea(polygon)/2
@@ -1801,7 +1881,9 @@ def detect_and_recognize_page_regions(
         rects.append((x0, y0, x1, y1))
         scales.append(min(bw, bh))
 
-    gray_full = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    if cached_gray_u8 is None:
+        cached_gray_u8 = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    gray_full = cached_gray_u8.astype(np.float32)
     sigma_page = estimate_noise_sigma(gray_full)
     gx_f = cv2.Scharr(gray_full, cv2.CV_32F, 1, 0) / 16.0
     gy_f = cv2.Scharr(gray_full, cv2.CV_32F, 0, 1) / 16.0

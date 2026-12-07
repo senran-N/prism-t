@@ -8,7 +8,13 @@ from scipy.ndimage import binary_fill_holes, distance_transform_edt, median_filt
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 from scipy.stats import chi2, norm
-from .preprocess import estimate_noise_sigma, estimate_substrate_noise, otsu_threshold_and_eta, substrate_squared_distance
+from .preprocess import (
+    estimate_noise_sigma,
+    estimate_substrate_noise,
+    fast_edt,
+    otsu_threshold_and_eta,
+    substrate_squared_distance,
+)
 from .schemas import RestorationPath
 
 SPECTRAL_FALSE_ALARM = 1e-6
@@ -23,13 +29,13 @@ def recover_flat_substrate_ink(
     """Recover connected ink supported by a statistically flat visible collar."""
     if not observed.any():
         return None
-    observed_radii = distance_transform_edt(observed)[observed]
+    observed_radii = fast_edt(observed)[observed]
     q1, q3 = np.quantile(observed_radii, [.25, .75])
     radius = q3 + 1.5 * (q3 - q1)
-    distance = distance_transform_edt(~domain)
+    distance = fast_edt(~domain)
     collar = (distance > radius) & (distance <= 2 * radius) & ~observed
     if neighbors.any():
-        neighbor_distance = distance_transform_edt(~neighbors)
+        neighbor_distance = fast_edt(~neighbors)
         collar &= neighbor_distance > radius
     false_alarm = .05
     # Budget the collar by the number of stroke-sized neighborhoods needed
@@ -102,9 +108,9 @@ def restore_light_lettering_on_gradient(
     """Restore light lettering on a measured color gradient behind foreground art."""
     if not observed.any() or line_height <= 0:
         return None
-    q1, q3 = np.quantile(distance_transform_edt(observed)[observed], (.25, .75))
+    q1, q3 = np.quantile(fast_edt(observed)[observed], (.25, .75))
     radius = int(np.ceil(q3 + 1.5 * (q3 - q1)))
-    collar = domain & (distance_transform_edt(~observed) > radius) & ~neighbors
+    collar = domain & (fast_edt(~observed) > radius) & ~neighbors
     rows = np.flatnonzero(collar.sum(axis=1) > 2 * radius)
     if rows.size < line_height or np.ptp(rows) <= line_height:
         return None
@@ -171,11 +177,11 @@ def restore_light_lettering_on_gradient(
     backdrop = binary_fill_holes(connected > 0)
     row_bands = cv2.dilate(np.broadcast_to(domain.any(axis=1)[:, None], domain.shape).astype(np.uint8), ellipse(radius)) > 0
     allowed = panel & row_bands & (weights > 0) & ~foreground & ~neighbors
-    allowed &= distance_transform_edt(~backdrop) <= radius
+    allowed &= fast_edt(~backdrop) <= radius
     core = allowed & (signal > norm.isf(.01)) & (off_axis <= chi2.isf(.01, 2))
     if np.count_nonzero(core & observed) <= np.count_nonzero(observed) / 2:
         return None
-    fringe = (distance_transform_edt(~core) <= radius) & (signal > 0)
+    fringe = (fast_edt(~core) <= radius) & (signal > 0)
     ink = allowed & (core | fringe)
     clean = rgb.copy()
     clean[ink] = np.rint(background[ink]).clip(0, 255).astype(np.uint8)
@@ -253,10 +259,10 @@ def repair_observed_paper_residue(
         fringe_domain = (source_support | ((alpha > 0) & (substrate > 0))) & (raw_dev > fringe_crit)
         if occluders is not None:
             fringe_domain &= occluders == 0
-        ink_radii = distance_transform_edt(source_ink)[source_ink]
+        ink_radii = fast_edt(source_ink)[source_ink]
         ink_q3 = float(np.quantile(ink_radii, 0.75)) if ink_radii.size else 1.0
         fringe_r = max(float(np.sqrt(2.0)), 0.5 * ink_q3)
-        near_ink = distance_transform_edt(~source_ink) <= fringe_r
+        near_ink = fast_edt(~source_ink) <= fringe_r
         fringe_cand = fringe_domain & near_ink & (~source_ink)
         if fringe_cand.any():
             _, f_labels = cv2.connectedComponents((source_ink | fringe_cand).astype(np.uint8), connectivity=8)
@@ -358,7 +364,7 @@ def recover_screened_sign(
         sx, sy = x + lx, y + ly
         surface = np.zeros((rh, rw), dtype=np.uint8)
         cv2.drawContours(surface, [contour], 0, 1, cv2.FILLED, offset=(-x, -y))
-        surface = distance_transform_edt(surface) > sigma
+        surface = fast_edt(surface) > sigma
         local = crop[y:y+rh, x:x+rw].astype(np.float32)
         # Less smoothing suffices for separating the letters from screen dots.
         letter_sigma = 1 / (frequency[peak] * 2 * np.sqrt(2 * np.log(2)))
@@ -379,7 +385,7 @@ def recover_screened_sign(
         # Confirm the periodic model on the surrounding raw surface before
         # overriding the speech-bubble classifier.
         radius = int(np.ceil(letter_sigma))
-        ink = (distance_transform_edt(~pigment) <= radius) & surface
+        ink = (fast_edt(~pigment) <= radius) & surface
         screened, _ = detect_and_synthesize_halftone_fft(rgb[sy:sy+rh, sx:sx+rw], ink | ~surface)
         if screened:
             polygon = [[float(sx), float(sy)], [float(sx+rw-1), float(sy)],
@@ -389,8 +395,8 @@ def recover_screened_sign(
 
 
 def validation_collar(active: np.ndarray, known: np.ndarray) -> np.ndarray:
-    radii = distance_transform_edt(active)[active]
-    exterior_distance = distance_transform_edt(~active)
+    radii = fast_edt(active)[active]
+    exterior_distance = fast_edt(~active)
     thickness = max(float(np.quantile(radii, 0.75)), float(np.min(exterior_distance[known])))
     return known & (exterior_distance <= thickness)
 
@@ -432,12 +438,12 @@ def reconstruction_unknown(stroke_support: np.ndarray, observed: np.ndarray,
     measured = active & (observed > 0)
     if not active.any():
         return neighbor_support.copy()
-    radii = distance_transform_edt(measured)[measured]
+    radii = fast_edt(measured)[measured]
     if not radii.size:
-        radii = distance_transform_edt(active)[active]
+        radii = fast_edt(active)[active]
     q1, q3 = np.quantile(radii, [.25, .75])
     radius = q3 + 1.5*(q3-q1)
-    return (distance_transform_edt(~active) <= radius) | neighbor_support
+    return (fast_edt(~active) <= radius) | neighbor_support
 
 
 def normalized_prediction_error(prediction: np.ndarray, truth: np.ndarray, holdout: np.ndarray) -> float:
@@ -534,9 +540,10 @@ def unmix_stroke_boundary(raw: np.ndarray, clean: np.ndarray, alpha: np.ndarray,
         return clean,alpha,opacity
     # Restrict the unknown domain to this stroke's measured neighborhood;
     # neighbor-text exclusions are not candidate erasure regions.
-    radius_samples=distance_transform_edt(evidence)[evidence]
+    radius_samples=fast_edt(evidence)[evidence]
     q1,q3=np.quantile(radius_samples,[.25,.75])
-    band &= distance_transform_edt(~active)<=q3+1.5*(q3-q1)
+    dist_outside=fast_edt(~active)
+    band &= dist_outside<=q3+1.5*(q3-q1)
     known=~unknown & ~forbidden
     noise=estimate_substrate_noise(raw,known)
     lab_cache = prepare_lab_crop(raw)
@@ -578,7 +585,7 @@ def unmix_stroke_boundary(raw: np.ndarray, clean: np.ndarray, alpha: np.ndarray,
     sig_energy = np.sum(signal**2,axis=1)
     detectable = sig_energy > critical
     shell_r = max(float(np.sqrt(2.0)), 0.5 * float(q3))
-    adj_shell = distance_transform_edt(~active)[ys, xs] <= shell_r
+    adj_shell = dist_outside[ys, xs] <= shell_r
     if np.any(adj_shell):
         p_adj = chi2.sf(sig_energy[adj_shell], 3)
         p_cut = _bh_fdr_threshold(p_adj, q=0.05)
@@ -904,7 +911,7 @@ def solve_anisotropic_tensor_inpaint(
     gx[guard] = 0.0
     gy[guard] = 0.0
 
-    radius = float(np.quantile(distance_transform_edt(mask_bool)[mask_bool],.75)) if mask_bool.any() else 1.
+    radius = float(np.quantile(fast_edt(mask_bool)[mask_bool],.75)) if mask_bool.any() else 1.
     j_xx = cv2.GaussianBlur(gx * gx, (0, 0), radius)
     j_xy = cv2.GaussianBlur(gx * gy, (0, 0), radius)
     j_yy = cv2.GaussianBlur(gy * gy, (0, 0), radius)
@@ -1241,7 +1248,7 @@ def _measure_ring_coherence(
     rgb: np.ndarray, active: np.ndarray, unknown: np.ndarray, known: np.ndarray
 ) -> tuple[float, float, float, float]:
     """Measure observed Scharr structure tensor coherence on the known ring and stroke radius."""
-    radii = distance_transform_edt(active)[active]
+    radii = fast_edt(active)[active]
     radius = float(np.quantile(radii, 0.75)) if radii.size else 1.0
     gray = cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float64)
     gx = cv2.Scharr(gray, cv2.CV_64F, 1, 0) / 16.0
@@ -1422,7 +1429,7 @@ def _fast_physics_gated_restoration(
     return out, best_name, float(np.sqrt(best_loss) / 255.0), bg
 
 
-def restore_clean_plate_roi(
+def try_fast_clean_plate_roi(
     roi_rgb: np.ndarray,
     stroke_alpha: np.ndarray,
     z2_occluder_mask: np.ndarray | None = None,
@@ -1431,15 +1438,15 @@ def restore_clean_plate_roi(
     context_exclusion: np.ndarray | None = None,
     precomputed_lama_roi: np.ndarray | None = None,
     screened_surface: bool = False,
-) -> tuple[np.ndarray, RestorationPath, float, np.ndarray]:
-    """
-    Physics-Gated Clean-Plate Restoration Engine with strict bit-exact invariant:
-      clean_roi[mask == 0] == roi_rgb[mask == 0] (L_inf == 0 guaranteed).
-    When `substrate_mask` is provided (interior of an enclosed speech bubble excluding its border wall),
-    boundary statistics and Dirichlet boundary conditions are strictly confined to `substrate_mask`
-    so dark/light bubble borders NEVER bleed smudges into clean bubble interiors.
-    Returns:
-      (clean_roi_uint8, chosen_path, boundary_residual, inferred_background)
+) -> tuple[
+    tuple[np.ndarray, RestorationPath, float, np.ndarray] | None,
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None,
+]:
+    """Attempt fast CPU clean-plate paths (Path 0, screened, Path 1, Path 1b, Path 2).
+
+    Returns ``(result, None)`` when a fast path succeeds, or ``(None, path3_state)``
+    where ``path3_state = (work_rgb, active, known, unknown, allow_learned)`` when
+    the ROI falls through to Path 3 (`_fast_physics_gated_restoration`).
     """
     # Active erasure mask: where stroke alpha > 0, STRICTLY EXCLUDING Z2 foreground occluders!
     # Alpha already includes detected outlines and anti-alias support. Never
@@ -1452,7 +1459,7 @@ def restore_clean_plate_roi(
     # boundary supplies context but cannot silently veto observed text pixels.
 
     if not np.any(active):
-        return roi_rgb.copy(), "solid_fill", 0.0, roi_rgb.copy()
+        return (roi_rgb.copy(), "solid_fill", 0.0, roi_rgb.copy()), None
 
     unknown = active if context_exclusion is None else active | context_exclusion
     known = (~unknown) & sub_bool if sub_bool is not None else (~unknown)
@@ -1465,7 +1472,7 @@ def restore_clean_plate_roi(
             bg = np.clip(np.rint(precomputed_lama_roi), 0, 255).astype(np.uint8)
             out = roi_rgb.copy()
             out[active] = bg[active]
-            return out, "lama_masked", 0.0, bg
+            return (out, "lama_masked", 0.0, bg), None
         if context_exclusion is not None and np.any(~active):
             unknown = active
             known = ~active
@@ -1485,7 +1492,7 @@ def restore_clean_plate_roi(
                 out = roi_rgb.copy()
                 # Seamless Poisson/feather blend only inside active mask, bit-exact outside
                 out[active] = aligned_ref_roi[active]
-                return out, "cross_edition_fusion", ring_err / 255.0, aligned_ref_roi.copy()
+                return (out, "cross_edition_fusion", ring_err / 255.0, aligned_ref_roi.copy()), None
 
     ring_pixels = roi_rgb[ring].astype(np.float64) if np.any(ring) else roi_rgb[known].astype(np.float64)
 
@@ -1495,7 +1502,7 @@ def restore_clean_plate_roi(
             background, error = screened
             out = roi_rgb.copy()
             out[active] = background[active]
-            return out, "fft_halftone_lattice", error, background
+            return (out, "fft_halftone_lattice", error, background), None
 
     # Isolate working image outside enclosed bubble substrate so bubble outline walls never pollute PDEs!
     work_rgb = roi_rgb
@@ -1514,7 +1521,7 @@ def restore_clean_plate_roi(
         solved = solve_laplace_dirichlet(work_rgb.astype(np.float64), unknown)
         out = roi_rgb.copy()
         out[active] = np.clip(np.rint(solved[active]), 0, 255).astype(np.uint8)
-        holdout = validation_collar(active, known)
+        holdout = ring
         outer_known = known & ~holdout
         outer_flat = True
         if np.any(outer_known):
@@ -1526,12 +1533,12 @@ def restore_clean_plate_roi(
         else:
             predicted = solve_laplace_dirichlet(work_rgb.astype(np.float64), unknown | holdout)
             res_h = normalized_prediction_error(predicted, work_rgb, holdout)
-        return out, "solid_fill", res_h, np.clip(np.rint(solved), 0, 255).astype(np.uint8)
+        return (out, "solid_fill", res_h, np.clip(np.rint(solved), 0, 255).astype(np.uint8)), None
 
     # Path 1b (before 2D FFT on enclosed bubbles): smooth-shaded enclosed speech bubble
     # verified via harmonic Laplace holdout so aged-paper bubbles skip 2D FFT!
     if sub_bool is not None:
-        holdout = validation_collar(active, known)
+        holdout = ring
         if np.any(holdout) and np.any(~(unknown | holdout)):
             predicted = solve_laplace_dirichlet(work_rgb.astype(np.float64), unknown | holdout)
             harmonic_distances = substrate_squared_distance(work_rgb[holdout], predicted[holdout], sigma)
@@ -1539,27 +1546,75 @@ def restore_clean_plate_roi(
                 solved = solve_laplace_dirichlet(work_rgb.astype(np.float64), unknown)
                 out = roi_rgb.copy()
                 out[active] = np.clip(np.rint(solved[active]), 0, 255).astype(np.uint8)
-                return out, "solid_fill", normalized_prediction_error(predicted, work_rgb, holdout), np.clip(np.rint(solved), 0, 255).astype(np.uint8)
+                return (out, "solid_fill", normalized_prediction_error(predicted, work_rgb, holdout), np.clip(np.rint(solved), 0, 255).astype(np.uint8)), None
 
     # Path 2: Fisher's exact 2D FFT periodic halftone crystal synthesis
     is_halftone, fft_recon = detect_and_synthesize_halftone_fft(work_rgb, unknown)
     if is_halftone:
-        holdout = validation_collar(active, known)
+        holdout = ring
         validated, predicted = detect_and_synthesize_halftone_fft(work_rgb, unknown | holdout)
         if validated:
             out = roi_rgb.copy()
             out[active] = np.clip(np.rint(fft_recon[active]), 0, 255).astype(np.uint8)
-            return out, "fft_halftone_lattice", normalized_prediction_error(predicted, work_rgb, holdout), np.clip(np.rint(fft_recon), 0, 255).astype(np.uint8)
+            return (out, "fft_halftone_lattice", normalized_prediction_error(predicted, work_rgb, holdout), np.clip(np.rint(fft_recon), 0, 255).astype(np.uint8)), None
 
-    # Path 3: Physics-gated complex background restoration
+    return None, (work_rgb, active, known, unknown, sub_bool is None)
+
+
+def finish_path3_clean_plate_roi(
+    roi_rgb: np.ndarray,
+    path3_state: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool],
+    precomputed_lama_roi: np.ndarray | None = None,
+) -> tuple[np.ndarray, RestorationPath, float, np.ndarray]:
+    """Complete Path 3 physics-gated restoration from state produced by `try_fast_clean_plate_roi`."""
+    work_rgb, active, known, unknown, allow_learned = path3_state
     solved_out, path, residual, background = _fast_physics_gated_restoration(
         work_rgb,
         active,
         known,
         unknown,
-        allow_learned=(sub_bool is None),
+        allow_learned=allow_learned,
         precomputed_lama_roi=precomputed_lama_roi,
     )
     out = roi_rgb.copy()
     out[active] = solved_out[active]
     return out, path, residual, background
+
+
+def restore_clean_plate_roi(
+    roi_rgb: np.ndarray,
+    stroke_alpha: np.ndarray,
+    z2_occluder_mask: np.ndarray | None = None,
+    aligned_ref_roi: np.ndarray | None = None,
+    substrate_mask: np.ndarray | None = None,
+    context_exclusion: np.ndarray | None = None,
+    precomputed_lama_roi: np.ndarray | None = None,
+    screened_surface: bool = False,
+) -> tuple[np.ndarray, RestorationPath, float, np.ndarray]:
+    """
+    Physics-Gated Clean-Plate Restoration Engine with strict bit-exact invariant:
+      clean_roi[mask == 0] == roi_rgb[mask == 0] (L_inf == 0 guaranteed).
+    When `substrate_mask` is provided (interior of an enclosed speech bubble excluding its border wall),
+    boundary statistics and Dirichlet boundary conditions are strictly confined to `substrate_mask`
+    so dark/light bubble borders NEVER bleed smudges into clean bubble interiors.
+    Returns:
+      (clean_roi_uint8, chosen_path, boundary_residual, inferred_background)
+    """
+    fast_result, path3_state = try_fast_clean_plate_roi(
+        roi_rgb,
+        stroke_alpha,
+        z2_occluder_mask=z2_occluder_mask,
+        aligned_ref_roi=aligned_ref_roi,
+        substrate_mask=substrate_mask,
+        context_exclusion=context_exclusion,
+        precomputed_lama_roi=precomputed_lama_roi,
+        screened_surface=screened_surface,
+    )
+    if fast_result is not None:
+        return fast_result
+    assert path3_state is not None
+    return finish_path3_clean_plate_roi(
+        roi_rgb,
+        path3_state,
+        precomputed_lama_roi=precomputed_lama_roi,
+    )

@@ -4,8 +4,8 @@ import cv2
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
-from scipy.ndimage import distance_transform_edt, binary_fill_holes
-from .preprocess import estimate_noise_sigma, otsu_threshold_and_eta
+from scipy.ndimage import binary_fill_holes
+from .preprocess import estimate_noise_sigma, fast_edt, otsu_threshold_and_eta
 from .schemas import BubbleKind
 
 
@@ -298,7 +298,7 @@ def build_stroke_trimap_and_alpha(
     # Estimate physical stroke width via SWT and continuous EDT ridge modulation (minus pixel-grid floor)
     swt = compute_stroke_width_transform(gray, dark_on_light=dark_on_light)
     valid_swt = swt[np.isfinite(swt) & raw_ink]
-    dist_in = distance_transform_edt(raw_ink).astype(np.float32)
+    dist_in = fast_edt(raw_ink).astype(np.float32)
     if valid_swt.size >= 8:
         stroke_w = float(np.median(valid_swt))
     else:
@@ -321,8 +321,8 @@ def build_stroke_trimap_and_alpha(
     max_band = max(2, int(np.ceil(min(h, w) * 0.08)))
     band_r = max(1, min(max_band, int(np.ceil(stroke_w * 0.25))))
 
-    dist_to_bg = distance_transform_edt(raw_ink)
-    dist_to_fg = distance_transform_edt(~raw_ink)
+    dist_to_bg = dist_in
+    dist_to_fg = fast_edt(~raw_ink)
 
     trimap = np.full((h, w), -1, dtype=np.int8)
     # Definite foreground core: interior of stroke deeper than anti-aliasing band
@@ -671,7 +671,7 @@ def recover_frame_adjacent_outline_ink(
     threshold, text_contrast = otsu_threshold_and_eta(probability[interior])
     if contrast == 0 or text_contrast == 0:
         return None
-    clearance = distance_transform_edt(domain)
+    clearance = fast_edt(domain)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(((gray <= level) & ~frame).astype(np.uint8))
     inside = np.bincount(labels[domain], minlength=len(stats))
     votes = np.bincount(labels[domain & (probability > threshold)], minlength=len(stats))
@@ -681,7 +681,7 @@ def recover_frame_adjacent_outline_ink(
         x, y, w, h, area = stats[index]
         roi = np.s_[y:y+h, x:x+w]
         core = labels[roi] == index
-        radius = float(np.quantile(distance_transform_edt(np.pad(core, 1))[1:-1, 1:-1][core], .75))
+        radius = float(np.quantile(fast_edt(np.pad(core, 1))[1:-1, 1:-1][core], .75))
         bounded = core & (clearance[roi] >= radius)
         if votes[index] > area / 2:
             strong[roi] |= bounded
@@ -700,11 +700,11 @@ def recover_frame_adjacent_outline_ink(
             ink[roi] |= bounded
     if np.array_equal(ink, strong):
         return None
-    radius = float(np.quantile(distance_transform_edt(ink)[ink], .75))
+    radius = float(np.quantile(fast_edt(ink)[ink], .75))
     paper = gray[domain & (gray > level)]
     sigma = max(estimate_noise_sigma(gray), 1 / np.sqrt(12))
     cutoff = np.quantile(paper, .25) - sigma * np.sqrt(2 * np.log(paper.size))
-    fringe = (distance_transform_edt(~ink) <= radius) & (clearance >= radius) & ~frame & (gray < cutoff)
+    fringe = (fast_edt(~ink) <= radius) & (clearance >= radius) & ~frame & (gray < cutoff)
     return ink | fringe
 
 
@@ -745,7 +745,7 @@ def recover_narrow_light_bubble(
     interior = binary_fill_holes(paper)
     if np.mean(interior[center_band]) <= 0.75 or np.count_nonzero(paper) <= np.count_nonzero(interior) / 2:
         return None
-    rim = (distance_transform_edt(~interior) <= np.sqrt(2)) & ~interior
+    rim = (fast_edt(~interior) <= np.sqrt(2)) & ~interior
     if not rim.any() or np.median(gray[rim]) >= bright:
         return None
     ink = interior & (gray <= bright)
@@ -763,7 +763,7 @@ def recover_narrow_light_bubble(
     cv2.fillConvexPoly(envelope, hull, 1)
     above = np.maximum.accumulate(paper, axis=0)
     below = np.maximum.accumulate(paper[::-1], axis=0)[::-1]
-    bridge = (distance_transform_edt(envelope > 0) > np.sqrt(2)) & ~interior & above & below & (gray <= bright)
+    bridge = (fast_edt(envelope > 0) > np.sqrt(2)) & ~interior & above & below & (gray <= bright)
     if bridge.any():
         ink |= bridge
         interior |= bridge
@@ -880,8 +880,14 @@ def analyze_bubble_contour_and_tail(
         s_grad = np.hypot(sgx, sgy)
         gt = fixed_g_thresh if fixed_g_thresh is not None else otsu_threshold_and_eta(s_grad)[0]
 
-        s_mahal = np.sqrt(np.sum(((sub_crop.astype(np.float32) - s_med) / (s_mad + 1e-3)) ** 2, axis=2))
-        s_pass = (s_mahal <= 3.5) & (s_grad <= max(gt, 4.0 * s_sig))
+        if sub_crop.dtype == np.uint8:
+            lut_vals = np.arange(256, dtype=np.float32)
+            luts = [((lut_vals - s_med[c]) / (s_mad[c] + np.float32(1e-3))) ** 2 for c in range(3)]
+            s_mahal_sq = luts[0][sub_crop[:, :, 0]] + luts[1][sub_crop[:, :, 1]] + luts[2][sub_crop[:, :, 2]]
+            s_pass = (s_mahal_sq <= 12.25) & (s_grad <= max(gt, 4.0 * s_sig))
+        else:
+            s_mahal = np.sqrt(np.sum(((sub_crop.astype(np.float32) - s_med) / (s_mad + 1e-3)) ** 2, axis=2))
+            s_pass = (s_mahal <= 3.5) & (s_grad <= max(gt, 4.0 * s_sig))
 
         s_bar = (~s_pass).astype(np.uint8)
         if text_mask is not None:
@@ -901,12 +907,13 @@ def analyze_bubble_contour_and_tail(
         bm = binary_fill_holes(s_cc == c_lbl).astype(np.uint8)
         a_bub = float(np.count_nonzero(bm))
         a_txt = float(tw * th)
-        hf_res = np.abs(s_gray - cv2.GaussianBlur(s_gray, (5, 5), 1.2))
+        hf_res: np.ndarray | None = None
         txt_box_mask = np.zeros((sch, scw), dtype=np.uint8)
         txt_box_mask[sly0:sly1, slx0:slx1] = 1
         txt_dil = cv2.dilate(txt_box_mask, np.ones((7, 7), np.uint8)) > 0
 
         def _validate_candidate_bubble(cand_bm: np.ndarray) -> tuple[bool, bool]:
+            nonlocal hf_res
             crop_leak = (
                 (cy0 > 0 and bool(np.any(cand_bm[0, :])))
                 or (cy1 < H and bool(np.any(cand_bm[-1, :])))
@@ -926,6 +933,9 @@ def analyze_bubble_contour_and_tail(
             # rectangle area, determine whether that interior is usable.
             if ccov < 0.88:
                 return False, False
+
+            if hf_res is None:
+                hf_res = np.abs(s_gray - cv2.GaussianBlur(s_gray, (5, 5), 1.2))
 
             a_txt_eff = a_txt
             txt_dil_eff = txt_dil
@@ -1001,7 +1011,7 @@ def analyze_bubble_contour_and_tail(
                 if not (ca <= 4.5 * a_txt_eff and sol_v >= 0.84 and hf_p90 <= max(8.5, 3.0 * s_sig)):
                     return False, False
 
-            sdf_m = distance_transform_edt(cand_bm > 0)
+            sdf_m = fast_edt(cand_bm > 0)
             max_rm = max(float(np.max(sdf_m)), 1.0)
             tc_y = min(sch - 1, max(0, (sly0 + sly1) // 2))
             tc_x = min(scw - 1, max(0, (slx0 + slx1) // 2))
@@ -1058,12 +1068,31 @@ def analyze_bubble_contour_and_tail(
     lx1, ly1 = lx0 + tw, ly0 + th
 
     if bubble_mask is None:
-        # Check if enclosed in a planar quadrilateral sign/screen (diegetic surface) via Canny + approxPolyDP
+        # Check if enclosed in a planar quadrilateral sign/screen (diegetic surface) via Canny + approxPolyDP.
+        # Any qualifying contour must enclose [lx0, ly0, lx1, ly1], so its 8-connected Canny component
+        # must also span [lx0, ly0, lx1, ly1]; pre-filtering eliminates 100k+ tiny halftone dot contours.
         edges = cv2.Canny(crop, max(10.0, g_thresh * 0.5), max(30.0, g_thresh * 1.2))
-        cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        n_ec, ec_labels, ec_stats, _ = cv2.connectedComponentsWithStats(edges, connectivity=8)
+        if n_ec <= 1:
+            return [], "floating_sfx", None, None
+        xs_e = ec_stats[1:, cv2.CC_STAT_LEFT]
+        ys_e = ec_stats[1:, cv2.CC_STAT_TOP]
+        ws_e = ec_stats[1:, cv2.CC_STAT_WIDTH]
+        hs_e = ec_stats[1:, cv2.CC_STAT_HEIGHT]
+        keep_ec = np.flatnonzero(
+            (xs_e <= lx0) & (ys_e <= ly0) & (xs_e + ws_e >= lx1) & (ys_e + hs_e >= ly1)
+        ) + 1
+        if keep_ec.size == 0:
+            return [], "floating_sfx", None, None
+        filtered_edges = np.isin(ec_labels, keep_ec).astype(np.uint8)
+        cnts, _ = cv2.findContours(filtered_edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        min_quad_area = 1.1 * area_text
+        max_quad_area = 0.85 * float(ch * cw)
         for cnt in cnts:
+            if len(cnt) < 4:
+                continue
             c_area = cv2.contourArea(cnt)
-            if 1.1 * area_text <= c_area <= 0.85 * float(ch * cw):
+            if min_quad_area <= c_area <= max_quad_area:
                 peri = cv2.arcLength(cnt, True)
                 approx = cv2.approxPolyDP(cnt, 0.03 * peri, True)
                 if len(approx) == 4 and cv2.isContourConvex(approx):

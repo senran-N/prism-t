@@ -6,7 +6,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 from scipy.ndimage import distance_transform_edt
-from .preprocess import estimate_noise_sigma, otsu_threshold_and_eta, estimate_substrate_noise
+from .preprocess import estimate_noise_sigma, estimate_substrate_noise, fast_edt, otsu_threshold_and_eta
 from scipy.stats import chi2
 from .ocr_tps import solve_tps_weights, evaluate_tps_grid
 from .schemas import BubbleKind, FusionMode, StyleSpec
@@ -410,7 +410,7 @@ def extract_z2_foreground_occluders(
         if np.count_nonzero(core_cands) < 6:
             return z2_mask, 0.0
 
-        r_stroke = max(1.0, float(np.median(distance_transform_edt(stroke_bin)[stroke_bin])))
+        r_stroke = max(1.0, float(np.median(fast_edt(stroke_bin)[stroke_bin])))
         occ_colors, _ = stroke_palette(roi_rgb, core_cands)
         inner_hull = cv2.erode(hull_mask, np.ones((3, 3), np.uint8)) > 0
         if not np.any(inner_hull):
@@ -434,7 +434,7 @@ def extract_z2_foreground_occluders(
                     and np.count_nonzero(comp & inner_hull) >= 4
                 ):
                     comp_in = comp & hull_bool
-                    comp_radii = distance_transform_edt(comp)[comp_in]
+                    comp_radii = fast_edt(comp)[comp_in]
                     if comp_radii.size == 0 or float(np.quantile(comp_radii, 0.75)) > max(3.0, 2.2 * r_stroke):
                         continue
                     in_med = np.median(img_f[comp_in], axis=0)
@@ -614,7 +614,7 @@ def extract_stroke_style_and_halo(
 
     lab_cache = prepare_lab_crop(roi_rgb)
     pigments, pigment_labels = stroke_palette(roi_rgb, active, lab_cache=lab_cache)
-    dist_in = distance_transform_edt(active)
+    dist_in = fast_edt(active)
     depths = np.array([np.median(dist_in[pigment_labels == j]) for j in range(len(pigments))])
     q90_depths = np.array([float(np.quantile(dist_in[pigment_labels == j], 0.90)) for j in range(len(pigments))])
     # Typography must not depend on whether background reconstruction succeeded.
@@ -626,10 +626,12 @@ def extract_stroke_style_and_halo(
         available &= substrate_support > 0
     if not available.any():
         raise ValueError("source typography has no observable substrate")
-    distance = distance_transform_edt(~active)
+    distance = fast_edt(~active)
     nearest = float(distance[available].min())
     collar = available & (distance <= nearest + radius)
-    substrate_pigments, substrate_distance = stroke_pigment_distance(roi_rgb, collar, lab_cache=lab_cache)
+    substrate_pigments, substrate_distance = stroke_pigment_distance(
+        roi_rgb, collar, lab_cache=lab_cache, eval_mask=active,
+    )
     source_contrast = np.array([np.median(substrate_distance[pigment_labels == j])
                                 for j in range(len(pigments))])
     noise_rgb = estimate_substrate_noise(roi_rgb, collar)
@@ -638,13 +640,17 @@ def extract_stroke_style_and_halo(
     # Its local source boundary can still demonstrate an opaque pigment, even
     # when a pooled color model quite correctly contains that same white.
     _, nearest_visible = distance_transform_edt(~available, return_indices=True)
-    local_delta = (roi_rgb.astype(float)-roi_rgb[tuple(nearest_visible)].astype(float))/(np.sqrt(2)*noise_rgb)
-    local_contrast = np.sum(local_delta**2, axis=2)
+    ay_act, ax_act = np.nonzero(active)
+    ny_act = nearest_visible[0][ay_act, ax_act]
+    nx_act = nearest_visible[1][ay_act, ax_act]
+    local_delta_act = (roi_rgb[ay_act, ax_act].astype(float) - roi_rgb[ny_act, nx_act].astype(float)) / (np.sqrt(2.0) * noise_rgb)
+    local_contrast_act = np.sum(local_delta_act * local_delta_act, axis=1)
+    act_labels = pigment_labels[ay_act, ax_act]
     # Pooled artwork may contain the same ink color elsewhere. Compare each
     # source sample with its nearest available substrate too; two noisy observed
     # samples contribute twice the noise variance. Bonferroni covers both probes.
     local_source_contrast = np.array([
-        np.median(local_contrast[pigment_labels == j]) for j in range(len(pigments))])
+        np.median(local_contrast_act[act_labels == j]) for j in range(len(pigments))])
     critical = chi2.isf(.05/(2*len(pigments)),3)
     boundary_frac = np.array([
         float(np.mean(dist_in[pigment_labels == j] <= 1.5)) for j in range(len(pigments))
@@ -655,7 +661,7 @@ def extract_stroke_style_and_halo(
     enclosed_core = (boundary_frac <= 0.10) & (depths > radius) & (local_source_contrast > critical)
     pigment_evidence = (source_contrast > critical) | enclosed_core
     outline_evidence = pigment_evidence | np.array([
-        np.quantile(local_contrast[pigment_labels == j], .75) > critical
+        np.quantile(local_contrast_act[act_labels == j], .75) > critical
         for j in range(len(pigments))])
     if collar.any() and bubble_kind not in ("floating_sfx","diegetic_surface"):
         substrate = roi_rgb[collar].astype(float)
@@ -716,7 +722,7 @@ def extract_stroke_style_and_halo(
         # (stripping out any leaked background/paper clusters inside `active`) so true
         # inner glyph fills sit strictly deeper than outer outlines and AA fringes.
         proven_ink_mask = np.isin(pigment_labels, np.flatnonzero(candidates))
-        ink_dist = distance_transform_edt(proven_ink_mask)
+        ink_dist = fast_edt(proven_ink_mask)
         ink_depths = np.array([
             float(np.median(ink_dist[pigment_labels == j])) if candidates[j] else 0.0
             for j in range(len(pigments))
@@ -739,7 +745,7 @@ def extract_stroke_style_and_halo(
         # shell `k` sits strictly beyond an inner shell `j` (q25(to_fill[k]) > q50(to_fill[j]))
         # in a distinct color direction from `[fg -> j]` (cos <= 0.85), whereas an AA edge
         # leading into a single outline shares the same color ray (cos > 0.85).
-        to_fill = distance_transform_edt(~core)
+        to_fill = fast_edt(~core)
         q1_act, q3_act = np.quantile(dist_in[active], [0.25, 0.75])
         rim_fence = max(2.0, float(q3_act + 1.5 * (q3_act - q1_act)))
         valid_rim_ids = [
@@ -817,7 +823,7 @@ def extract_stroke_style_and_halo(
                     # wrapping a white inner rim on full-color manga dialogue).
                     if len(pigments) > 2:
                         inner_union = core | rim_band
-                        to_inner = distance_transform_edt(~inner_union)
+                        to_inner = fast_edt(~inner_union)
                         outer_reach = max(2.5, 0.85 * max(outline_w, 1.5))
                         outer_contact = active & (~inner_union) & (to_inner <= outer_reach)
                         n_outer_contact = int(np.count_nonzero(outer_contact))
@@ -866,7 +872,8 @@ def extract_stroke_style_and_halo(
                                         outer_outline_w = med_ow2
                                         outer_outline_rgba = [int(c) for c in np.rint(pigments[outer_id])] + [255]
 
-    core_radii = distance_transform_edt(core)[core]
+    core_dist = fast_edt(core)
+    core_radii = core_dist[core]
     eff_sw = float(2 * np.median(core_radii)) if core_radii.size else float(stroke_w)
     # Never flip enclosed speech/narration/thought bubbles or thin outlined subtitles to cursive brush!
     tremor = (
@@ -894,7 +901,6 @@ def extract_stroke_style_and_halo(
 
     # Extract 2D spatially coherent 32x32 interior exemplar gradient field via harmonic extension
     # across the tight core bounding box (preserving vertical/horizontal gradients & textures).
-    core_dist = distance_transform_edt(core)
     deep_core = core & (core_dist > 1.0)
     core_seed = deep_core if np.count_nonzero(deep_core) >= 8 else core
     texture_pixels = roi_rgb[deep_core] if np.count_nonzero(deep_core) >= 8 else (
@@ -1024,8 +1030,8 @@ def apply_exemplar_stroke_shader(
             fg_cov = np.clip(crop_alpha, 0.0, 1.0)
             total_cov = fg_cov.copy()
         else:
-            d_in = distance_transform_edt(base_bin).astype(np.float32)
-            d_out = distance_transform_edt(~base_bin).astype(np.float32)
+            d_in = fast_edt(base_bin).astype(np.float32)
+            d_out = fast_edt(~base_bin).astype(np.float32)
             sdf = d_in - d_out
             yy, xx = np.meshgrid(
                 np.arange(y0, y1, dtype=np.float32),
@@ -1061,8 +1067,8 @@ def apply_exemplar_stroke_shader(
             if not np.any(up_bin):
                 total_cov = fg_cov.copy()
             else:
-                d_in_up = distance_transform_edt(up_bin).astype(np.float32) / float(ss)
-                d_out_up = distance_transform_edt(~up_bin).astype(np.float32) / float(ss)
+                d_in_up = fast_edt(up_bin).astype(np.float32) / float(ss)
+                d_out_up = fast_edt(~up_bin).astype(np.float32) / float(ss)
                 # Zero-centered subpixel contour distance + scale-proportional smooth edge ramp
                 half_px = 0.5 / float(ss)
                 sdf_up = np.where(
