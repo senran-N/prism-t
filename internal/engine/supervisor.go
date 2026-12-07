@@ -30,6 +30,7 @@ type Supervisor struct {
 	managed   bool
 	deferred  bool
 	cmd       *exec.Cmd
+	job       *processTree
 	client    *Client
 	stopCh    chan struct{}
 	doneCh    chan struct{}
@@ -122,11 +123,12 @@ func EnsureRunning(ctx context.Context, cfg config.Config, client *Client) (*Sup
 	}
 
 	sup := &Supervisor{client: client, managed: true}
-	cmd, spawn, waitCh, err := startManagedEngine(ctx, cfg, client)
+	cmd, job, spawn, waitCh, err := startManagedEngine(ctx, cfg, client)
 	if err != nil {
 		return nil, err
 	}
 	sup.cmd = cmd
+	sup.job = job
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	sup.stopCh = stopCh
@@ -230,9 +232,11 @@ func (s *Supervisor) StartOrRestart(ctx context.Context, cfg config.Config) erro
 		return errors.New("engine supervisor already stopped")
 	}
 	cmd := s.cmd
+	job := s.job
 	stopCh := s.stopCh
 	doneCh := s.doneCh
 	s.cmd = nil
+	s.job = nil
 	s.stopCh = nil
 	s.doneCh = nil
 	s.mu.Unlock()
@@ -240,8 +244,8 @@ func (s *Supervisor) StartOrRestart(ctx context.Context, cfg config.Config) erro
 	if stopCh != nil {
 		close(stopCh)
 	}
-	if cmd != nil && cmd.Process != nil {
-		killEngineProcess(cmd)
+	if (cmd != nil && cmd.Process != nil) || job != nil {
+		killEngineProcess(cmd, job)
 	}
 	if doneCh != nil {
 		select {
@@ -254,7 +258,7 @@ func (s *Supervisor) StartOrRestart(ctx context.Context, cfg config.Config) erro
 		waitForPortRelease(ctx, u.Host, 2500*time.Millisecond)
 	}
 
-	newCmd, spawn, waitCh, err := startManagedEngine(ctx, cfg, s.client)
+	newCmd, newJob, spawn, waitCh, err := startManagedEngine(ctx, cfg, s.client)
 	if err != nil {
 		return err
 	}
@@ -262,12 +266,13 @@ func (s *Supervisor) StartOrRestart(ctx context.Context, cfg config.Config) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
-		killEngineProcess(newCmd)
+		killEngineProcess(newCmd, newJob)
 		return errors.New("engine supervisor stopped during restart")
 	}
 	s.managed = true
 	s.deferred = false
 	s.cmd = newCmd
+	s.job = newJob
 	stopCh = make(chan struct{})
 	doneCh = make(chan struct{})
 	s.stopCh = stopCh
@@ -276,18 +281,18 @@ func (s *Supervisor) StartOrRestart(ctx context.Context, cfg config.Config) erro
 	return nil
 }
 
-func startManagedEngine(ctx context.Context, cfg config.Config, client *Client) (*exec.Cmd, func() (*exec.Cmd, <-chan error, error), <-chan error, error) {
+func startManagedEngine(ctx context.Context, cfg config.Config, client *Client) (*exec.Cmd, *processTree, func() (*exec.Cmd, *processTree, <-chan error, error), <-chan error, error) {
 	devSpec, err := config.ValidateDevice(cfg.Device)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	u, err := url.Parse(cfg.EngineURL)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("invalid engine URL %q: %w", cfg.EngineURL, err)
+		return nil, nil, nil, nil, fmt.Errorf("invalid engine URL %q: %w", cfg.EngineURL, err)
 	}
 	host, port, err := net.SplitHostPort(u.Host)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("engine URL %q must specify host:port: %w", cfg.EngineURL, err)
+		return nil, nil, nil, nil, fmt.Errorf("engine URL %q must specify host:port: %w", cfg.EngineURL, err)
 	}
 	if host == "" {
 		host = "127.0.0.1"
@@ -295,54 +300,69 @@ func startManagedEngine(ctx context.Context, cfg config.Config, client *Client) 
 
 	absEngineDir, err := filepath.Abs(cfg.EngineDir)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	spawn := func() (*exec.Cmd, <-chan error, error) {
+	spawn := func() (*exec.Cmd, *processTree, <-chan error, error) {
 		cmd, bErr := buildEngineCmd(cfg, absEngineDir, host, port)
 		if bErr != nil {
-			return nil, nil, bErr
+			return nil, nil, nil, bErr
 		}
 		cmd.Dir = absEngineDir
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		cmd.Env = withEngineEnv(os.Environ(), cfg, devSpec)
 		HideCommandWindow(cmd)
+		job, jErr := newProcessTree()
+		if jErr != nil {
+			log.Printf("[prismtd] warning: create engine job object: %v", jErr)
+		}
 		if sErr := cmd.Start(); sErr != nil {
-			return nil, nil, sErr
+			if job != nil {
+				job.Close()
+			}
+			return nil, nil, nil, sErr
+		}
+		if job != nil {
+			if aErr := job.Assign(cmd.Process); aErr != nil {
+				log.Printf("[prismtd] warning: assign engine pid=%d to job object: %v", cmd.Process.Pid, aErr)
+				job.Close()
+				job = nil
+			}
 		}
 		waitCh := make(chan error, 1)
 		go func() {
 			waitCh <- cmd.Wait()
 		}()
-		return cmd, waitCh, nil
+		return cmd, job, waitCh, nil
 	}
 
-	cmd, waitCh, err := spawn()
+	cmd, job, waitCh, err := spawn()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("spawn prism-t-engine: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("spawn prism-t-engine: %w", err)
 	}
 
 	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
-			killEngineProcess(cmd)
-			return nil, nil, nil, ctx.Err()
+			killEngineProcess(cmd, job)
+			return nil, nil, nil, nil, ctx.Err()
 		case exitErr := <-waitCh:
-			return nil, nil, nil, fmt.Errorf("prism-t-engine exited prematurely: %w", exitErr)
+			killEngineProcess(nil, job)
+			return nil, nil, nil, nil, fmt.Errorf("prism-t-engine exited prematurely: %w", exitErr)
 		default:
 		}
 		cCtx, cCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		_, okErr := client.Health(cCtx)
 		cCancel()
 		if okErr == nil {
-			return cmd, spawn, waitCh, nil
+			return cmd, job, spawn, waitCh, nil
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	killEngineProcess(cmd)
-	return nil, nil, nil, fmt.Errorf("timed out waiting for prism-t-engine health at %s", cfg.EngineURL)
+	killEngineProcess(cmd, job)
+	return nil, nil, nil, nil, fmt.Errorf("timed out waiting for prism-t-engine health at %s", cfg.EngineURL)
 }
 
 func withEngineEnv(base []string, cfg config.Config, devSpec string) []string {
@@ -397,7 +417,7 @@ func waitForPortRelease(ctx context.Context, addr string, timeout time.Duration)
 	}
 }
 
-func (s *Supervisor) watchLoop(spawn func() (*exec.Cmd, <-chan error, error), initialWait <-chan error, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+func (s *Supervisor) watchLoop(spawn func() (*exec.Cmd, *processTree, <-chan error, error), initialWait <-chan error, stopCh <-chan struct{}, doneCh chan<- struct{}) {
 	defer close(doneCh)
 	waitCh := initialWait
 	for {
@@ -411,11 +431,15 @@ func (s *Supervisor) watchLoop(spawn func() (*exec.Cmd, <-chan error, error), in
 			default:
 			}
 			s.mu.Lock()
+			oldJob := s.job
+			s.job = nil
 			if s.stopped || s.stopCh != stopCh {
 				s.mu.Unlock()
+				killEngineProcess(nil, oldJob)
 				return
 			}
 			s.mu.Unlock()
+			killEngineProcess(nil, oldJob)
 			log.Printf("[prismtd] prism-t-engine exited (%v); restarting...", err)
 			backoff := time.Second
 			for {
@@ -424,15 +448,16 @@ func (s *Supervisor) watchLoop(spawn func() (*exec.Cmd, <-chan error, error), in
 					return
 				case <-time.After(backoff):
 				}
-				newCmd, newWait, sErr := spawn()
+				newCmd, newJob, newWait, sErr := spawn()
 				if sErr == nil {
 					s.mu.Lock()
 					if s.stopped || s.stopCh != stopCh {
 						s.mu.Unlock()
-						killEngineProcess(newCmd)
+						killEngineProcess(newCmd, newJob)
 						return
 					}
 					s.cmd = newCmd
+					s.job = newJob
 					s.mu.Unlock()
 					waitCh = newWait
 					break
@@ -457,15 +482,18 @@ func (s *Supervisor) Stop() {
 	}
 	s.stopped = true
 	cmd := s.cmd
+	job := s.job
 	stopCh := s.stopCh
 	doneCh := s.doneCh
+	s.cmd = nil
+	s.job = nil
 	s.mu.Unlock()
 
 	if stopCh != nil {
 		close(stopCh)
 	}
-	if cmd != nil && cmd.Process != nil {
-		killEngineProcess(cmd)
+	if (cmd != nil && cmd.Process != nil) || job != nil {
+		killEngineProcess(cmd, job)
 	}
 	if doneCh != nil {
 		select {
@@ -475,12 +503,21 @@ func (s *Supervisor) Stop() {
 	}
 }
 
-func killEngineProcess(cmd *exec.Cmd) {
+func killEngineProcess(cmd *exec.Cmd, job *processTree) {
+	killedByJob := false
+	if job != nil {
+		killedByJob = job.Close()
+	}
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
 	if runtime.GOOS == "windows" {
-		// Windows venv python is a launcher; terminate its interpreter child too.
-		killCmd := exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F")
-		HideCommandWindow(killCmd)
-		_ = killCmd.Run()
+		if !killedByJob {
+			// Fallback if Windows Job Object attachment was unavailable.
+			killCmd := exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F")
+			HideCommandWindow(killCmd)
+			_ = killCmd.Run()
+		}
 		return
 	}
 	_ = cmd.Process.Kill()

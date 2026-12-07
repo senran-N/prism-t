@@ -39,6 +39,7 @@ type Config struct {
 	LLMBatchSize           int
 	LLMSourceLineBatchSize int
 	MaxConcurrency         int
+	LLMMaxConcurrency      int
 }
 
 // ResolveDefaultDirs determines default data and engine directories for either
@@ -186,6 +187,7 @@ func Default() Config {
 		LLMBatchSize:           envInt("PRISM_T_LLM_BATCH_SIZE", 32),
 		LLMSourceLineBatchSize: envInt("PRISM_T_SOURCE_LINES_PER_REQUEST", 24),
 		MaxConcurrency:         envInt("PRISM_T_CONCURRENCY", 1),
+		LLMMaxConcurrency:      envInt("PRISM_T_LLM_MAX_CONCURRENCY", envInt("PRISM_LLM_MAX_CONCURRENCY", 8)),
 	}
 }
 

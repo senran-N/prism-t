@@ -1827,10 +1827,6 @@ func (b *OpenAICompatibleBackend) LocalizeScript(
 		}
 	}
 
-	wirePageScript := make([]wireScriptNode, len(input.PageScript))
-	for i, sn := range input.PageScript {
-		wirePageScript[i] = toWire(sn, i+1)
-	}
 	wireNodes := make([]wireScriptNode, len(input.Nodes))
 	badges := make([]int, len(input.Nodes))
 	idByBadge := make(map[int]string, len(input.Nodes))
@@ -1841,6 +1837,29 @@ func (b *OpenAICompatibleBackend) LocalizeScript(
 		badges[i] = wn.Badge
 		idByBadge[wn.Badge] = n.ID
 		hasRubies = hasRubies || len(n.RubyPairs) > 0
+	}
+
+	var wirePageScript []wireScriptNode
+	if len(input.PageScript) > 0 {
+		sameFullScript := !input.RepairMode && len(input.PageScript) == len(wireNodes)
+		if sameFullScript {
+			for i, sn := range input.PageScript {
+				badge := sn.Index
+				if badge <= 0 {
+					badge = i + 1
+				}
+				if badge != wireNodes[i].Badge {
+					sameFullScript = false
+					break
+				}
+			}
+		}
+		if !sameFullScript {
+			wirePageScript = make([]wireScriptNode, len(input.PageScript))
+			for i, sn := range input.PageScript {
+				wirePageScript[i] = toWire(sn, i+1)
+			}
+		}
 	}
 
 	wirePayload := struct {
@@ -1958,7 +1977,7 @@ func (b *OpenAICompatibleBackend) LocalizeScript(
 			userContent = []map[string]any{
 				{"type": "text", "text": string(payloadJSON)},
 				{"type": "text", "text": "Full original page with numbered callouts #1..#N matching nodes[].badge in exact reading order:"},
-				{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(overviewJPEG), "detail": "high"}},
+				{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(overviewJPEG), "detail": "low"}},
 			}
 		}
 	}

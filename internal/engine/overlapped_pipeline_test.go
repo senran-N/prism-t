@@ -56,15 +56,6 @@ func (*overlappedBackend) OrderSourceLines(_ context.Context, request narrative.
 }
 
 func (b *overlappedBackend) PerceivePage(_ context.Context, _ string, nodes []narrative.NodeTranslationRequest) (narrative.PagePerception, error) {
-	if b.onTranslateStart != nil {
-		b.onTranslateStart()
-	}
-	if b.waitForRestore != nil {
-		select {
-		case <-b.waitForRestore:
-		case <-time.After(3 * time.Second):
-		}
-	}
 	out := make([]narrative.PerceivedNode, len(nodes))
 	order := make([]string, len(nodes))
 	for i, n := range nodes {
@@ -82,7 +73,16 @@ func (*overlappedBackend) PlanChapter(_ context.Context, _ string, _ narrative.C
 	return narrative.ChapterPlan{}, nil
 }
 
-func (*overlappedBackend) LocalizeScript(_ context.Context, _ string, input narrative.ScriptLocalizationInput) ([]narrative.ScriptTurnResult, error) {
+func (b *overlappedBackend) LocalizeScript(_ context.Context, _ string, input narrative.ScriptLocalizationInput) ([]narrative.ScriptTurnResult, error) {
+	if b.onTranslateStart != nil {
+		b.onTranslateStart()
+	}
+	if b.waitForRestore != nil {
+		select {
+		case <-b.waitForRestore:
+		case <-time.After(3 * time.Second):
+		}
+	}
 	out := make([]narrative.ScriptTurnResult, len(input.Nodes))
 	for i, n := range input.Nodes {
 		out[i] = narrative.ScriptTurnResult{
@@ -522,12 +522,28 @@ func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
 			restoreReqs = append(restoreReqs, req)
 			mu.Unlock()
 			z0 := contaminatedB64
-			if len(req.ExcludeNodeIDs) == 1 && req.ExcludeNodeIDs[0] == "node_002" {
+			nodes := []dom.TextNode{
+				{
+					ID:      "node_001",
+					Track:   "primary",
+					BBox:    []int{10, 10, 40, 40},
+					Patches: dom.PatchLayers{ROI: []int{10, 10, 40, 40}, CleanZ0PNGB64: z0},
+				},
+			}
+			excludedNode2 := len(req.ExcludeNodeIDs) == 1 && req.ExcludeNodeIDs[0] == "node_002"
+			if excludedNode2 {
 				if failExclusion.Load() {
 					http.Error(w, "restoration failed", http.StatusInternalServerError)
 					return
 				}
-				z0 = cleanB64
+				nodes[0].Patches.CleanZ0PNGB64 = cleanB64
+			} else {
+				nodes = append(nodes, dom.TextNode{
+					ID:      "node_002",
+					Track:   "aside",
+					BBox:    []int{42, 12, 24, 24},
+					Patches: dom.PatchLayers{ROI: []int{42, 12, 24, 24}, CleanZ0PNGB64: contaminatedB64},
+				})
 			}
 			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
 				CleanPreviewPNGB64: rawB64,
@@ -536,20 +552,7 @@ func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
 					Width:         120,
 					Height:        120,
 					FormatProfile: "manga_rtl",
-					Nodes: []dom.TextNode{
-						{
-							ID:      "node_001",
-							Track:   "primary",
-							BBox:    []int{10, 10, 40, 40},
-							Patches: dom.PatchLayers{ROI: []int{10, 10, 40, 40}, CleanZ0PNGB64: z0},
-						},
-						{
-							ID:      "node_002",
-							Track:   "aside",
-							BBox:    []int{42, 12, 24, 24},
-							Patches: dom.PatchLayers{ROI: []int{42, 12, 24, 24}, CleanZ0PNGB64: contaminatedB64},
-						},
-					},
+					Nodes:         nodes,
 				},
 			})
 		case "/v1/render":
@@ -581,14 +584,11 @@ func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TranslatePages failed: %v", err)
 	}
-	if len(restoreReqs) != 2 {
-		t.Fatalf("expected 2 RestorePage calls (initial + decontaminated), got %d", len(restoreReqs))
+	if len(restoreReqs) != 1 {
+		t.Fatalf("expected single-pass RestorePage with Stage-1 exclusions, got %d calls", len(restoreReqs))
 	}
-	if len(restoreReqs[0].ExcludeNodeIDs) != 0 {
-		t.Fatalf("expected initial restore ExcludeNodeIDs empty, got %v", restoreReqs[0].ExcludeNodeIDs)
-	}
-	if !reflect.DeepEqual(restoreReqs[1].ExcludeNodeIDs, []string{"node_002"}) {
-		t.Fatalf("expected second restore ExcludeNodeIDs=[node_002], got %v", restoreReqs[1].ExcludeNodeIDs)
+	if !reflect.DeepEqual(restoreReqs[0].ExcludeNodeIDs, []string{"node_002"}) {
+		t.Fatalf("expected initial single-pass restore ExcludeNodeIDs=[node_002], got %v", restoreReqs[0].ExcludeNodeIDs)
 	}
 	if renderSeenZ0 != cleanB64 {
 		t.Fatalf("expected /v1/render to receive decontaminated clean Z0")
@@ -600,8 +600,37 @@ func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
 	_, _, err = orch.TranslatePages(context.Background(), []archive.InputPage{
 		{Filename: "001.png", PNGBytes: rawPNG, Width: 120, Height: 120},
 	}, TranslateBatchOptions{WorkTitle: "Decontam Failure", ChapterTitle: "Ch1"})
-	if err == nil || !strings.Contains(err.Error(), "excluding rejected regions") || renderCalls.Load() != 1 {
-		t.Fatalf("failed re-restoration reached render: calls=%d err=%v", renderCalls.Load(), err)
+	if err == nil || renderCalls.Load() != 1 {
+		t.Fatalf("failed excluded restoration reached render: calls=%d err=%v", renderCalls.Load(), err)
+	}
+
+	// Also verify finishRestoration still re-runs RestorePage when a node is rejected AFTER
+	// restoration (e.g., unchanged surface text or streaming/retranslate fallback).
+	failExclusion.Store(false)
+	restoredBoth := dom.PageDOM{
+		SchemaVersion: 1, Width: 120, Height: 120, FormatProfile: "manga_rtl",
+		Nodes: []dom.TextNode{
+			{ID: "node_001", Track: "primary", BBox: []int{10, 10, 40, 40}, Patches: dom.PatchLayers{ROI: []int{10, 10, 40, 40}, CleanZ0PNGB64: contaminatedB64}},
+			{ID: "node_002", Track: "aside", BBox: []int{42, 12, 24, 24}, Patches: dom.PatchLayers{ROI: []int{42, 12, 24, 24}, CleanZ0PNGB64: contaminatedB64}},
+		},
+	}
+	translatedPostReject := dom.PageDOM{
+		SchemaVersion: 1, Width: 120, Height: 120, FormatProfile: "manga_rtl",
+		Nodes:           []dom.TextNode{{ID: "node_001", Track: "primary", BBox: []int{10, 10, 40, 40}, TargetText: "译文"}},
+		RejectedRegions: []dom.RejectedRegion{{ID: "node_002", BBox: []int{42, 12, 24, 24}, Reason: "unchanged_surface_text"}},
+	}
+	unit := archive.VirtualUnit{Name: "001.png", PNGBytes: rawPNG}
+	finished, fErr := orch.finishRestoration(context.Background(), unit, nil, TranslateBatchOptions{FormatProfile: "manga_rtl", TargetLang: "zh-CN"}, "tok-decontam", false, restoredBoth, translatedPostReject)
+	if fErr != nil {
+		t.Fatalf("finishRestoration post-restore decontamination failed: %v", fErr)
+	}
+	if len(finished.Nodes) != 1 || finished.Nodes[0].Patches.CleanZ0PNGB64 != cleanB64 {
+		t.Fatalf("expected finishRestoration to decontaminate overlapping post-restore rejection, got %+v", finished.Nodes)
+	}
+	failExclusion.Store(true)
+	_, fErr = orch.finishRestoration(context.Background(), unit, nil, TranslateBatchOptions{FormatProfile: "manga_rtl", TargetLang: "zh-CN"}, "tok-decontam", false, restoredBoth, translatedPostReject)
+	if fErr == nil || !strings.Contains(fErr.Error(), "excluding rejected regions") {
+		t.Fatalf("expected finishRestoration exclusion failure to propagate, got %v", fErr)
 	}
 }
 

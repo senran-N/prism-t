@@ -638,3 +638,144 @@ func TestEventsSSEAndCompositeRawFallback(t *testing.T) {
 		t.Fatalf("SSE stream did not push per-unit progress update, last=%s", latestPayload)
 	}
 }
+
+func TestReviewPageEndpointSkipsEngineRenderAndClearsNeedsReview(t *testing.T) {
+	var renderCalls atomic.Int32
+	engSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/render" {
+			renderCalls.Add(1)
+		}
+		http.Error(w, "engine must not be called for /review", http.StatusInternalServerError)
+	}))
+	defer engSrv.Close()
+
+	cfg := config.Default()
+	cfg.EngineURL = engSrv.URL
+	cfg.AdminToken = "review-secret-token"
+	cfg.DBPath = filepath.Join(t.TempDir(), "review_test.db")
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	samplePNG := makeSmallPNG(64, 64)
+	compPNG := makeSmallPNG(64, 64)
+	w, err := st.EnsureWork(context.Background(), "ReviewWork", "ja", "zh-CN", "manga_rtl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialDOM := dom.PageDOM{
+		SchemaVersion: 1,
+		Width:         64,
+		Height:        64,
+		FormatProfile: "manga_rtl",
+		TargetLang:    "zh-CN",
+		Nodes: []dom.TextNode{
+			{
+				ID:          "node_001",
+				SourceText:  "本当に？",
+				TargetText:  "真的吗？",
+				Uncertainty: dom.UncertaintySpec{NeedsReview: true, Score: 0.8, Reasons: []string{"budget_overflow"}},
+			},
+			{
+				ID:          "node_002",
+				SourceText:  "はい",
+				TargetText:  "是的",
+				Uncertainty: dom.UncertaintySpec{NeedsReview: true, Score: 0.7, Reasons: []string{"low_confidence"}},
+			},
+		},
+		Metrics: dom.PageMetrics{TotalNodes: 2, NeedsReviewNodes: 2, BitExactUnmaskedRatio: 1.0},
+	}
+	pageID, err := st.SavePage(context.Background(), w.ID, "Ch1", 0, "001.png", "hash-review", initialDOM, samplePNG, compPNG, "translated")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	engClient := engine.NewClient(cfg.EngineURL)
+	comp := narrative.NewCompilerWithBackend(cfg, testTranslationBackend{})
+	orch := engine.NewOrchestrator(cfg, st, engClient, comp)
+	srv := New(cfg, st, engClient, orch, comp)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unauthorized POST returns 401.
+	unauthResp, err := http.Post(ts.URL+"/api/v1/pages/1/review", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthorized, got %d", unauthResp.StatusCode)
+	}
+
+	// 2. Invalid page ID returns 400.
+	badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pages/invalid/review", nil)
+	badReq.Header.Set("X-Prism-Token", cfg.AdminToken)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid page id, got %d", badResp.StatusCode)
+	}
+
+	// 3. Unknown page ID returns 404.
+	missingReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pages/99999/review", nil)
+	missingReq.Header.Set("X-Prism-Token", cfg.AdminToken)
+	missingResp, err := http.DefaultClient.Do(missingReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingResp.Body.Close()
+	if missingResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing page, got %d", missingResp.StatusCode)
+	}
+
+	// 4. Valid POST /api/v1/pages/{id}/review succeeds without calling engine /v1/render.
+	revReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pages/1/review", nil)
+	revReq.Header.Set("X-Prism-Token", cfg.AdminToken)
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Summary store.PageSummary `json:"summary"`
+		DOM     dom.PageDOM       `json:"dom"`
+	}
+	if err := json.NewDecoder(revResp.Body).Decode(&payload); err != nil {
+		revResp.Body.Close()
+		t.Fatalf("decode review response: %v", err)
+	}
+	revResp.Body.Close()
+
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", revResp.StatusCode)
+	}
+	if renderCalls.Load() != 0 {
+		t.Fatalf("expected 0 engine /v1/render calls during /review, got %d", renderCalls.Load())
+	}
+	if payload.Summary.Status != "reviewed" || payload.Summary.NeedsReview {
+		t.Fatalf("expected summary status=reviewed and needs_review=false, got %+v", payload.Summary)
+	}
+	if payload.DOM.Metrics.NeedsReviewNodes != 0 {
+		t.Fatalf("expected Metrics.NeedsReviewNodes=0, got %d", payload.DOM.Metrics.NeedsReviewNodes)
+	}
+	for _, n := range payload.DOM.Nodes {
+		if n.Uncertainty.NeedsReview {
+			t.Fatalf("expected node %q NeedsReview=false, got true", n.ID)
+		}
+	}
+
+	// Verify SQLite persistence and untouched CompositePNG.
+	stored, err := st.GetPage(context.Background(), pageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Summary.Status != "reviewed" || stored.Summary.NeedsReview || !bytes.Equal(stored.CompositePNG, compPNG) {
+		t.Fatalf("stored page mismatch after review: status=%q needs_review=%v compLen=%d",
+			stored.Summary.Status, stored.Summary.NeedsReview, len(stored.CompositePNG))
+	}
+}

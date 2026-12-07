@@ -22,8 +22,8 @@ import (
 const (
 	sceneOverviewMaxDim         = 1440
 	sceneOverviewJPEGQuality    = 85
-	stage3OverviewMaxDim        = 1024
-	stage3OverviewJPEGQuality   = 80
+	stage3OverviewMaxDim        = 768
+	stage3OverviewJPEGQuality   = 75
 	nodeCropSheetJPEGQuality    = 90
 	nodeCropContextPaddingPx    = 4
 	nodeCropSheetCellGapPx      = 6

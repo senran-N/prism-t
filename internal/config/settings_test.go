@@ -23,6 +23,7 @@ func TestSaveAndLoadSettingsFileRoundTrip(t *testing.T) {
 	in := RuntimeSettings{
 		Device:             "cuda",
 		MaxConcurrency:     2,
+		LLMMaxConcurrency:  12,
 		TargetLang:         "en",
 		LLMBaseURL:         "https://example.invalid/v1/",
 		LLMAPIKey:          "sk-test-secret-1234",
@@ -32,6 +33,7 @@ func TestSaveAndLoadSettingsFileRoundTrip(t *testing.T) {
 		LLMVision:          true,
 		LLMSourcePrepass:   true,
 		LLMVisionAudit:     false,
+		PreserveArtText:    true,
 		LLMBatchSize:       16,
 	}
 	if err := SaveSettingsFile(path, in); err != nil {
@@ -45,8 +47,12 @@ func TestSaveAndLoadSettingsFileRoundTrip(t *testing.T) {
 	if err := ApplyRuntimeSettings(&defCfg, loaded); err != nil {
 		t.Fatalf("apply settings: %v", err)
 	}
-	if defCfg.Device != "cuda" || defCfg.MaxConcurrency != 2 || defCfg.TargetLang != "en" {
+	if defCfg.Device != "cuda" || defCfg.MaxConcurrency != 2 || defCfg.LLMMaxConcurrency != 12 || defCfg.TargetLang != "en" || !defCfg.PreserveArtText {
 		t.Fatalf("unexpected basic runtime fields: %+v", defCfg)
+	}
+	roundTripped := SettingsFromConfig(defCfg)
+	if roundTripped.LLMMaxConcurrency != 12 || !roundTripped.PreserveArtText {
+		t.Fatalf("SettingsFromConfig dropped fields: %+v", roundTripped)
 	}
 	if defCfg.LLMBaseURL != "https://example.invalid/v1" || defCfg.LLMAPIKey != "sk-test-secret-1234" {
 		t.Fatalf("unexpected LLM credentials: url=%q key=%q", defCfg.LLMBaseURL, defCfg.LLMAPIKey)
@@ -115,5 +121,67 @@ func TestDiscoverAndResolvePiModelPresets(t *testing.T) {
 	}
 	if MaskSecret(key) != "****9999" || MaskSecret("") != "" || MaskSecret("abc") != "****" {
 		t.Fatalf("unexpected MaskSecret output")
+	}
+}
+
+func TestLLMMaxConcurrencyClampingAndLegacySettingsUpgrade(t *testing.T) {
+	// 1. Legacy settings.json without llm_max_concurrency or preserve_art_text defaults cleanly to 8 / false
+	path := filepath.Join(t.TempDir(), "legacy-settings.json")
+	legacyJSON := `{
+  "device": "auto",
+  "max_concurrency": 3,
+  "target_lang": "zh-CN",
+  "llm_model": "gpt-4.1-mini",
+  "llm_timeout_seconds": 180,
+  "llm_batch_size": 24
+}`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, exists, err := LoadSettingsFile(path)
+	if err != nil || !exists {
+		t.Fatalf("load legacy settings failed: exists=%v err=%v", exists, err)
+	}
+	if loaded.LLMMaxConcurrency != 8 {
+		t.Fatalf("expected legacy upgrade LLMMaxConcurrency=8, got %d", loaded.LLMMaxConcurrency)
+	}
+	if loaded.PreserveArtText {
+		t.Fatalf("expected legacy PreserveArtText=false, got true")
+	}
+
+	// 2. Clamping [1, 16] and zero fallback to default 8
+	cfg := Default()
+	cfg.LLMMaxConcurrency = 0
+	rs := SettingsFromConfig(cfg)
+	if rs.LLMMaxConcurrency != 8 {
+		t.Fatalf("expected SettingsFromConfig default 8, got %d", rs.LLMMaxConcurrency)
+	}
+
+	rs.LLMMaxConcurrency = 99
+	rs.PreserveArtText = true
+	if err := ApplyRuntimeSettings(&cfg, rs); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMMaxConcurrency != 16 || !cfg.PreserveArtText {
+		t.Fatalf("expected clamped LLMMaxConcurrency=16 and PreserveArtText=true, got %d / %v", cfg.LLMMaxConcurrency, cfg.PreserveArtText)
+	}
+
+	rs.LLMMaxConcurrency = 1
+	rs.PreserveArtText = false
+	if err := ApplyRuntimeSettings(&cfg, rs); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMMaxConcurrency != 1 || cfg.PreserveArtText {
+		t.Fatalf("expected LLMMaxConcurrency=1 and PreserveArtText=false, got %d / %v", cfg.LLMMaxConcurrency, cfg.PreserveArtText)
+	}
+
+	// 3. Env var parsing in Default()
+	t.Setenv("PRISM_LLM_MAX_CONCURRENCY", "11")
+	if got := Default().LLMMaxConcurrency; got != 11 {
+		t.Fatalf("expected PRISM_LLM_MAX_CONCURRENCY=11, got %d", got)
+	}
+	t.Setenv("PRISM_T_LLM_MAX_CONCURRENCY", "6")
+	if got := Default().LLMMaxConcurrency; got != 6 {
+		t.Fatalf("expected PRISM_T_LLM_MAX_CONCURRENCY=6 to take precedence, got %d", got)
 	}
 }

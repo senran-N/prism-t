@@ -1,8 +1,11 @@
 package narrative
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -354,5 +357,120 @@ func TestStage3DuplicateTargetAcrossDistinctSourcesTriggersTargetedRepair(t *tes
 	}
 	if page.Nodes[0].TargetText != "国王的亲笔签名照！" || page.Nodes[1].TargetText != "第二名是A级和B级的宝物！" {
 		t.Fatalf("duplicate-target repair did not restore distinct translations: %+v", page.Nodes)
+	}
+}
+
+func TestStage3WireOmitsDuplicatePageScriptAndUsesLowDetail768Overview(t *testing.T) {
+	var seenPayloads []string
+	var seenImageDetail string
+	var seenOverviewMaxDim int
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Format struct {
+				Schema struct{ Name string } `json:"json_schema"`
+			} `json:"response_format"`
+			Messages []struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Format.Schema.Name != "comic_page_script_localization" {
+			t.Errorf("unexpected schema %q", req.Format.Schema.Name)
+			return
+		}
+		var parts []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			ImageURL *struct {
+				URL    string `json:"url"`
+				Detail string `json:"detail"`
+			} `json:"image_url"`
+		}
+		if json.Unmarshal(req.Messages[1].Content, &parts) == nil && len(parts) > 0 {
+			seenPayloads = append(seenPayloads, parts[0].Text)
+			for _, part := range parts {
+				if part.Type == "image_url" && part.ImageURL != nil {
+					seenImageDetail = part.ImageURL.Detail
+					const prefix = "data:image/jpeg;base64,"
+					if raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(part.ImageURL.URL, prefix)); err == nil {
+						if img, err := jpeg.Decode(bytes.NewReader(raw)); err == nil {
+							b := img.Bounds()
+							seenOverviewMaxDim = max(b.Dx(), b.Dy())
+						}
+					}
+				}
+			}
+		} else {
+			var plain string
+			_ = json.Unmarshal(req.Messages[1].Content, &plain)
+			seenPayloads = append(seenPayloads, plain)
+		}
+		var payload struct {
+			Nodes []struct {
+				Badge int `json:"badge"`
+			} `json:"nodes"`
+		}
+		_ = json.Unmarshal([]byte(seenPayloads[len(seenPayloads)-1]), &payload)
+		if len(payload.Nodes) == 2 {
+			writeChatStream(w, `{"turns":[
+				{"badge":1,"intent":"问候","target_segments":["你好"],"rubies":[]},
+				{"badge":2,"intent":"应答","target_segments":["再见"],"rubies":[]}
+			]}`)
+			return
+		}
+		writeChatStream(w, `{"turns":[
+			{"badge":2,"intent":"修正","target_segments":["再见！"],"rubies":[]}
+		]}`)
+	}))
+	defer server.Close()
+
+	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
+	allNodes := []ScriptNodeInput{
+		{Index: 1, ID: "n1", Role: "dialogue", SourceText: "こんにちは"},
+		{Index: 2, ID: "n2", Role: "dialogue", SourceText: "さようなら"},
+	}
+	callouts := []NodeTranslationRequest{
+		{ID: "n1", BBox: []int{20, 20, 120, 120}},
+		{ID: "n2", BBox: []int{200, 20, 120, 120}},
+	}
+	ctx := context.WithValue(context.Background(), pageImageKey{}, makeBlankVisionTestPNG(1520, 1152))
+	ctx = context.WithValue(ctx, stage3CalloutsKey{}, callouts)
+
+	// Full-page pass: nodes == page_script -> omit page_script, attach 768px low-detail overview.
+	if _, err := backend.LocalizeScript(ctx, "zh-CN", ScriptLocalizationInput{
+		TargetLanguage: "zh-CN",
+		PageScript:     allNodes,
+		Nodes:          allNodes,
+	}); err != nil {
+		t.Fatalf("full-page LocalizeScript: %v", err)
+	}
+	// Subset repair pass: nodes is a subset -> keep page_script for full-page context.
+	if _, err := backend.LocalizeScript(ctx, "zh-CN", ScriptLocalizationInput{
+		TargetLanguage: "zh-CN",
+		PageScript:     allNodes,
+		Nodes:          allNodes[1:],
+		RepairMode:     true,
+	}); err != nil {
+		t.Fatalf("repair LocalizeScript: %v", err)
+	}
+
+	if len(seenPayloads) != 2 {
+		t.Fatalf("expected 2 payloads, got %d", len(seenPayloads))
+	}
+	if strings.Contains(seenPayloads[0], `"page_script"`) {
+		t.Fatalf("full-page Stage-3 payload duplicated page_script alongside identical nodes: %s", seenPayloads[0])
+	}
+	if !strings.Contains(seenPayloads[1], `"page_script"`) {
+		t.Fatalf("subset repair Stage-3 payload omitted page_script context: %s", seenPayloads[1])
+	}
+	if seenImageDetail != "low" {
+		t.Fatalf("expected Stage-3 overview image detail=low, got %q", seenImageDetail)
+	}
+	if seenOverviewMaxDim != 768 {
+		t.Fatalf("expected Stage-3 overview max dim 768 for 1520x1152 page, got %d", seenOverviewMaxDim)
 	}
 }

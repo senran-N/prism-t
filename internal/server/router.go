@@ -120,6 +120,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/pages/{id}/translate", s.requireAuth(s.handleRetranslatePage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/translate-box", s.requireAuth(s.handleTranslateSingleBox))
 	mux.HandleFunc("POST /api/v1/pages/{id}/rerender", s.requireAuth(s.handleRerenderPage))
+	mux.HandleFunc("POST /api/v1/pages/{id}/review", s.requireAuth(s.handleReviewPage))
 	mux.HandleFunc("DELETE /api/v1/pages/{id}", s.requireAuth(s.handleDeletePage))
 	mux.HandleFunc("PATCH /api/v1/works/{id}", s.requireAuth(s.handleRenameWork))
 	mux.HandleFunc("DELETE /api/v1/works/{id}", s.requireAuth(s.handleDeleteWork))
@@ -159,6 +160,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"engine":               engHealth,
 		"device":               cfg.Device,
 		"max_concurrency":      cfg.MaxConcurrency,
+		"llm_max_concurrency":  cfg.LLMMaxConcurrency,
 		"llm_configured":       llmReady,
 		"llm_model":            llmModel,
 		"llm_vision":           compCfg.LLMVision,
@@ -943,6 +945,27 @@ func (s *Server) handleRerenderPage(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.orch.RerenderStoredPage(r.Context(), id, req.DOM, req.TargetLang, req.MarkReviewed)
 	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": updated.Summary,
+		"dom":     updated.DOM,
+	})
+}
+
+func (s *Server) handleReviewPage(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid page id")
+		return
+	}
+	updated, err := s.orch.MarkPageReviewed(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "page not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}

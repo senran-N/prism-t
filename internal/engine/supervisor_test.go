@@ -26,17 +26,17 @@ func TestSupervisorWatchLoopRetriesWithoutDeadlock(t *testing.T) {
 	var attempts int32
 	recovered := make(chan struct{})
 
-	spawn := func() (*exec.Cmd, <-chan error, error) {
+	spawn := func() (*exec.Cmd, *processTree, <-chan error, error) {
 		n := atomic.AddInt32(&attempts, 1)
 		if n == 1 {
-			return nil, nil, errors.New("transient spawn failure")
+			return nil, nil, nil, errors.New("transient spawn failure")
 		}
 		select {
 		case <-recovered:
 		default:
 			close(recovered)
 		}
-		return nil, make(chan error, 1), nil
+		return nil, nil, make(chan error, 1), nil
 	}
 
 	go sup.watchLoop(spawn, initialWait, sup.stopCh, sup.doneCh)

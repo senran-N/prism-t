@@ -14,6 +14,7 @@ import (
 type RuntimeSettings struct {
 	Device             string `json:"device"`
 	MaxConcurrency     int    `json:"max_concurrency"`
+	LLMMaxConcurrency  int    `json:"llm_max_concurrency"`
 	TargetLang         string `json:"target_lang"`
 	ProxyURL           string `json:"proxy_url"`
 	LLMBaseURL         string `json:"llm_base_url"`
@@ -24,6 +25,7 @@ type RuntimeSettings struct {
 	LLMVision          bool   `json:"llm_vision"`
 	LLMSourcePrepass   bool   `json:"llm_source_prepass"`
 	LLMVisionAudit     bool   `json:"llm_vision_audit"`
+	PreserveArtText    bool   `json:"preserve_art_text"`
 	LLMBatchSize       int    `json:"llm_batch_size"`
 }
 
@@ -86,6 +88,12 @@ func SettingsFromConfig(cfg Config) RuntimeSettings {
 	if maxConc <= 0 {
 		maxConc = 1
 	}
+	llmMaxConc := cfg.LLMMaxConcurrency
+	if llmMaxConc <= 0 {
+		llmMaxConc = 8
+	} else if llmMaxConc > 16 {
+		llmMaxConc = 16
+	}
 	targetLang := strings.TrimSpace(cfg.TargetLang)
 	if targetLang == "" {
 		targetLang = "zh-CN"
@@ -97,6 +105,7 @@ func SettingsFromConfig(cfg Config) RuntimeSettings {
 	return RuntimeSettings{
 		Device:             dev,
 		MaxConcurrency:     maxConc,
+		LLMMaxConcurrency:  llmMaxConc,
 		TargetLang:         targetLang,
 		ProxyURL:           strings.TrimSpace(cfg.ProxyURL),
 		LLMBaseURL:         strings.TrimRight(strings.TrimSpace(cfg.LLMBaseURL), "/"),
@@ -107,6 +116,7 @@ func SettingsFromConfig(cfg Config) RuntimeSettings {
 		LLMVision:          cfg.LLMVision,
 		LLMSourcePrepass:   cfg.LLMSourcePrepass,
 		LLMVisionAudit:     cfg.LLMVisionAudit,
+		PreserveArtText:    cfg.PreserveArtText,
 		LLMBatchSize:       batchSize,
 	}
 }
@@ -123,6 +133,7 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 	}
 	cfg.Device = dev
 	cfg.MaxConcurrency = clampRange(rs.MaxConcurrency, 1, 8, cfg.MaxConcurrency, 1)
+	cfg.LLMMaxConcurrency = clampRange(rs.LLMMaxConcurrency, 1, 16, cfg.LLMMaxConcurrency, 8)
 	if lang := strings.TrimSpace(rs.TargetLang); lang != "" {
 		cfg.TargetLang = lang
 	}
@@ -138,6 +149,7 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 	cfg.LLMVision = rs.LLMVision
 	cfg.LLMSourcePrepass = rs.LLMSourcePrepass
 	cfg.LLMVisionAudit = rs.LLMVisionAudit
+	cfg.PreserveArtText = rs.PreserveArtText
 	cfg.LLMBatchSize = clampRange(rs.LLMBatchSize, 1, 64, cfg.LLMBatchSize, 32)
 	return nil
 }
@@ -154,6 +166,7 @@ func LoadSettingsFile(path string) (RuntimeSettings, bool, error) {
 	rs := RuntimeSettings{
 		Device:             "auto",
 		MaxConcurrency:     1,
+		LLMMaxConcurrency:  8,
 		TargetLang:         "zh-CN",
 		LLMModel:           "gpt-4o-mini",
 		LLMReasoningEffort: "none",
