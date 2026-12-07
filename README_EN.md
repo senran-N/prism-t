@@ -190,9 +190,13 @@ ctest --test-dir desktop/build --output-on-failure
 
 ## Community & Attribution
 
-### Community Acknowledgement
+### Community
 
-Special thanks to the **[LINUX DO](https://linux.do/)** community for open technical discussion, tooling inspiration, and practical feedback. Feel free to share feedback on [LINUX DO](https://linux.do/) or open an issue on [GitHub Issues](https://github.com/senran-N/prism-t/issues).
+This project participates in and recognizes the [LINUX DO](https://linux.do/) community.
+
+<a href="https://linux.do/">
+  <img src="https://ld.xh.do/ld-badge.svg" alt="Recognize LINUX DO Community" width="280" />
+</a>
 
 ### Models & Open-Source Components
 

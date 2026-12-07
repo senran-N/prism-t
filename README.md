@@ -224,7 +224,11 @@ ctest --test-dir desktop/build --output-on-failure
 
 ### 社区认可
 
-特别感谢 **[LINUX DO](https://linux.do/)** 社区（真诚、友善、团结、专业的技术交流社区）在工具链实践、开源分享与反馈讨论上的支持与启发。欢迎通过 [LINUX DO](https://linux.do/) 与 [GitHub Discussions / Issues](https://github.com/senran-N/prism-t/issues) 交流使用体验与改进建议。
+本项目积极参与并认可 [LINUX DO 社区](https://linux.do/)。
+
+<a href="https://linux.do/">
+  <img src="https://ld.xh.do/ld-badge.svg" alt="认可 LINUX DO 社区" width="280" />
+</a>
 
 ### 模型与基础组件致谢
 
