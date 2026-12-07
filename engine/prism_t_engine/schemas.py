@@ -71,6 +71,7 @@ class StyleSpec(BaseModel):
     ink_density_orig: float = 0.25
     hollow_mode: HollowMode = "solid"
     weight_scale: float = 1.0
+    font_weight: int = 0
     source_font_size_px: float = 0.0
 
 
@@ -178,6 +179,7 @@ class TextNode(BaseModel):
     source_text: str = ""
     ocr_text: str = ""
     recognition_pending: bool = False
+    keep_original: bool = False
     ruby_pairs: NonNullList[RubyPair] = Field(default_factory=list)
     target_text: str = ""
     target_segments: NonNullList[str] = Field(default_factory=list)

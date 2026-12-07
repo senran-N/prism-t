@@ -508,7 +508,10 @@ def separate_kanji_ruby_components(
 
 
 def estimate_source_font_scale(
-    base_mask: np.ndarray, vertical: bool, source_text: str = ""
+    base_mask: np.ndarray,
+    vertical: bool,
+    source_text: str = "",
+    expected_tracks: int = 0,
 ) -> float:
     """
     Estimate physical em-square font size (in pixels) of source text directly from binary glyph ink
@@ -558,20 +561,23 @@ def estimate_source_font_scale(
         med_span = float(np.median(spans))
         if vertical:
             if spans.size == 1:
-                row_has_ink = np.sum(ink, axis=1) > 0
-                r_pad = np.concatenate([[False], row_has_ink, [False]])
-                r_starts = np.nonzero(r_pad[1:] & ~r_pad[:-1])[0]
-                r_ends = np.nonzero(~r_pad[1:] & r_pad[:-1])[0]
-                gw_list: list[float] = []
-                for rs, re_row in zip(r_starts, r_ends):
-                    if re_row - rs >= 3:
-                        cols_r = np.nonzero(np.sum(ink[rs:re_row, :], axis=0) > 0)[0]
-                        if cols_r.size > 0:
-                            gw_list.append(float(cols_r.max() - cols_r.min() + 1))
-                if len(gw_list) >= 2:
-                    em_est = float(np.median(gw_list)) / 0.94
+                if expected_tracks >= 2:
+                    em_est = (med_span / float(expected_tracks)) / 0.90
                 else:
-                    em_est = med_span / 0.90
+                    row_has_ink = np.sum(ink, axis=1) > 0
+                    r_pad = np.concatenate([[False], row_has_ink, [False]])
+                    r_starts = np.nonzero(r_pad[1:] & ~r_pad[:-1])[0]
+                    r_ends = np.nonzero(~r_pad[1:] & r_pad[:-1])[0]
+                    gw_list: list[float] = []
+                    for rs, re_row in zip(r_starts, r_ends):
+                        if re_row - rs >= 3:
+                            cols_r = np.nonzero(np.sum(ink[rs:re_row, :], axis=0) > 0)[0]
+                            if cols_r.size > 0:
+                                gw_list.append(float(cols_r.max() - cols_r.min() + 1))
+                    if len(gw_list) >= 2:
+                        em_est = float(np.median(gw_list)) / 0.94
+                    else:
+                        em_est = med_span / 0.90
             else:
                 em_est = med_span / 0.90
 
@@ -584,11 +590,14 @@ def estimate_source_font_scale(
                     em_est = 0.65 * em_est + 0.35 * min(em_est * 1.25, pitch_em)
             elif len(clean_chars) >= 2:
                 n_slots = _count_vertical_slots(clean_chars)
+                if expected_tracks >= 2:
+                    n_slots = max(1, int(np.ceil(float(n_slots) / float(expected_tracks))))
                 if n_slots >= 2:
                     em_est = min(em_est, (float(h) / float(n_slots)) * 1.05, float(w) * 1.05)
         else:
             has_cjk = any(ord(c) >= 0x3000 for c in source_text)
-            em_est = med_span / (0.88 if has_cjk else 0.76)
+            span_eff = (med_span / float(expected_tracks)) if (spans.size == 1 and expected_tracks >= 2) else med_span
+            em_est = span_eff / (0.88 if has_cjk else 0.76)
             if spans.size >= 2:
                 centers = 0.5 * (starts.astype(np.float64) + ends.astype(np.float64))
                 pitches = np.diff(centers)
@@ -597,7 +606,11 @@ def estimate_source_font_scale(
                     pitch_em = float(np.median(pos_p)) / 1.22
                     em_est = 0.65 * em_est + 0.35 * min(em_est * 1.25, pitch_em)
             elif has_cjk and len(clean_chars) >= 2:
-                em_est = min(em_est, (float(w) / float(len(clean_chars))) * 1.06, float(h) * 1.05)
+                n_slots_h = len(clean_chars)
+                if expected_tracks >= 2:
+                    n_slots_h = max(1, int(np.ceil(float(n_slots_h) / float(expected_tracks))))
+                if n_slots_h >= 2:
+                    em_est = min(em_est, (float(w) / float(n_slots_h)) * 1.06, float(h) * 1.05)
     else:
         num_cc, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
         if num_cc > 1:
@@ -1164,13 +1177,119 @@ def analyze_bubble_contour_and_tail(
     theta_seg = np.arctan2(seg_dy, seg_dx)
     manhattan_r4 = float(np.sum(seg_ds * np.cos(4.0 * theta_seg)) / max(float(np.sum(seg_ds)), 1e-6))
 
-    if (rectangularity >= 0.88 and solidity >= 0.92) or (manhattan_r4 >= 0.72 and solidity >= 0.72 and concavity_count <= 4):
+    # Verify interior wall straightness & clipped-border geometry so a jagged shout bubble
+    # clipped against panel/page edges is never misclassified as a straight narration_box.
+    peri_cnt = float(cv2.arcLength(cnt, True))
+    ap_poly = cv2.approxPolyDP(cnt, 0.012 * max(peri_cnt, 1.0), True).reshape(-1, 2).astype(np.float64)
+    n_ap = len(ap_poly)
+    n_reflex = 0
+    if n_ap >= 3:
+        sa_ap = 0.5 * float(
+            np.sum(ap_poly[:, 0] * np.roll(ap_poly[:, 1], -1) - np.roll(ap_poly[:, 0], -1) * ap_poly[:, 1])
+        )
+        ori_ap = 1.0 if sa_ap >= 0 else -1.0
+        e_prev = ap_poly - np.roll(ap_poly, 1, axis=0)
+        e_next = np.roll(ap_poly, -1, axis=0) - ap_poly
+        cross_ap = ori_ap * (e_prev[:, 0] * e_next[:, 1] - e_prev[:, 1] * e_next[:, 0])
+        dot_ap = e_prev[:, 0] * e_next[:, 0] + e_prev[:, 1] * e_next[:, 1]
+        turns_ap = np.degrees(np.arctan2(cross_ap, dot_ap))
+        n_reflex = int(np.sum(turns_ap < -10.0))
+
+    box_pts = cv2.boxPoints(rect).astype(np.float64)
+    min_box_d = np.full(len(pts), np.inf, dtype=np.float64)
+    for bi in range(4):
+        pa, pb = box_pts[bi], box_pts[(bi + 1) % 4]
+        ab = pb - pa
+        ab_len2 = max(float(ab @ ab), 1e-6)
+        t_ab = np.clip(((pts - pa) @ ab) / ab_len2, 0.0, 1.0)
+        d_ab = np.linalg.norm(pts - (pa + t_ab[:, None] * ab), axis=1)
+        min_box_d = np.minimum(min_box_d, d_ab)
+    short_rect = max(float(min(rect[1][0], rect[1][1])), 1.0)
+    p95_box_dev = float(np.percentile(min_box_d, 95)) / short_rect
+
+    # Identify contour runs clipped by image/crop edges or flat axis-aligned panel borders
+    bx0_c, bx1_c = float(xs.min()), float(xs.max())
+    by0_c, by1_c = float(ys.min()), float(ys.max())
+    bw_c, bh_c = max(bx1_c - bx0_c, 1.0), max(by1_c - by0_c, 1.0)
+    eps_clip = max(1.5, 0.015 * min(bw_c, bh_c))
+    eps_band = max(3.0, 0.03 * min(bw_c, bh_c))
+    near_top = ys <= by0_c + eps_clip
+    near_bot = ys >= by1_c - eps_clip
+    near_left = xs <= bx0_c + eps_clip
+    near_right = xs >= bx1_c - eps_clip
+    clip_top = (y0 == 0 and by0_c <= 2.0) or (bool(np.any(near_top)) and float(np.ptp(xs[near_top])) > 0.55 * bw_c)
+    clip_bot = (y1 == H and by1_c >= ch - 2.5) or (bool(np.any(near_bot)) and float(np.ptp(xs[near_bot])) > 0.55 * bw_c)
+    clip_left = (x0 == 0 and bx0_c <= 2.0) or (bool(np.any(near_left)) and float(np.ptp(ys[near_left])) > 0.55 * bh_c)
+    clip_right = (x1 == W and bx1_c >= cw - 2.5) or (bool(np.any(near_right)) and float(np.ptp(ys[near_right])) > 0.55 * bh_c)
+    n_clips = int(clip_top) + int(clip_bot) + int(clip_left) + int(clip_right)
+    clipped_pt = (
+        (clip_top & (ys <= by0_c + eps_band))
+        | (clip_bot & (ys >= by1_c - eps_band))
+        | (clip_left & (xs <= bx0_c + eps_band))
+        | (clip_right & (xs >= bx1_c - eps_band))
+    )
+    excl_clip = clipped_pt.copy()
+    for sh in (-3, -2, -1, 1, 2, 3):
+        excl_clip |= np.roll(clipped_pt, sh)
+    free_pts = ~excl_clip
+    free_frac = float(np.mean(free_pts))
+    free_concav = int(
+        np.sum(free_pts & (kappa < -1.0 / r_mean) & (np.roll(kappa, 1) >= kappa) & (np.roll(kappa, -1) > kappa))
+    )
+    if np.any(free_pts):
+        free_k_norm = kappa[free_pts] * r_mean
+        p95_pos_free = float(np.percentile(free_k_norm, 95))
+        p95_neg_free = float(np.percentile(-free_k_norm, 95))
+        p90_pos_free = float(np.percentile(free_k_norm, 90))
+        p90_neg_free = float(np.percentile(-free_k_norm, 90))
+    else:
+        p95_pos_free = 0.0
+        p95_neg_free = 0.0
+        p90_pos_free = 0.0
+        p90_neg_free = 0.0
+
+    is_straight_rect = (
+        rectangularity >= 0.88
+        and solidity >= 0.92
+        and n_ap <= 5
+        and n_reflex == 0
+        and p95_box_dev <= 0.045
+    )
+    is_stepped_box = (
+        manhattan_r4 >= 0.72
+        and solidity >= 0.72
+        and concavity_count <= 4
+        and free_concav <= 4
+    )
+    is_clipped_shout = (
+        1 <= n_clips <= 3
+        and 0.25 <= free_frac <= 0.75
+        and free_concav >= 5
+        and n_ap >= 7
+        and p90_pos_free >= 6.0
+        and p95_pos_free >= p95_neg_free * 0.85
+    )
+    is_clipped_cloud = (
+        1 <= n_clips <= 3
+        and 0.25 <= free_frac <= 0.75
+        and free_concav >= 6
+        and n_ap >= 8
+        and p90_neg_free >= 8.0
+        and p95_pos_free < p95_neg_free * 0.85
+    )
+    full_jagged = high_rms >= 0.045 and high_freq_ratio >= 0.30 and concavity_count >= 7
+
+    if is_straight_rect or is_stepped_box:
         bubble_kind: BubbleKind = "narration_box"
-    elif high_rms >= 0.045 and high_freq_ratio >= 0.30 and concavity_count >= 7:
+    elif full_jagged:
         # Distinguish spiky shout (sharp outward cusps) vs scalloped cloud (rounded lobes, sharp inward cusps)
         pos_max = float(np.percentile(kappa, 96))
         neg_max = float(np.percentile(-kappa, 96))
         bubble_kind = "shout_spiky" if pos_max >= neg_max * 0.85 else "thought_cloud"
+    elif is_clipped_shout:
+        bubble_kind = "shout_spiky"
+    elif is_clipped_cloud:
+        bubble_kind = "thought_cloud"
     else:
         bubble_kind = "speech_oval"
 

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import logging
 import hashlib
 import os
 from pathlib import Path
 import threading
 import time
+import unicodedata
 import uuid
 import cv2
 import numpy as np
@@ -29,12 +31,14 @@ from .learned import (
     supplement_textured_light_ink,
 )
 from .deep_fusion import (
+    _extract_stroke_style_and_core,
     apply_exemplar_stroke_shader,
     composite_node_layers,
     compute_diegetic_homography,
     decompose_intrinsic_surface_shading,
     extract_stroke_style_and_halo,
     extract_z2_foreground_occluders,
+    measure_stroke_v_over_h,
     unmix_optical_alpha_layer,
     warp_diegetic_layer_perspective_or_spine,
 )
@@ -81,6 +85,7 @@ from .schemas import (
     UncertaintySpec,
 )
 from .segmentation import (
+    _fit_1d_gmm_bic,
     analyze_bubble_contour_and_tail,
     build_stroke_trimap_and_alpha,
     estimate_source_font_scale,
@@ -95,6 +100,7 @@ from .typesetter_sdf import (
     conserve_optical_ink_mass,
     estimate_char_budget_from_sdf,
     load_font,
+    solve_font_weight_for_stroke_width,
     solve_sdf_knuth_plass_layout,
 )
 
@@ -151,6 +157,240 @@ def _get_layout_state(token: str) -> dict | None:
         return state
 
 
+def _count_expected_tracks(column_boxes: list[list[int]], vertical: bool) -> int:
+    """Count distinct substantial text tracks (columns/rows), ignoring tiny side punctuation boxes."""
+    if not column_boxes:
+        return 0
+    substantial: list[tuple[float, float, float]] = []
+    for box in column_boxes:
+        if len(box) < 4:
+            continue
+        x, y, w, h = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+        if w <= 0.0 or h <= 0.0:
+            continue
+        cross_start, cross_len, along_len = (x, w, h) if vertical else (y, h, w)
+        if along_len >= 1.5 * cross_len:
+            substantial.append((cross_start, cross_start + cross_len, cross_len))
+    if not substantial:
+        return 1
+    max_cross = max(item[2] for item in substantial)
+    filtered = sorted(
+        (s, e, c) for s, e, c in substantial if c >= 0.45 * max_cross
+    )
+    if not filtered:
+        return 1
+    merged: list[list[float]] = [[filtered[0][0], filtered[0][1]]]
+    for s, e, _ in filtered[1:]:
+        ms, me = merged[-1]
+        overlap = min(e, me) - max(s, ms)
+        if overlap > 0.5 * min(e - s, me - ms):
+            merged[-1] = [min(ms, s), max(me, e)]
+        else:
+            merged.append([s, e])
+    return len(merged)
+
+
+def _weighted_quantile(values: list[float], weights: list[float], q: float) -> float:
+    arr_v = np.asarray(values, dtype=np.float64)
+    arr_w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-6)
+    order = np.argsort(arr_v)
+    arr_v = arr_v[order]
+    arr_w = arr_w[order]
+    cdf = np.cumsum(arr_w)
+    cdf = (cdf - 0.5 * arr_w) / max(float(cdf[-1]), 1e-6)
+    return float(np.interp(float(np.clip(q, 0.0, 1.0)), cdf, arr_v))
+
+
+def _measure_font_size_from_core(
+    core_mask: np.ndarray,
+    reg: dict,
+    rx0: int,
+    ry0: int,
+    font_category: str,
+    source_text: str,
+    fallback_fs: float,
+) -> float:
+    """
+    Re-measure physical source em-square directly from crisp fill-only `core_mask`
+    (zero white outline bloat, zero slant AABB inflation, zero inter-column bridging).
+    """
+    if core_mask is None or int(np.count_nonzero(core_mask)) < 12:
+        return float(fallback_fs)
+    vertical = reg.get("orientation") == "vertical"
+    column_boxes = reg.get("column_boxes") or []
+    line_polys = reg.get("line_polygons") or []
+
+    # Build local polygons in ROI coords; synthetic regions without detected tracks fall back
+    # to direct projection scale measurement on the fill-only core mask.
+    raw_polys: list[np.ndarray] = []
+    if line_polys:
+        for p in line_polys:
+            arr = np.asarray(p, dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[0] >= 4 and arr.shape[1] == 2:
+                raw_polys.append(arr - np.array([float(rx0), float(ry0)], dtype=np.float32))
+    elif column_boxes:
+        for b in column_boxes:
+            if len(b) >= 4 and b[2] > 0 and b[3] > 0:
+                lx, ly, lw, lh = float(b[0] - rx0), float(b[1] - ry0), float(b[2]), float(b[3])
+                raw_polys.append(
+                    np.array([[lx, ly], [lx + lw, ly], [lx + lw, ly + lh], [lx, ly + lh]], dtype=np.float32)
+                )
+
+    if not raw_polys:
+        tx, ty, tw, th = reg["bbox"]
+        rh, rw = core_mask.shape[:2]
+        bx0, by0 = max(0, tx - rx0), max(0, ty - ry0)
+        bx1, by1 = min(rw, bx0 + tw), min(rh, by0 + th)
+        sub_core = core_mask[by0:by1, bx0:bx1].astype(np.uint8)
+        if int(np.count_nonzero(sub_core)) >= 8:
+            base_c, _ = separate_kanji_ruby_components(sub_core, vertical=vertical)
+            return float(estimate_source_font_scale(base_c, vertical=vertical, source_text=source_text))
+        return float(fallback_fs)
+
+    ref_axis = np.array([0.0, 1.0], dtype=np.float64) if vertical else np.array([1.0, 0.0], dtype=np.float64)
+    poly_meta: list[tuple[np.ndarray, float, float, float]] = []
+    for poly in raw_polys:
+        box_pts = cv2.boxPoints(cv2.minAreaRect(poly)).astype(np.float64)
+        edges = np.roll(box_pts, -1, axis=0) - box_pts
+        lengths = np.linalg.norm(edges, axis=1)
+        units = edges / np.maximum(lengths[:, None], 1e-6)
+        best_i = int(np.argmax(np.abs(units @ ref_axis)))
+        u = units[best_i]
+        if float(u @ ref_axis) < 0.0:
+            u = -u
+        v = np.array([u[1], -u[0]]) if vertical else np.array([-u[1], u[0]])
+        along_len = float(np.ptp(box_pts @ u))
+        cross_len = float(np.ptp(box_pts @ v))
+        cross_center = float(np.mean(box_pts @ v))
+        if along_len >= 2.0 and cross_len >= 2.0:
+            poly_meta.append((poly, along_len, cross_len, cross_center))
+
+    if not poly_meta:
+        return float(fallback_fs)
+
+    # Filter out small side-punctuation / emphasis boxes when substantial tracks exist
+    substantial = [item for item in poly_meta if item[1] >= 1.4 * item[2]]
+    if substantial:
+        max_cross = max(item[2] for item in substantial)
+        kept_tracks = [item for item in substantial if item[2] >= 0.45 * max_cross]
+    else:
+        max_cross = max(item[2] for item in poly_meta)
+        kept_tracks = [item for item in poly_meta if item[2] >= 0.45 * max_cross]
+    if not kept_tracks:
+        kept_tracks = poly_meta
+
+    core_u8_pad = np.pad((core_mask > 0).astype(np.uint8) * 255, 2, mode="constant", constant_values=0)
+    glyph_crosses: list[float] = []
+    glyph_weights: list[float] = []
+    track_spans: list[float] = []
+    track_centers: list[float] = []
+
+    for poly, _, _, cross_center in kept_tracks:
+        rect = rectify_source_line(core_u8_pad, poly + 2.0, vertical=vertical)
+        rect_ink = (rect >= 128).astype(np.uint8)
+        if int(np.count_nonzero(rect_ink)) < 6:
+            continue
+        base_t, _ = separate_kanji_ruby_components(rect_ink, vertical=vertical)
+        if int(np.count_nonzero(base_t)) < 6:
+            base_t = rect_ink
+
+        cross_proj = np.nonzero(np.sum(base_t, axis=0 if vertical else 1) > 0)[0]
+        if cross_proj.size == 0:
+            continue
+        track_span = float(cross_proj.max() - cross_proj.min() + 1)
+        if track_span < 4.0:
+            continue
+        track_spans.append(track_span)
+        track_centers.append(cross_center)
+
+        # Split along the reading axis into individual glyph intervals (bridging tiny intra-radical gaps)
+        along_has = (np.sum(base_t, axis=1 if vertical else 0) > 0).astype(np.uint8)
+        gap_k = max(1, int(round(0.08 * track_span)))
+        if gap_k >= 2:
+            along_bridged = (
+                cv2.morphologyEx(
+                    along_has.reshape(1, -1),
+                    cv2.MORPH_CLOSE,
+                    np.ones((1, 2 * gap_k + 1), np.uint8),
+                ).ravel()
+                > 0
+            )
+        else:
+            along_bridged = along_has > 0
+
+        padded_a = np.concatenate([[False], along_bridged, [False]])
+        a_starts = np.nonzero(padded_a[1:] & ~padded_a[:-1])[0]
+        a_ends = np.nonzero(~padded_a[1:] & padded_a[:-1])[0]
+
+        min_dim = max(3.0, 0.35 * track_span)
+        local_samples: list[tuple[float, float]] = []
+        for s_i, e_i in zip(a_starts, a_ends):
+            iv_along = float(e_i - s_i)
+            if iv_along < 3.0:
+                continue
+            slice_ink = base_t[s_i:e_i, :] if vertical else base_t[:, s_i:e_i]
+            c_idx = np.nonzero(np.sum(slice_ink, axis=0 if vertical else 1) > 0)[0]
+            if c_idx.size == 0:
+                continue
+            iv_cross = float(c_idx.max() - c_idx.min() + 1)
+            if iv_along >= min_dim and iv_cross >= min_dim:
+                local_samples.append((iv_cross, min(iv_along, 2.5 * track_span)))
+
+        if local_samples:
+            for iv_c, iv_w in local_samples:
+                glyph_crosses.append(iv_c)
+                glyph_weights.append(iv_w)
+        else:
+            glyph_crosses.append(track_span)
+            glyph_weights.append(track_span)
+
+    if not glyph_crosses:
+        return float(fallback_fs)
+
+    has_cjk = vertical or any(
+        "\u3000" <= c <= "\u9fff" or "\u3040" <= c <= "\u30ff" for c in (source_text or "")
+    )
+    q_lvl = 0.75 if has_cjk else 0.85
+    ink_extent = _weighted_quantile(glyph_crosses, glyph_weights, q_lvl)
+    if (not has_cjk) and track_spans:
+        # Latin lowercase words have shorter x-height than line cap-height; preserve cap extent
+        ink_extent = max(ink_extent, 0.85 * float(np.median(track_spans)))
+
+    ref_ch = "田" if has_cjk else "H"
+    probe_sz = max(12, int(round(max(ink_extent, 12.0))))
+    metric_font = load_font(font_category, probe_sz, needs_cjk=has_cjk, required_text=ref_ch)
+    mbb = metric_font.getmask(ref_ch).getbbox()
+    if mbb is not None:
+        ref_ink = float((mbb[2] - mbb[0]) if vertical else (mbb[3] - mbb[1]))
+    else:
+        bb = metric_font.getbbox(ref_ch)
+        ref_ink = float((bb[2] - bb[0]) if vertical else (bb[3] - bb[1]))
+    em_est = ink_extent * float(metric_font.size) / max(1.0, ref_ink)
+
+    # Combine with track-to-track pitch when >= 2 clean parallel tracks sit at normal line spacing
+    if len(track_centers) >= 2:
+        sorted_c = sorted(track_centers)
+        merged_c = [sorted_c[0]]
+        for c_val in sorted_c[1:]:
+            if abs(c_val - merged_c[-1]) < 0.55 * ink_extent:
+                merged_c[-1] = 0.5 * (merged_c[-1] + c_val)
+            else:
+                merged_c.append(c_val)
+        if len(merged_c) >= 2:
+            pitch_div = 1.22 if vertical else 1.25
+            valid_pitch_ems = []
+            for p_val in np.diff(merged_c):
+                if p_val > 0.0:
+                    p_em = float(p_val) / pitch_div
+                    if 0.75 * em_est <= p_em <= 1.30 * em_est:
+                        valid_pitch_ems.append(p_em)
+            if valid_pitch_ems:
+                em_est = 0.70 * em_est + 0.30 * float(np.median(valid_pitch_ems))
+
+    max_cap = max(9.0, float(max(core_mask.shape[:2])))
+    return float(np.clip(em_est, 9.0, max_cap))
+
+
 def _estimate_node_font_size(
     reg: dict,
     source_ink: np.ndarray,
@@ -174,6 +414,7 @@ def _estimate_node_font_size(
     col_scale_px = float(reg.get("col_scale_px") or 0.0)
     vertical = reg["orientation"] == "vertical"
     source_text = reg["source_text"]
+    expected_tracks = _count_expected_tracks(column_boxes, vertical)
     if vertical and len(column_boxes) >= 2:
         # A dot or short mark beside a single main column can form another
         # projection track. Measure the main column alone when every other
@@ -186,6 +427,7 @@ def _estimate_node_font_size(
                 active_ink = main_ink.astype(np.uint8)
                 col_scale_px = float(w)
                 source_text = ""
+                expected_tracks = 1
         widths = [w for _, _, w, h in column_boxes if h > 2 * w]
         # Dot and emphasis fragments should not set the em size of two
         # independently observed full lettering columns.
@@ -193,7 +435,9 @@ def _estimate_node_font_size(
             col_scale_px = float(np.median(widths))
     if np.count_nonzero(active_ink) >= 6:
         base_m, _ = separate_kanji_ruby_components(active_ink, vertical=vertical)
-        est_fs = estimate_source_font_scale(base_m, vertical=vertical, source_text=source_text)
+        est_fs = estimate_source_font_scale(
+            base_m, vertical=vertical, source_text=source_text, expected_tracks=expected_tracks
+        )
         if col_scale_px > 6.0 and column_boxes:
             col_em = col_scale_px * 0.80
             if est_fs > 1.55 * col_em or est_fs < 0.45 * col_em:
@@ -1806,7 +2050,7 @@ def _restore_from_state(
                 typography_substrate = relaxed
             else:
                 typography_substrate = ~style_ink
-        style_spec, fusion_mode, exemplar = extract_stroke_style_and_halo(
+        style_spec, fusion_mode, exemplar, core_mask = _extract_stroke_style_and_core(
             roi_rgb=roi_rgb,
             stroke_alpha=style_ink.astype(np.float32),
             stroke_w=source_width,
@@ -1815,6 +2059,7 @@ def _restore_from_state(
             bubble_kind=m["bubble_kind"],
             pigment_support=style_ink,
             substrate_support=typography_substrate,
+            est_em=float(m["style"].source_font_size_px),
         )
         if on_screened_sign and source_radii.size:
             # The source glyph interrupts the screen, so the screen is
@@ -1852,6 +2097,16 @@ def _restore_from_state(
             style_spec.outline_width_px = rim_width
             style_spec.outer_outline_width_px = 0
             style_spec.blend_mode = "normal"
+        elif np.count_nonzero(core_mask) >= 12:
+            style_spec.source_font_size_px = _measure_font_size_from_core(
+                core_mask=core_mask,
+                reg=reg,
+                rx0=rx0,
+                ry0=ry0,
+                font_category=style_spec.font_category,
+                source_text=reg["source_text"],
+                fallback_fs=float(m["style"].source_font_size_px),
+            )
         elif style_spec.font_category != "gothic" and reg["orientation"] == "horizontal" and reg.get("line_polygons"):
             style_spec.source_font_size_px = _estimate_node_font_size(
                 reg, source_ink, tx, ty, tw, th, rx0, ry0, rw, rh, m["_src_fs_init"], style_spec.font_category
@@ -1859,12 +2114,31 @@ def _restore_from_state(
         else:
             style_spec.source_font_size_px = float(m["style"].source_font_size_px)
 
-        if style_spec.font_category != "gothic" or ctx["closed_outlines"] is not None:
-            b_min, b_max = estimate_char_budget_from_sdf(
-                m["_sdf_roi"], reg["source_text"], source_font_size_px=style_spec.source_font_size_px, style=style_spec
+        est_em_final = float(style_spec.source_font_size_px)
+        if (
+            style_spec.font_category == "mincho"
+            and est_em_final > 4.0
+            and float(style_spec.stroke_width_px) / est_em_final >= 0.125
+            and np.count_nonzero(core_mask) >= 12
+        ):
+            if measure_stroke_v_over_h(core_mask) < 1.55:
+                style_spec.font_category = "gothic"
+
+        if est_em_final > 4.0 and float(style_spec.stroke_width_px) > 0.1:
+            src_txt_w = reg.get("source_text") or ""
+            needs_cjk_w = (reg["orientation"] == "vertical") or any(ord(c) >= 0x3000 for c in src_txt_w)
+            style_spec.font_weight = int(
+                solve_font_weight_for_stroke_width(
+                    style_spec.font_category,
+                    est_em_final,
+                    float(style_spec.stroke_width_px),
+                    needs_cjk=needs_cjk_w,
+                )
             )
-        else:
-            b_min, b_max = m["char_budget_min"], m["char_budget_max"]
+
+        b_min, b_max = estimate_char_budget_from_sdf(
+            m["_sdf_roi"], reg["source_text"], source_font_size_px=style_spec.source_font_size_px, style=style_spec
+        )
 
         reasons = list(m["uncertainty"].reasons)
         ocr_ent = float(m["uncertainty"].ocr_entropy)
@@ -2139,6 +2413,53 @@ def _unify_style_rgb(styles: list, attr: str) -> None:
         setattr(st, attr, [med[0], med[1], med[2], alpha])
 
 
+def _styles_weight_compatible(a: StyleSpec, b: StyleSpec) -> bool:
+    """Return True iff two styles belong to the same typographic stroke-weight tier."""
+    fw_a = int(getattr(a, "font_weight", 0) or 0)
+    fw_b = int(getattr(b, "font_weight", 0) or 0)
+    if fw_a > 0 and fw_b > 0:
+        if abs(fw_a - fw_b) >= 150:
+            return False
+    else:
+        if (float(getattr(a, "weight_scale", 1.0) or 1.0) >= 1.10) != (
+            float(getattr(b, "weight_scale", 1.0) or 1.0) >= 1.10
+        ):
+            return False
+    sw_a = float(getattr(a, "stroke_width_px", 0.0) or 0.0)
+    sw_b = float(getattr(b, "stroke_width_px", 0.0) or 0.0)
+    s_a = float(getattr(a, "source_font_size_px", 0.0) or 0.0)
+    s_b = float(getattr(b, "source_font_size_px", 0.0) or 0.0)
+    if sw_a > 0.1 and sw_b > 0.1 and s_a > 4.0 and s_b > 4.0 and abs(sw_a - sw_b) > 0.5:
+        rho_a = sw_a / s_a
+        rho_b = sw_b / s_b
+        if min(rho_a, rho_b) / max(rho_a, rho_b) < 0.78:
+            return False
+    return True
+
+
+def _partition_by_weight(styles: list[StyleSpec]) -> list[list[StyleSpec]]:
+    n = len(styles)
+    if n < 2:
+        return [styles] if styles else []
+    visited = [False] * n
+    groups: list[list[StyleSpec]] = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        comp = [i]
+        visited[i] = True
+        queue = [i]
+        while queue:
+            u = queue.pop()
+            for v in range(n):
+                if not visited[v] and _styles_weight_compatible(styles[u], styles[v]):
+                    visited[v] = True
+                    comp.append(v)
+                    queue.append(v)
+        groups.append([styles[idx] for idx in comp])
+    return groups
+
+
 def _cluster_floating_siblings(items: list[StyleSpec]) -> list[list[StyleSpec]]:
     """Cluster visually matching borderless floating dialogue peers without hardcoding text."""
     n = len(items)
@@ -2164,10 +2485,12 @@ def _cluster_floating_siblings(items: list[StyleSpec]) -> list[list[StyleSpec]]:
                 sv = items[v]
                 if getattr(sv, "orientation", "vertical") != ou:
                     continue
+                if not _styles_weight_compatible(su, sv):
+                    continue
                 fv = float(getattr(sv, "source_font_size_px", 0.0) or 0.0)
                 if fu > 4.0 and fv > 4.0:
                     ratio = min(fu, fv) / max(fu, fv)
-                    if ratio < 0.60:
+                    if ratio < 0.65:
                         continue
                 elif (fu > 4.0) != (fv > 4.0):
                     continue
@@ -2185,9 +2508,9 @@ def _harmonize_style_list(entries: list[tuple[str, StyleSpec]]) -> None:
     """
     Page-level typographic coherence across peer nodes:
       1) Unify font_category, dark/close fill pigment, and outline consistency by semantic role
-         (dialogue oval / narration / floating borderless siblings).
-      2) Pull in-range peer source_font_size_px strongly toward group median so peer bubbles
-         stay balanced across the page while keeping explicit whispers/headlines distinct.
+         and stroke-weight tier (dialogue oval / narration / floating borderless siblings).
+      2) Pull in-range peer source_font_size_px toward cluster median while preserving distinct
+         weight tiers (bold shouts vs regular dialogue) and bimodal physical size clusters.
     """
     enclosed_groups: dict[str, list[StyleSpec]] = {}
     floating_pool: list[StyleSpec] = []
@@ -2197,47 +2520,75 @@ def _harmonize_style_list(entries: list[tuple[str, StyleSpec]]) -> None:
             enclosed_groups.setdefault(f"dialogue_oval:{orient}", []).append(st)
         elif bk == "narration_box":
             enclosed_groups.setdefault(f"narration:{orient}", []).append(st)
-        elif (
-            bk == "floating_sfx"
-            and float(getattr(st, "tremor_amplitude", 0.0) or 0.0) <= 0.05
-            and float(getattr(st, "stroke_width_px", 0.0) or 0.0) < 4.5
-        ):
-            floating_pool.append(st)
+        elif bk == "floating_sfx" and float(getattr(st, "tremor_amplitude", 0.0) or 0.0) <= 0.05:
+            sw_i = float(getattr(st, "stroke_width_px", 0.0) or 0.0)
+            s0_i = float(getattr(st, "source_font_size_px", 0.0) or 0.0)
+            not_giant_sfx = (sw_i / s0_i < 0.22) if s0_i > 4.0 else (sw_i < 4.5)
+            if not_giant_sfx:
+                floating_pool.append(st)
 
-    for grp in enclosed_groups.values():
-        if len(grp) < 2:
+    for raw_grp in enclosed_groups.values():
+        if len(raw_grp) < 2:
             continue
-        cat_counts = Counter(st.font_category for st in grp)
-        consensus_cat = cat_counts.most_common(1)[0][0]
-        for st in grp:
-            st.font_category = consensus_cat
-
-        scales = [float(st.source_font_size_px) for st in grp if float(st.source_font_size_px) > 4.0]
-        if len(scales) >= 2:
-            med_s = float(np.median(scales))
+        for grp in _partition_by_weight(raw_grp):
+            if len(grp) < 2:
+                continue
+            cat_counts = Counter(st.font_category for st in grp)
+            consensus_cat = cat_counts.most_common(1)[0][0]
             for st in grp:
-                s_i = float(st.source_font_size_px)
-                if 0.55 * med_s <= s_i <= 1.85 * med_s:
-                    st.source_font_size_px = 0.25 * s_i + 0.75 * med_s
+                st.font_category = consensus_cat
 
-        for col_cluster in _cluster_by_rgb_distance(grp, "fg_color_rgba", 28.0):
-            if len(col_cluster) >= 2:
-                _unify_style_rgb(col_cluster, "fg_color_rgba")
+            weighted_items = [st for st in grp if float(st.source_font_size_px) > 4.0]
+            if len(weighted_items) >= 2:
+                scales_arr = np.array([float(st.source_font_size_px) for st in weighted_items], dtype=np.float64)
+                scale_subgroups: list[list[StyleSpec]] = [weighted_items]
+                if scales_arr.size >= 6:
+                    is_bimodal, means_s, labels_s = _fit_1d_gmm_bic(np.log(scales_arr))
+                    if is_bimodal and float(np.exp(means_s[1] - means_s[0])) >= 1.35:
+                        g0 = [st for st, lb in zip(weighted_items, labels_s) if lb == 0]
+                        g1 = [st for st, lb in zip(weighted_items, labels_s) if lb == 1]
+                        scale_subgroups = [g for g in (g0, g1) if len(g) >= 2]
+                for sub_items in scale_subgroups:
+                    med_s = float(np.median([float(st.source_font_size_px) for st in sub_items]))
+                    sw_vals = [float(st.stroke_width_px) for st in sub_items if float(st.stroke_width_px) > 0.1]
+                    med_sw = float(np.median(sw_vals)) if sw_vals else 0.0
+                    for st in sub_items:
+                        s_i = float(st.source_font_size_px)
+                        sw_i = float(st.stroke_width_px)
+                        tight_peer = 0.75 * med_s <= s_i <= 1.35 * med_s
+                        same_stroke_outlier = (
+                            0.55 * med_s <= s_i <= 1.85 * med_s
+                            and med_sw > 0.1
+                            and 0.75 * med_sw <= sw_i <= 1.35 * med_sw
+                        )
+                        if tight_peer or same_stroke_outlier:
+                            st.source_font_size_px = 0.25 * s_i + 0.75 * med_s
 
-        zero_outlines = sum(1 for st in grp if float(getattr(st, "outline_width_px", 0.0) or 0.0) <= 0.05)
-        outlined = [st for st in grp if float(getattr(st, "outline_width_px", 0.0) or 0.0) >= 0.8]
-        if zero_outlines * 2 > len(grp):
-            for st in grp:
-                if 0.0 < float(getattr(st, "outline_width_px", 0.0) or 0.0) <= 1.5:
-                    st.outline_width_px = 0.0
-                    st.outline_color_rgba = [255, 255, 255, 255]
-        elif len(outlined) * 2 > len(grp):
-            for oc_cluster in _cluster_by_rgb_distance(outlined, "outline_color_rgba", 32.0):
-                if len(oc_cluster) >= 2:
-                    _unify_style_rgb(oc_cluster, "outline_color_rgba")
-                    med_ow = float(np.median([float(st.outline_width_px) for st in oc_cluster]))
-                    for st in oc_cluster:
-                        st.outline_width_px = med_ow
+            fw_vals = [int(getattr(st, "font_weight", 0) or 0) for st in grp if int(getattr(st, "font_weight", 0) or 0) > 0]
+            if len(fw_vals) >= 2:
+                med_fw = int(np.clip(round(float(np.median(fw_vals)) / 20.0) * 20, 200, 900))
+                for st in grp:
+                    if int(getattr(st, "font_weight", 0) or 0) > 0:
+                        st.font_weight = med_fw
+
+            for col_cluster in _cluster_by_rgb_distance(grp, "fg_color_rgba", 28.0):
+                if len(col_cluster) >= 2:
+                    _unify_style_rgb(col_cluster, "fg_color_rgba")
+
+            zero_outlines = sum(1 for st in grp if float(getattr(st, "outline_width_px", 0.0) or 0.0) <= 0.05)
+            outlined = [st for st in grp if float(getattr(st, "outline_width_px", 0.0) or 0.0) >= 0.8]
+            if zero_outlines * 2 > len(grp):
+                for st in grp:
+                    if 0.0 < float(getattr(st, "outline_width_px", 0.0) or 0.0) <= 1.5:
+                        st.outline_width_px = 0.0
+                        st.outline_color_rgba = [255, 255, 255, 255]
+            elif len(outlined) * 2 > len(grp):
+                for oc_cluster in _cluster_by_rgb_distance(outlined, "outline_color_rgba", 32.0):
+                    if len(oc_cluster) >= 2:
+                        _unify_style_rgb(oc_cluster, "outline_color_rgba")
+                        med_ow = float(np.median([float(st.outline_width_px) for st in oc_cluster]))
+                        for st in oc_cluster:
+                            st.outline_width_px = med_ow
 
     for sibling_grp in _cluster_floating_siblings(floating_pool):
         cat_counts = Counter(st.font_category for st in sibling_grp)
@@ -2251,6 +2602,13 @@ def _harmonize_style_list(entries: list[tuple[str, StyleSpec]]) -> None:
             for st in sibling_grp:
                 if float(st.source_font_size_px) > 4.0:
                     st.source_font_size_px = med_s
+
+        fw_sibs = [int(getattr(st, "font_weight", 0) or 0) for st in sibling_grp if int(getattr(st, "font_weight", 0) or 0) > 0]
+        if len(fw_sibs) >= 2:
+            med_fw_s = int(np.clip(round(float(np.median(fw_sibs)) / 20.0) * 20, 200, 900))
+            for st in sibling_grp:
+                if int(getattr(st, "font_weight", 0) or 0) > 0:
+                    st.font_weight = med_fw_s
 
         _unify_style_rgb(sibling_grp, "fg_color_rgba")
 
@@ -2682,12 +3040,51 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
     node.patches.render_fingerprint = ""
 
 
-def _is_unchanged_surface_text(node: TextNode) -> bool:
-    if node.bubble_kind not in ("floating_sfx", "diegetic_surface"):
+@lru_cache(maxsize=1)
+def _hanzi_variant_table() -> dict[int, str]:
+    path = Path(__file__).with_name("hanzi_variants.txt")
+    raw: dict[str, str] = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if len(line) == 2 and line[0] != line[1]:
+                raw[line[0]] = line[1]
+    resolved: dict[int, str] = {}
+    for k, v in raw.items():
+        cur = v
+        for _ in range(4):
+            nxt = raw.get(cur)
+            if not nxt or nxt == cur or nxt == k:
+                break
+            cur = nxt
+        resolved[ord(k)] = cur
+    return resolved
+
+
+def _is_unchanged_surface_text(node: TextNode, target_lang: str = "") -> bool:
+    if bool(getattr(node, "keep_original", False)):
+        return True
+    is_surface = (
+        node.bubble_kind in ("floating_sfx", "diegetic_surface")
+        or str(getattr(node, "visual_role", "") or "").strip().lower() in ("sign", "header")
+    )
+    if not is_surface:
         return False
-    src = "".join(ch for ch in (node.source_text or "") if not ch.isspace())
-    tgt = "".join(ch for ch in (node.target_text or "") if not ch.isspace())
-    return bool(src and tgt and src.casefold() == tgt.casefold())
+    raw_src = node.source_text or ""
+    src_norm = unicodedata.normalize("NFKC", raw_src)
+    tgt_norm = unicodedata.normalize("NFKC", node.target_text or "")
+    src = "".join(ch for ch in src_norm if not ch.isspace())
+    tgt = "".join(ch for ch in tgt_norm if not ch.isspace())
+    if not (src and tgt):
+        return False
+    if src.casefold() == tgt.casefold():
+        return True
+    if target_lang.strip().lower().startswith("zh"):
+        if not any("\u3040" <= ch <= "\u30ff" for ch in raw_src) and not any("\u3040" <= ch <= "\u30ff" for ch in src):
+            table = _hanzi_variant_table()
+            if src.translate(table).casefold() == tgt.translate(table).casefold():
+                return True
+    return False
 
 
 def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
@@ -2697,13 +3094,16 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     dom = req.dom.model_copy(deep=True)
     for node in dom.nodes:
         node.patches.rendered_z2_extension_png_b64 = ""
-        _ensure_node_patches_for_render(raw_rgb, node)
+        if not _is_unchanged_surface_text(node, req.target_lang):
+            _ensure_node_patches_for_render(raw_rgb, node)
     any_valid_cache = any(
         bool(n.patches.rendered_z1_png_b64) and n.patches.render_fingerprint == _render_fingerprint(n)
         for n in dom.nodes
     )
     if not any_valid_cache:
-        harmonize_dom_nodes_typography(dom.nodes)
+        harmonize_dom_nodes_typography(
+            [n for n in dom.nodes if not _is_unchanged_surface_text(n, req.target_lang)]
+        )
 
     composite = raw_rgb.copy()
     modified_mask = np.zeros((H, W), dtype=bool)
@@ -2717,7 +3117,7 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
         tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None]
     ] = []
     for node in dom.nodes:
-        if _is_unchanged_surface_text(node):
+        if _is_unchanged_surface_text(node, req.target_lang):
             continue
         rx0, ry0, rw, rh = node.patches.roi
         if rw <= 0 or rh <= 0 or not node.patches.clean_z0_png_b64:
@@ -2767,29 +3167,51 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
             n = item[0]
             if n.bubble_kind in ("speech_oval", "narration_box"):
                 peer_groups.setdefault((n.bubble_kind, str(n.style.orientation)), []).append(idx)
-        for idxs in peer_groups.values():
-            if len(idxs) < 3:
+        for raw_idxs in peer_groups.values():
+            if len(raw_idxs) < 3:
                 continue
-            fs_vals = [
-                float(prepared[i][0].layout.font_size)
-                for i in idxs
-                if prepared[i][0].layout is not None and float(prepared[i][0].layout.font_size) > 0
-            ]
-            if len(fs_vals) < 3:
-                continue
-            med_fs = float(round(float(np.median(fs_vals))))
-            for i in idxs:
-                n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, _ = prepared[i]
-                if n.layout is None:
+            # Partition post-render peer clamping by weight compatibility so heavy emphasis
+            # bubbles are never clamped down to regular dialogue font size.
+            visited_p = [False] * len(raw_idxs)
+            sub_idx_groups: list[list[int]] = []
+            for a_i in range(len(raw_idxs)):
+                if visited_p[a_i]:
                     continue
-                cur_fs = float(n.layout.font_size)
-                if med_fs + 1.0 < cur_fs <= 1.50 * med_fs:
-                    scale_up = 0.96 if n.style.orientation == "vertical" else 0.92
-                    n.style.source_font_size_px = med_fs / scale_up
-                    n.patches.render_fingerprint = ""
-                    n.patches.rendered_z1_png_b64 = ""
-                    new_z1 = _render_node_ink(n, clean_z0, stroke_alpha)
-                    prepared[i] = (n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, new_z1)
+                comp = [a_i]
+                visited_p[a_i] = True
+                q_p = [a_i]
+                while q_p:
+                    u_i = q_p.pop()
+                    su = prepared[raw_idxs[u_i]][0].style
+                    for v_i in range(len(raw_idxs)):
+                        if not visited_p[v_i] and _styles_weight_compatible(su, prepared[raw_idxs[v_i]][0].style):
+                            visited_p[v_i] = True
+                            comp.append(v_i)
+                            q_p.append(v_i)
+                sub_idx_groups.append([raw_idxs[k] for k in comp])
+            for idxs in sub_idx_groups:
+                if len(idxs) < 3:
+                    continue
+                fs_vals = [
+                    float(prepared[i][0].layout.font_size)
+                    for i in idxs
+                    if prepared[i][0].layout is not None and float(prepared[i][0].layout.font_size) > 0
+                ]
+                if len(fs_vals) < 3:
+                    continue
+                med_fs = float(round(float(np.median(fs_vals))))
+                for i in idxs:
+                    n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, _ = prepared[i]
+                    if n.layout is None:
+                        continue
+                    cur_fs = float(n.layout.font_size)
+                    if med_fs + 1.0 < cur_fs <= 1.35 * med_fs:
+                        scale_up = 0.96 if n.style.orientation == "vertical" else 0.92
+                        n.style.source_font_size_px = med_fs / scale_up
+                        n.patches.render_fingerprint = ""
+                        n.patches.rendered_z1_png_b64 = ""
+                        new_z1 = _render_node_ink(n, clean_z0, stroke_alpha)
+                        prepared[i] = (n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, new_z1)
 
     sigma_n_est: float | None = None
     for node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, z1_rgba in prepared:

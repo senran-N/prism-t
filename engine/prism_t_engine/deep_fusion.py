@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_fill_holes, distance_transform_edt
 from .preprocess import estimate_noise_sigma, estimate_substrate_noise, fast_edt, otsu_threshold_and_eta
 from scipy.stats import chi2
 from .ocr_tps import solve_tps_weights, evaluate_tps_grid
@@ -575,7 +575,67 @@ def decompose_intrinsic_surface_shading(
     return albedo_int, shading_u8
 
 
-def extract_stroke_style_and_halo(
+def compute_coarea_stroke_width(alpha: np.ndarray) -> float:
+    """
+    Continuous sub-pixel stroke width via the Coarea Formula (W = 2 * Area / Perimeter):
+        Area = sum(alpha),  Perimeter = sum(||grad(alpha)||_2)
+    Exact for smooth anti-aliased strokes and scale-covariant across DPI.
+    """
+    if alpha is None or alpha.size == 0:
+        return 0.0
+    a = np.clip(alpha.astype(np.float32), 0.0, 1.0)
+    gx = cv2.Scharr(a, cv2.CV_32F, 1, 0) / 32.0
+    gy = cv2.Scharr(a, cv2.CV_32F, 0, 1) / 32.0
+    perim = float(np.sum(np.hypot(gx, gy)))
+    if perim <= 1e-4:
+        return 0.0
+    return float(2.0 * float(np.sum(a)) / perim)
+
+
+def measure_stroke_v_over_h(
+    core: np.ndarray, core_alpha: np.ndarray | None = None
+) -> float:
+    """
+    Measure vertical-vs-horizontal stroke width ratio on the medial-axis ridge of `core`.
+    Uniform sans-serif (Gothic) strokes yield ~1.0-1.25; contrasted serif (Mincho) yields >= 1.55.
+    """
+    if core is None or core.size == 0 or not np.any(core):
+        return 1.0
+    cy, cx = np.nonzero(core)
+    h, w = core.shape[:2]
+    y0, y1 = max(0, int(cy.min()) - 2), min(h, int(cy.max()) + 3)
+    x0, x1 = max(0, int(cx.min()) - 2), min(w, int(cx.max()) + 3)
+    if core_alpha is not None and core_alpha.shape == core.shape:
+        src = np.clip(core_alpha[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
+    else:
+        src = core[y0:y1, x0:x1].astype(np.float32)
+    ch, cw = src.shape[:2]
+    if ch < 3 or cw < 3:
+        return 1.0
+    up = cv2.resize(src, (cw * 2, ch * 2), interpolation=cv2.INTER_LINEAR)
+    mask = np.pad(up >= 0.5, 1, mode="constant", constant_values=False)
+    if np.count_nonzero(mask) < 16:
+        return 1.0
+    dist, nn = distance_transform_edt(mask, return_indices=True)
+    max_nb = cv2.dilate(dist.astype(np.float32), np.ones((3, 3), np.uint8))
+    ridge = mask & (dist >= max_nb - 1e-3) & (dist >= 1.0)
+    if np.count_nonzero(ridge) < 8:
+        ridge = mask & (dist >= 1.0)
+    if np.count_nonzero(ridge) < 6:
+        return 1.0
+    ry, rx = np.nonzero(ridge)
+    dx = np.abs(rx.astype(np.float32) - nn[1, ry, rx].astype(np.float32))
+    dy = np.abs(ry.astype(np.float32) - nn[0, ry, rx].astype(np.float32))
+    is_v = dx > 1.5 * dy
+    is_h = dy > 1.5 * dx
+    if np.count_nonzero(is_v) < 6 or np.count_nonzero(is_h) < 6:
+        return 1.0
+    v_val = float(np.mean(dist[ry[is_v], rx[is_v]]))
+    h_val = float(np.mean(dist[ry[is_h], rx[is_h]]))
+    return float(v_val / max(h_val, 0.5))
+
+
+def _extract_stroke_style_and_core(
     roi_rgb: np.ndarray,
     stroke_alpha: np.ndarray,
     stroke_w: float,
@@ -584,15 +644,11 @@ def extract_stroke_style_and_halo(
     bubble_kind: BubbleKind,
     pigment_support: np.ndarray | None = None,
     substrate_support: np.ndarray | None = None,
-) -> tuple[StyleSpec, FusionMode, np.ndarray]:
+    est_em: float = 0.0,
+) -> tuple[StyleSpec, FusionMode, np.ndarray, np.ndarray]:
     """
-    Measure physical typography & paralinguistic parameters directly from raw glyph pixels:
-      - Foreground ink color & interior texture/gradient exemplar
-      - Outer sticker halo / outline width & color (via Euclidean outward distance ring profiling!)
-      - Optical ink coverage density `ink_density_orig`
-      - Slant angle (principal moment orientation of vertical/horizontal strokes)
-      - Edge tremor / roughness amplitude
-      - Exact FusionMode classification
+    Measure physical typography & paralinguistic parameters directly from raw glyph pixels,
+    returning `(StyleSpec, FusionMode, exemplar_32x32_rgb, core_bool_mask)`.
     """
     h, w = roi_rgb.shape[:2]
     # The erasure envelope contains sampling collars and glyph counters. They
@@ -608,7 +664,7 @@ def extract_stroke_style_and_halo(
             stroke_modulation=stroke_mod,
             ink_density_orig=ink_density_orig,
         )
-        return spec, "clean_interior", np.zeros((16, 16, 3), dtype=np.uint8)
+        return spec, "clean_interior", np.zeros((16, 16, 3), dtype=np.uint8), np.zeros((h, w), dtype=bool)
 
     from .learned import prepare_lab_crop, stroke_palette, stroke_pigment_distance
 
@@ -709,6 +765,24 @@ def extract_stroke_style_and_halo(
                 and (residual <= noise or whitened_sq <= mix_critical)
             ):
                 endpoints[j] = False
+    # Topological core promotion: an endpoint pigment strictly enclosed inside `active`
+    # (near-zero exterior contact) that contrasts locally with the substrate is genuine
+    # fill ink even when dark artwork cracks in the collar dilute pooled substrate contrast.
+    ep_ids = np.flatnonzero(endpoints)
+    if ep_ids.size >= 2:
+        filled_act = binary_fill_holes(active)
+        ext_act = (cv2.dilate((~filled_act).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & active
+        for j in ep_ids:
+            if pigment_evidence[j] or not outline_evidence[j]:
+                continue
+            mj = (pigment_labels == j) & active
+            if not np.any(mj):
+                continue
+            enc_j = float(np.mean(binary_fill_holes(active & (~mj))[mj]))
+            ext_j = float(np.mean(ext_act[mj]))
+            if enc_j >= 0.65 and ext_j <= 0.15:
+                enclosed_core[j] = True
+                pigment_evidence[j] = True
     candidates = pigment_evidence & endpoints
     if not candidates.any():
         # Weak/ambiguous source colors are ranked by their measured distinction
@@ -729,6 +803,31 @@ def extract_stroke_style_and_halo(
         ])
         eff_contrast = np.where(enclosed_core, np.maximum(source_contrast, local_source_contrast), source_contrast)
         scores = np.where(candidates, ink_depths * np.log1p(np.maximum(eff_contrast, 0.0)), -np.inf)
+
+        # Topological fill-vs-outline separation: when >=2 endpoint pigments exist,
+        # an inner glyph fill is enclosed inside the remaining ink shell and has near-zero
+        # contact with the exterior boundary of the ink union, whereas an outer outline
+        # sits on the exterior even when its contrast against a dark background is larger.
+        cand_ids = np.flatnonzero(candidates)
+        if cand_ids.size >= 2:
+            filled_all = binary_fill_holes(proven_ink_mask)
+            ext_ring = (
+                (cv2.dilate((~filled_all).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+                & proven_ink_mask
+            )
+            enclosed_frac = np.zeros(len(pigments), dtype=np.float64)
+            ext_contact = np.ones(len(pigments), dtype=np.float64)
+            for j in cand_ids:
+                mj = (pigment_labels == j) & active
+                if not np.any(mj):
+                    continue
+                filled_without_j = binary_fill_holes(proven_ink_mask & (~mj))
+                enclosed_frac[j] = float(np.mean(filled_without_j[mj]))
+                ext_contact[j] = float(np.mean(ext_ring[mj]))
+            inner_cands = candidates & (enclosed_frac >= 0.65) & (ext_contact <= 0.15)
+            outer_cands = candidates & (enclosed_frac <= 0.35)
+            if np.any(inner_cands) and np.any(outer_cands):
+                scores = np.where(inner_cands, scores, -np.inf)
     fill_id = max(range(len(pigments)), key=lambda j: (scores[j], local_source_contrast[j], source_contrast[j]))
     core = pigment_labels == fill_id
     fg_med = pigments[fill_id]
@@ -872,9 +971,86 @@ def extract_stroke_style_and_halo(
                                         outer_outline_w = med_ow2
                                         outer_outline_rgba = [int(c) for c in np.rint(pigments[outer_id])] + [255]
 
+                    # Refine truncated outline color when the active mask stopped on the AA slope
+                    # of a thin halo (e.g. gray [201,201,201] inside active while the pure [254,254,254]
+                    # halo crest lies 1..2px immediately outside active along the same color ray).
+                    if (
+                        bubble_kind in ("floating_sfx", "diegetic_surface")
+                        and outer_outline_w == 0.0
+                        and boundary_frac[rim_id] >= 0.75
+                        and outline_w <= 2.2
+                    ):
+                        rim_med_col = pigments[rim_id]
+                        ray = rim_med_col - fg_med
+                        ray_len2 = float(ray @ ray)
+                        if ray_len2 > 1e-6:
+                            to_rim = fast_edt(~rim_band)
+                            out_ring = (stroke_alpha == 0) & (distance > 0.0) & (distance <= 2.5) & (to_rim <= 2.5)
+                            if np.any(out_ring):
+                                ring_px = roi_rgb[out_ring].astype(float)
+                                t_ring = ((ring_px - fg_med) @ ray) / ray_len2
+                                proj_ring = fg_med + t_ring[:, None] * ray
+                                ortho_err = np.linalg.norm(ring_px - proj_ring, axis=1)
+                                ray_match = (t_ring > 1.05) & (ortho_err <= max(16.0, 3.5 * noise))
+                                if int(np.count_nonzero(ray_match)) >= max(8, int(0.08 * ring_px.shape[0])):
+                                    peak_col = np.median(ring_px[ray_match], axis=0)
+                                    outline_rgba = [int(np.clip(np.rint(c), 0, 255)) for c in peak_col] + [255]
+
     core_dist = fast_edt(core)
     core_radii = core_dist[core]
-    eff_sw = float(2 * np.median(core_radii)) if core_radii.size else float(stroke_w)
+
+    # Continuous sub-pixel core opacity via color-line projection onto [surround -> fg_med],
+    # measuring true physical stroke width via the Coarea Formula (2 * Area / Perimeter).
+    eff_sw = 0.0
+    core_alpha_full = np.zeros((h, w), dtype=np.float32)
+    cy_ca, cx_ca = np.nonzero(core)
+    if cy_ca.size > 0:
+        ca_y0 = max(0, int(cy_ca.min()) - 3)
+        ca_y1 = min(h, int(cy_ca.max()) + 4)
+        ca_x0 = max(0, int(cx_ca.min()) - 3)
+        ca_x1 = min(w, int(cx_ca.max()) + 4)
+        core_c = core[ca_y0:ca_y1, ca_x0:ca_x1]
+        rgb_c = roi_rgb[ca_y0:ca_y1, ca_x0:ca_x1].astype(np.float32)
+        dil_c = cv2.dilate(core_c.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        collar_c = dil_c & (~core_c)
+        if internal_outlined:
+            surround_rgb = np.array(outline_rgba[:3], dtype=np.float32)
+        else:
+            avail_c = available[ca_y0:ca_y1, ca_x0:ca_x1]
+            outer_c = (cv2.dilate(dil_c.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & (~dil_c) & avail_c
+            if np.any(outer_c):
+                surround_rgb = np.median(rgb_c[outer_c], axis=0).astype(np.float32)
+            elif collar.any():
+                surround_rgb = np.median(roi_rgb[collar].astype(np.float32), axis=0)
+            elif np.any(collar_c):
+                surround_rgb = np.median(rgb_c[collar_c], axis=0).astype(np.float32)
+            else:
+                surround_rgb = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+        vec_sf = fg_med.astype(np.float32) - surround_rgb
+        denom_sf = float(np.dot(vec_sf, vec_sf))
+        core_alpha_c = np.zeros(core_c.shape, dtype=np.float32)
+        if denom_sf > max(25.0, (2.0 * noise) ** 2):
+            t_proj = np.sum((rgb_c[dil_c] - surround_rgb[None, :]) * vec_sf[None, :], axis=1) / denom_sf
+            a_vals = np.clip(t_proj, 0.0, 1.0)
+            a_vals = np.where(a_vals > 0.12, a_vals, 0.0)
+            core_alpha_c[dil_c] = a_vals
+            if float(np.sum(core_alpha_c)) < 0.25 * float(np.count_nonzero(core_c)):
+                core_alpha_c = core_c.astype(np.float32)
+        else:
+            core_alpha_c = core_c.astype(np.float32)
+        core_alpha_full[ca_y0:ca_y1, ca_x0:ca_x1] = core_alpha_c
+        eff_sw = compute_coarea_stroke_width(core_alpha_c)
+
+    if eff_sw <= 1e-3:
+        if core_radii.size:
+            max_nb = cv2.dilate(core_dist, np.ones((3, 3), np.uint8))
+            ridge = core & (core_dist >= max_nb - 1e-3) & (core_dist > 0)
+            eff_sw = float(2.0 * np.median(core_dist[ridge])) if np.any(ridge) else float(2.0 * np.median(core_radii))
+        else:
+            eff_sw = float(stroke_w)
+
+    v_over_h = measure_stroke_v_over_h(core, core_alpha_full if np.any(core_alpha_full > 0) else None)
+
     # Never flip enclosed speech/narration/thought bubbles or thin outlined subtitles to cursive brush!
     tremor = (
         float(np.clip((stroke_mod - 0.34) * 1.6, 0.0, 2.2))
@@ -886,7 +1062,11 @@ def extract_stroke_style_and_halo(
         font_cat = "gothic"
         weight_scale = 1.16
     elif bubble_kind == "narration_box":
-        font_cat = "mincho" if orientation == "vertical" else "gothic"
+        if orientation == "vertical":
+            heavy_uniform = (est_em > 4.0) and (eff_sw / est_em >= 0.125) and (v_over_h < 1.55)
+            font_cat = "gothic" if heavy_uniform else "mincho"
+        else:
+            font_cat = "gothic"
     elif bubble_kind == "thought_cloud":
         font_cat = "rounded"
     elif bubble_kind in ("floating_sfx", "diegetic_surface"):
@@ -977,6 +1157,38 @@ def extract_stroke_style_and_halo(
         ink_density_orig=ink_density_orig,
         hollow_mode="solid",
         weight_scale=weight_scale,
+    )
+    return spec, fusion, exemplar, core
+
+
+def extract_stroke_style_and_halo(
+    roi_rgb: np.ndarray,
+    stroke_alpha: np.ndarray,
+    stroke_w: float,
+    stroke_mod: float,
+    orientation: str,
+    bubble_kind: BubbleKind,
+    pigment_support: np.ndarray | None = None,
+    substrate_support: np.ndarray | None = None,
+) -> tuple[StyleSpec, FusionMode, np.ndarray]:
+    """
+    Measure physical typography & paralinguistic parameters directly from raw glyph pixels:
+      - Foreground ink color & interior texture/gradient exemplar
+      - Outer sticker halo / outline width & color (via Euclidean outward distance ring profiling!)
+      - Optical ink coverage density `ink_density_orig`
+      - Slant angle (principal moment orientation of vertical/horizontal strokes)
+      - Edge tremor / roughness amplitude
+      - Exact FusionMode classification
+    """
+    spec, fusion, exemplar, _ = _extract_stroke_style_and_core(
+        roi_rgb=roi_rgb,
+        stroke_alpha=stroke_alpha,
+        stroke_w=stroke_w,
+        stroke_mod=stroke_mod,
+        orientation=orientation,
+        bubble_kind=bubble_kind,
+        pigment_support=pigment_support,
+        substrate_support=substrate_support,
     )
     return spec, fusion, exemplar
 

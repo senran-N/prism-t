@@ -26,6 +26,8 @@ _VERTICAL_PUNCT_MAP = str.maketrans(
         "」": "﹂",
         "『": "﹃",
         "』": "﹄",
+        "“": "〝",
+        "”": "〟",
         "【": "︻",
         "】": "︼",
         "《": "︽",
@@ -55,7 +57,8 @@ _VERTICAL_GLYPH_SUB = {
 _VERTICAL_CORNER_PUNCT = set("，、。︐︑︒")
 _VERTICAL_SYMMETRIC_BRACKETS = set("︵︶︽︾︻︼︿﹀︹︺")
 _VERTICAL_CENTERED_PUNCT = _VERTICAL_SYMMETRIC_BRACKETS | {"︙", "︱"}
-_VERTICAL_CORNER_BRACKETS = set("﹁﹂﹃﹄")
+_VERTICAL_CORNER_BRACKETS = set("﹁﹂﹃﹄〝〟〞")
+_VERTICAL_DOUBLE_PRIME_FALLBACK = {"〝": "﹁", "〟": "﹂", "〞": "﹂"}
 
 
 _FONT_METRIC_LOCK = threading.Lock()
@@ -136,6 +139,10 @@ def _vertical_char_metrics(
         path = getattr(font, "path", None)
         if not path or ord(draw_ch) not in _font_coverage(str(path)):
             draw_ch = ch
+    elif draw_ch in _VERTICAL_DOUBLE_PRIME_FALLBACK:
+        path = getattr(font, "path", None)
+        if not path or ord(draw_ch) not in _font_coverage(str(path)):
+            draw_ch = _VERTICAL_DOUBLE_PRIME_FALLBACK[draw_ch]
 
     if ch in _VERTICAL_CORNER_PUNCT:
         ch_h = font_size * 0.62
@@ -180,6 +187,7 @@ _FONT_CANDIDATES: dict[str, list[str]] = {
         "arial.ttf",
     ],
     "gothic_bold": [
+        "NotoSansSC-VF.ttf",
         "msyhbd.ttc",
         "NotoSansCJK-Bold.ttc",
         "NotoSansSC-Bold.otf",
@@ -224,7 +232,33 @@ _font_dir_index: dict[Path, dict[str, str]] = {}
 
 
 _font_coverage_cache: dict[str, frozenset[int]] = {}
-_font_variations_cache: dict[tuple[str, bool], tuple[float, ...]] = {}
+_font_variations_cache: dict[tuple[str, int], tuple[float, ...]] = {}
+_font_weight_range_cache: dict[str, tuple[float, float] | None] = {}
+_font_weight_curve_cache: dict[tuple[str, int, bool], tuple[tuple[int, ...], tuple[float, ...]]] = {}
+_WEIGHT_CALIB_SAMPLES = (200, 300, 400, 500, 600, 700, 800, 900)
+
+
+def _quantize_font_weight(weight: int | bool) -> int:
+    if isinstance(weight, bool):
+        return 700 if weight else 400
+    return int(np.clip(round(float(weight) / 20.0) * 20, 100, 900))
+
+
+def _font_weight_range(path: str) -> tuple[float, float] | None:
+    with _FONT_RESOLVE_LOCK:
+        if path in _font_weight_range_cache:
+            return _font_weight_range_cache[path]
+    res: tuple[float, float] | None = None
+    with TTFont(path, fontNumber=0, lazy=True) as font:
+        if "fvar" in font:
+            for axis in font["fvar"].axes:
+                if axis.axisTag == "wght":
+                    res = (float(axis.minValue), float(axis.maxValue))
+                    break
+    with _FONT_RESOLVE_LOCK:
+        if len(_font_weight_range_cache) >= 256:
+            _font_weight_range_cache.clear()
+        return _font_weight_range_cache.setdefault(path, res)
 
 
 def _get_dir_font_index(d: Path) -> dict[str, str]:
@@ -258,8 +292,9 @@ def _font_coverage(path: str) -> frozenset[int]:
         return _font_coverage_cache.setdefault(path, cov)
 
 
-def _font_variations(path: str, bold: bool) -> tuple[float, ...]:
-    key = (path, bold)
+def _font_variations(path: str, weight: int | bool = 400) -> tuple[float, ...]:
+    eff_w = _quantize_font_weight(weight)
+    key = (path, eff_w)
     with _FONT_RESOLVE_LOCK:
         cached = _font_variations_cache.get(key)
     if cached is not None:
@@ -271,13 +306,13 @@ def _font_variations(path: str, bold: bool) -> tuple[float, ...]:
             # OpenType/CSS nominal weights: a variable font's own default may be
             # Thin (100), rather than Regular (400). Select the requested weight.
             vars_t = tuple(
-                float(np.clip(700 if bold else 400, axis.minValue, axis.maxValue))
+                float(np.clip(eff_w, axis.minValue, axis.maxValue))
                 if axis.axisTag == "wght"
                 else axis.defaultValue
                 for axis in font["fvar"].axes
             )
     with _FONT_RESOLVE_LOCK:
-        if len(_font_variations_cache) >= 256:
+        if len(_font_variations_cache) >= 512:
             _font_variations_cache.clear()
         return _font_variations_cache.setdefault(key, vars_t)
 
@@ -344,31 +379,43 @@ def resolve_font_path(category: str, needs_cjk: bool = False, bold: bool = False
 
 
 def load_font(
-    category: str, size_px: float, needs_cjk: bool = False, bold: bool = False, required_text: str = ""
+    category: str,
+    size_px: float,
+    needs_cjk: bool = False,
+    bold: bool = False,
+    required_text: str = "",
+    weight: int | None = None,
 ) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     sz = max(1, int(round(size_px)))
-    fpath = resolve_font_path(category, needs_cjk=needs_cjk, bold=bold, required_text=required_text)
+    if weight is not None and int(weight) > 0:
+        eff_w = _quantize_font_weight(int(weight))
+        eff_bold = eff_w >= 580
+    else:
+        eff_w = 700 if bold else 400
+        eff_bold = bool(bold)
+    fpath = resolve_font_path(category, needs_cjk=needs_cjk, bold=eff_bold, required_text=required_text)
     if fpath is None:
         raise ValueError(f"No installed font covers requested text in category {category}")
-    return _load_font_face(fpath, sz, bold)
+    return _load_font_face(fpath, sz, eff_w)
 
 
-def _load_font_face(fpath: str, size: int, bold: bool) -> ImageFont.FreeTypeFont:
+def _load_font_face(fpath: str, size: int, weight: int | bool = 400) -> ImageFont.FreeTypeFont:
     # Each worker thread owns its own FreeTypeFont (FT_Face) handles via thread-local
     # storage, enabling lock-free concurrent rasterization across nodes.
-    faces: OrderedDict[tuple[str, int, bool], ImageFont.FreeTypeFont] | None = getattr(
+    eff_w = _quantize_font_weight(weight)
+    faces: OrderedDict[tuple[str, int, int], ImageFont.FreeTypeFont] | None = getattr(
         _THREAD_LOCAL_FONTS, "faces", None
     )
     if faces is None:
         faces = OrderedDict()
         _THREAD_LOCAL_FONTS.faces = faces
-    key = (fpath, size, bold)
+    key = (fpath, size, eff_w)
     cached = faces.get(key)
     if cached is not None:
         faces.move_to_end(key)
         return cached
     font = ImageFont.truetype(fpath, size)
-    variations = _font_variations(fpath, bold)
+    variations = _font_variations(fpath, eff_w)
     if variations:
         font.set_variation_by_axes(list(variations))
     font._prism_key = key
@@ -376,6 +423,125 @@ def _load_font_face(fpath: str, size: int, bold: bool) -> ImageFont.FreeTypeFont
     while len(faces) > 256:
         faces.popitem(last=False)
     return font
+
+
+def _measure_font_weight_curve(
+    fpath: str, size_int: int, is_cjk: bool
+) -> tuple[tuple[int, ...], tuple[float, ...]]:
+    key = (fpath, size_int, is_cjk)
+    with _FONT_RESOLVE_LOCK:
+        cached = _font_weight_curve_cache.get(key)
+    if cached is not None:
+        return cached
+
+    from .deep_fusion import compute_coarea_stroke_width
+
+    w_range = _font_weight_range(fpath)
+    strip = "永田请等" if is_cjk else "HNM"
+    ss = 2
+    sz_ss = max(8, size_int * ss)
+    cw_ss = max(32, int(np.ceil(sz_ss * (len(strip) + 1.5))))
+    ch_ss = max(24, int(np.ceil(sz_ss * 2.0)))
+    out_w = max(16, cw_ss // ss)
+    out_h = max(12, ch_ss // ss)
+
+    if w_range is None:
+        font = ImageFont.truetype(fpath, sz_ss)
+        img = Image.new("L", (cw_ss, ch_ss), 0)
+        ImageDraw.Draw(img).text((sz_ss // 2, sz_ss // 3), strip, fill=255, font=font)
+        arr = np.asarray(img.resize((out_w, out_h), resample=Image.Resampling.BOX), dtype=np.float32) / 255.0
+        result: tuple[tuple[int, ...], tuple[float, ...]] = ((400,), (compute_coarea_stroke_width(arr),))
+    else:
+        w_min, w_max = w_range
+        weights_out: list[int] = []
+        sws_out: list[float] = []
+        font = ImageFont.truetype(fpath, sz_ss)
+        with TTFont(fpath, fontNumber=0, lazy=True) as ttf:
+            axes = list(ttf["fvar"].axes)
+        for w_val in _WEIGHT_CALIB_SAMPLES:
+            clipped = float(np.clip(w_val, w_min, w_max))
+            if weights_out and abs(clipped - weights_out[-1]) < 1.0:
+                continue
+            coords = [clipped if ax.axisTag == "wght" else ax.defaultValue for ax in axes]
+            font.set_variation_by_axes(coords)
+            img = Image.new("L", (cw_ss, ch_ss), 0)
+            ImageDraw.Draw(img).text((sz_ss // 2, sz_ss // 3), strip, fill=255, font=font)
+            arr = np.asarray(img.resize((out_w, out_h), resample=Image.Resampling.BOX), dtype=np.float32) / 255.0
+            weights_out.append(int(round(clipped)))
+            sws_out.append(compute_coarea_stroke_width(arr))
+        result = (tuple(weights_out), tuple(sws_out))
+
+    with _FONT_RESOLVE_LOCK:
+        if len(_font_weight_curve_cache) >= 512:
+            _font_weight_curve_cache.clear()
+        return _font_weight_curve_cache.setdefault(key, result)
+
+
+def solve_font_weight_for_stroke_width(
+    category: str,
+    size_px: float,
+    target_sw_px: float,
+    needs_cjk: bool = True,
+    required_text: str = "",
+) -> int:
+    """
+    Solve the OpenType `wght` value (200..900, 20-step quantized) whose rendered coarea
+    stroke width at `size_px` matches `target_sw_px`.
+    """
+    if size_px <= 4.0 or target_sw_px <= 0.1:
+        return 400
+    sz_int = max(8, int(round(size_px)))
+    eff_target = float(target_sw_px) * (float(sz_int) / float(size_px))
+    ref_text = required_text if required_text else ("永田请等" if needs_cjk else "HNM")
+    fpath = resolve_font_path(category, needs_cjk=needs_cjk, bold=False, required_text=ref_text)
+    if fpath is None:
+        return 400
+    w_range = _font_weight_range(fpath)
+    if w_range is not None:
+        weights, sws = _measure_font_weight_curve(fpath, sz_int, needs_cjk)
+        if len(weights) >= 2:
+            w_arr = np.asarray(weights, dtype=np.float64)
+            sw_mono = np.maximum.accumulate(np.asarray(sws, dtype=np.float64))
+            if eff_target <= sw_mono[0]:
+                raw_w = float(w_arr[0])
+            elif eff_target >= sw_mono[-1]:
+                raw_w = float(w_arr[-1])
+            else:
+                raw_w = float(np.interp(eff_target, sw_mono, w_arr))
+            return int(np.clip(round(raw_w / 20.0) * 20, 200, 900))
+
+    # Non-VF static font fallback: choose bold iff target stroke width is closer to bold
+    fpath_bold = resolve_font_path(category, needs_cjk=needs_cjk, bold=True, required_text=ref_text)
+    _, reg_sws = _measure_font_weight_curve(fpath, sz_int, needs_cjk)
+    reg_sw = reg_sws[0] if reg_sws else 0.0
+    if fpath_bold and fpath_bold != fpath:
+        _, bold_sws = _measure_font_weight_curve(fpath_bold, sz_int, needs_cjk)
+        bold_sw = bold_sws[0] if bold_sws else reg_sw
+        if bold_sw > reg_sw and abs(eff_target - bold_sw) < abs(eff_target - reg_sw):
+            return 700
+    return 400
+
+
+def _resolve_style_weight(
+    style: StyleSpec,
+    render_fs: float,
+    needs_cjk: bool = True,
+    required_text: str = "",
+) -> int:
+    fw = int(getattr(style, "font_weight", 0) or 0)
+    if fw > 0:
+        return _quantize_font_weight(fw)
+    bold_floor = 700 if float(style.weight_scale) >= 1.10 else 0
+    s0 = float(getattr(style, "source_font_size_px", 0.0) or 0.0)
+    sw = float(getattr(style, "stroke_width_px", 0.0) or 0.0)
+    if sw > 0.1 and s0 > 4.0:
+        fs_eff = float(render_fs) if render_fs > 4.0 else s0
+        target_sw = sw * (fs_eff / s0)
+        solved = solve_font_weight_for_stroke_width(
+            style.font_category, fs_eff, target_sw, needs_cjk=needs_cjk, required_text=required_text
+        )
+        return max(solved, bold_floor) if bold_floor else solved
+    return bold_floor if bold_floor else 400
 
 
 def _text_advance(font: ImageFont.FreeTypeFont, text: str) -> float:
@@ -435,7 +601,8 @@ def estimate_char_budget_from_sdf(
     scale = float(source_font_size_px or style.source_font_size_px)
     if scale <= 0:
         return 1, 0  # No measured type scale: no invented capacity limit.
-    font = load_font(style.font_category, scale, required_text="田", bold=style.weight_scale >= 1.10)
+    eff_w = _resolve_style_weight(style, scale, needs_cjk=True, required_text="田")
+    font = load_font(style.font_category, scale, required_text="田", weight=eff_w)
     ascent, descent = _font_metrics(font)
     step = float(ascent + descent)
     advance = _text_advance(font, "田")
@@ -533,6 +700,16 @@ def _tokenize_with_ruby(text: str, ruby_pairs: list[RubyPair]) -> list[_Token]:
         if ch == "\n":
             tokens.append(_Token("\n", is_cjk=True))
             i += 1
+        elif ch in "！？":
+            j = i + 1
+            while j < n and text[j] in "！？" and j not in span_map:
+                j += 1
+            if j - i == 2:
+                tokens.append(_Token(text[i:j], is_cjk=True))
+                i = j
+            else:
+                tokens.append(_Token(ch, is_cjk=True))
+                i += 1
         elif _is_cjk_char(ch):
             tokens.append(_Token(ch, is_cjk=True))
             i += 1
@@ -606,11 +783,27 @@ def _join_tokens(tokens: list[_Token], vertical: bool) -> str:
     return s.translate(_VERTICAL_PUNCT_MAP) if vertical else s
 
 
+_TCY_FULLWIDTH_PAIRS = {
+    "？？": "??",
+    "！？": "!?",
+    "？！": "?!",
+    "！！": "!!",
+}
+
+
+def _tcy_draw_text(tok: _Token) -> str:
+    return _TCY_FULLWIDTH_PAIRS.get(tok.text, tok.text)
+
+
 def _is_tcy_token(tok: _Token, vertical: bool) -> bool:
-    """JIS X 4051 Tate-chu-yoko (縦中横): short horizontal ASCII numbers/punct (e.g. '100', '!?') inside vertical columns."""
+    """JIS X 4051 Tate-chu-yoko (縦中横): short horizontal ASCII numbers/punct (e.g. '100', '!?')
+    or 2-char fullwidth emphasis pairs ('？？', '！？', '？！', '！！') inside vertical columns."""
+    if not vertical:
+        return False
+    if tok.text in _TCY_FULLWIDTH_PAIRS:
+        return True
     return (
-        vertical
-        and (not tok.is_cjk)
+        (not tok.is_cjk)
         and (1 <= len(tok.text) <= 3)
         and all(ord(c) < 128 for c in tok.text)
     )
@@ -798,13 +991,15 @@ def _source_ribbon_plan(tokens, lines, style, vertical, char_spacing, required_t
     source_scale = float(style.source_font_size_px) or float(np.median(widths))
     # Integer font sizes are FreeType's actual raster scales. Search them rather
     # than repeatedly rasterizing the same rounded fractional candidate.
+    needs_cjk_rib = any(_is_cjk_char(ch) for ch in required_text)
+    eff_w_rib = _resolve_style_weight(style, source_scale, needs_cjk=needs_cjk_rib, required_text=required_text)
     best=None
     for fs in range(max(1, int(np.floor(maximum))), 0, -1):
         scale_cost=float(np.log(fs/source_scale)**2)
         if best is not None and scale_cost>best[0]:
             break
         halo = float(style.outline_width_px)*fs/source_scale
-        font = load_font(style.font_category, fs, bold=float(style.weight_scale) >= 1.10, required_text=required_text)
+        font = load_font(style.font_category, fs, needs_cjk=needs_cjk_rib, weight=eff_w_rib, required_text=required_text)
         seg, gap = _precompute_token_prefix(flat, font, fs, char_spacing, vertical)
         chords = [(b[1], b[1]+b[3], b[3]) if vertical else (b[0], b[0]+b[2], b[2]) for b in tracks]
         capacities = np.array([b[2] - 2 * halo for b in chords])
@@ -1247,7 +1442,6 @@ def solve_sdf_knuth_plass_layout(
     char_spacing = 0.04
     pole_x, pole_y = pole_xy
     n_tok = len(tokens)
-    is_bold = float(style.weight_scale) >= 1.10
 
     best_plan = None  # (total_score, font_size, line_token_slices, line_coords, chords)
 
@@ -1255,6 +1449,7 @@ def solve_sdf_knuth_plass_layout(
         any(_is_cjk_char(ch) for ch in rp.ruby) for rp in (ruby_pairs or [])
     )
     required_text = (clean_txt + "".join(rp.ruby for rp in ruby_pairs)).translate(_VERTICAL_PUNCT_MAP) if vertical else clean_txt + "".join(rp.ruby for rp in ruby_pairs)
+    eff_weight = _resolve_style_weight(style, target_fs, needs_cjk=has_cjk, required_text=required_text)
     if not enclosed_bubble and source_lines:
         try:
             best_plan = _source_ribbon_plan(tokens, source_lines, style, vertical, char_spacing, required_text, allowed_breaks)
@@ -1267,7 +1462,7 @@ def solve_sdf_knuth_plass_layout(
             lb_obj = 3.5 * ((err_lb / max(target_fs, 1.0)) ** 2) - 0.12 * (fs_f / max(target_fs, 1.0))
             if lb_obj >= best_plan[0]:
                 break
-        font = load_font(style.font_category, fs_f, needs_cjk=has_cjk, bold=is_bold, required_text=required_text)
+        font = load_font(style.font_category, fs_f, needs_cjk=has_cjk, weight=eff_weight, required_text=required_text)
         pref_seg, pref_gap = _precompute_token_prefix(tokens, font, fs_f, char_spacing, vertical=vertical)
         step_cross = fs_f * line_spacing
 
@@ -1470,7 +1665,7 @@ def solve_sdf_knuth_plass_layout(
         # ruby. A fixed minimum font size could silently clip an unbreakable
         # proper name or model-supplied linguistic unit.
         for fs_fb in range(max(1, int(np.floor(min_fs))), 0, -1):
-            font_fb = load_font(style.font_category, fs_fb, bold=is_bold, required_text=required_text)
+            font_fb = load_font(style.font_category, fs_fb, needs_cjk=has_cjk, weight=eff_weight, required_text=required_text)
             if all(_measure_token_run(line, font_fb, fs_fb, char_spacing, vertical)
                    <= chord[2] for line, chord in zip(splits_fb, chords_fb)):
                 break
@@ -1479,16 +1674,17 @@ def solve_sdf_knuth_plass_layout(
         best_plan = (0.0, fs_fb, splits_fb, coords_fb, chords_fb)
 
     _, opt_fs, opt_splits, opt_coords, opt_chords = best_plan
-    main_font = load_font(style.font_category, opt_fs, needs_cjk=has_cjk, bold=is_bold, required_text=required_text)
+    render_weight = _resolve_style_weight(style, opt_fs, needs_cjk=has_cjk, required_text=required_text)
+    main_font = load_font(style.font_category, opt_fs, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
     ruby_fs = max(7.0, opt_fs * 0.46)
-    ruby_font = load_font(style.font_category, ruby_fs, needs_cjk=has_cjk, bold=is_bold, required_text=required_text)
+    ruby_font = load_font(style.font_category, ruby_fs, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
 
     # Render sharp 2x supersampled anti-aliased grayscale alpha canvas for sub-pixel typography fidelity!
     ss = 2
     canvas_img = Image.new("L", (w * ss, h * ss), 0)
     draw = ImageDraw.Draw(canvas_img)
-    main_font_ss = load_font(style.font_category, opt_fs * ss, needs_cjk=has_cjk, bold=is_bold, required_text=required_text)
-    ruby_font_ss = load_font(style.font_category, ruby_fs * ss, needs_cjk=has_cjk, bold=is_bold, required_text=required_text)
+    main_font_ss = load_font(style.font_category, opt_fs * ss, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
+    ruby_font_ss = load_font(style.font_category, ruby_fs * ss, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
 
     glyph_boxes: list[GlyphBox] = []
     rendered_lines: list[str] = []
@@ -1511,15 +1707,36 @@ def solve_sdf_knuth_plass_layout(
             seg_start = cursor
             if vertical:
                 if _is_tcy_token(tok, True):
-                    # Render short ASCII digits/punct horizontally (Tate-chu-yoko) centered across column c_pos
-                    tcy_scale = 1.0 if len(tok.text) == 1 else (0.78 if len(tok.text) == 2 else 0.60)
-                    tcy_font_ss = load_font(style.font_category, opt_fs * tcy_scale * ss, needs_cjk=has_cjk, bold=is_bold, required_text=required_text)
-                    bb = _font_bbox(tcy_font_ss, tok.text)
+                    # Render short ASCII digits/punct or 2-char emphasis pairs horizontally (Tate-chu-yoko)
+                    tcy_txt = _tcy_draw_text(tok)
+                    if tok.text in _TCY_FULLWIDTH_PAIRS:
+                        tcy_scale = 0.88
+                    else:
+                        tcy_scale = 1.0 if len(tcy_txt) == 1 else (0.78 if len(tcy_txt) == 2 else 0.60)
+                    tcy_font_ss = load_font(
+                        style.font_category,
+                        opt_fs * tcy_scale * ss,
+                        needs_cjk=has_cjk,
+                        weight=render_weight,
+                        required_text=tcy_txt,
+                    )
+                    bb = _font_bbox(tcy_font_ss, tcy_txt)
                     gw = float(bb[2] - bb[0]) / ss
+                    if gw > opt_fs * 0.98:
+                        tcy_scale *= (opt_fs * 0.96) / gw
+                        tcy_font_ss = load_font(
+                            style.font_category,
+                            opt_fs * tcy_scale * ss,
+                            needs_cjk=has_cjk,
+                            weight=render_weight,
+                            required_text=tcy_txt,
+                        )
+                        bb = _font_bbox(tcy_font_ss, tcy_txt)
+                        gw = float(bb[2] - bb[0]) / ss
                     gh = float(bb[3] - bb[1]) / ss
                     gx = c_pos - 0.5 * gw - float(bb[0]) / ss
                     gy = cursor + 0.5 * (opt_fs - gh) - float(bb[1]) / ss
-                    draw.text((gx * ss, gy * ss), tok.text, fill=255, font=tcy_font_ss)
+                    draw.text((gx * ss, gy * ss), tcy_txt, fill=255, font=tcy_font_ss)
                     glyph_boxes.append(GlyphBox(char=tok.text, x=float(c_pos - 0.5 * gw), y=float(cursor), w=gw, h=opt_fs, font_size=opt_fs, is_ruby=False))
                     cursor += opt_fs * (1.0 + char_spacing)
                 else:
