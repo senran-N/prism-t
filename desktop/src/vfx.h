@@ -183,7 +183,8 @@ bool comic_pill_tab(
     bool active,
     const MangaPalette& p,
     const StudioFonts& fonts,
-    int badge_count = -1) noexcept;
+    int badge_count = -1,
+    float pad_x = 10.0f) noexcept;
 
 void comic_badge(
     etch::Str text,

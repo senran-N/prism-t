@@ -27,10 +27,6 @@ etch::Color with_alpha(etch::Color c, uint8_t a) noexcept {
     return c;
 }
 
-float clampf(float v, float lo, float hi) noexcept {
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
-}
-
 std::string sanitize_mermaid_label(const std::string& raw, size_t max_chars = 22u) {
     std::string out;
     out.reserve(std::min(raw.size(), max_chars));
@@ -90,7 +86,7 @@ std::string format_fixed(double v, int decimals) {
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string("0");
 }
 
-constexpr char kTelemetryTsxScript[] = R"TSX(
+constexpr char kQualityTsxScript[] = R"TSX(
 function MetricTile({ id, label, value, accent, cardBg, borderCol, inkCol, mutedCol }) {
   return (
     <Box
@@ -140,11 +136,21 @@ function render(s) {
 
   const engineOk = !!s.engine_connected;
   const llmOk = !!s.llm_configured;
-  const gpuLabel = s.gpu_name || s.active_device || (zh ? 'CPU / 自动' : 'CPU / Auto');
-  const llmLabel = s.llm_model || (zh ? '未配置' : 'Unconfigured');
+  const modelsKnown = !!s.setup_loaded;
+  const modelsReady = !!s.models_ready;
+  const modelsTotal = s.models_total || 0;
+  const modelsPresent = s.models_ready_count || 0;
+  const gpuLabel = s.gpu_name || s.active_device || (zh ? '自动 / CPU' : 'Auto / CPU');
+  const llmLabel = s.llm_model || (zh ? '未配置' : 'Not configured');
+  const modelsVal = modelsKnown && modelsTotal > 0
+    ? (zh
+        ? (String(modelsPresent) + '/' + String(modelsTotal) + (modelsReady ? ' 已就绪' : ' 待补齐'))
+        : (String(modelsPresent) + '/' + String(modelsTotal) + (modelsReady ? ' Ready' : ' Missing')))
+    : (engineOk ? (zh ? '已就绪' : 'Ready') : (zh ? '待检测' : 'Pending'));
+
   const linfVariant = (linf === 0) ? 'success' : 'danger';
   const linfLabel = (linf === 0)
-    ? (zh ? 'L_inf == 0 零损' : 'L_inf == 0 SEALED')
+    ? (zh ? 'L_inf == 0 零损' : 'L_inf == 0 Exact')
     : ('L_inf = ' + String(linf));
 
   const worksVal = zh
@@ -155,9 +161,9 @@ function render(s) {
     : (String(s.store_characters || 0) + 'ch · ' + String(s.store_glossary || 0) + 't');
 
   return (
-    <Col id="telemetry_root" width={-1} gap={10} padding={10} bg={pageBg}>
+    <Col id="quality_root" width={-1} gap={10} padding={10} bg={pageBg}>
       <Card
-        id="optical_seal_card"
+        id="artwork_seal_card"
         width={-1}
         padding={12}
         gap={10}
@@ -170,7 +176,7 @@ function render(s) {
         <Row id="seal_hdr" width={-1} justify="between" alignItems="center" gap={6}>
           <Col gap={2}>
             <Text fontSize={12} bold color={inkCol}>
-              {zh ? '光学不变量封装' : 'OPTICAL INVARIANT SEAL'}
+              {zh ? '原画零损校验' : 'ORIGINAL ARTWORK SEAL'}
             </Text>
             <Text fontSize={10.5} mono color={mutedCol}>
               {(s.page_filename || (zh ? '未选择页面' : 'No page selected')) + ' · ' + (s.format_profile || 'manga_rtl')}
@@ -196,11 +202,11 @@ function render(s) {
             <Text fontSize={11} mono color={mutedCol}>
               {zh
                 ? ('受保护 ' + protectedStr + ' · 网点 ' + (s.halftone_nodes || 0) + ' · 融合 ' + (s.deep_fusion_nodes || 0))
-                : ('Protected: ' + protectedStr + ' · Halftone: ' + (s.halftone_nodes || 0) + ' · Fusion: ' + (s.deep_fusion_nodes || 0))}
+                : ('Protected ' + protectedStr + ' · Halftone ' + (s.halftone_nodes || 0) + ' · Fusion ' + (s.deep_fusion_nodes || 0))}
             </Text>
             <Row width={-1} gap={6} alignItems="center">
               <Text fontSize={10.5} mono color={mutedCol}>
-                {zh ? '复核通过率' : 'Review Clear'}
+                {zh ? '复核进度' : 'Review Progress'}
               </Text>
               <Spacer />
               <Text fontSize={10.5} bold mono color={reviewNodes > 0 ? amberCol : emeraldCol}>
@@ -215,7 +221,7 @@ function render(s) {
       <Box id="metrics_grid" width={-1} gridCols={2} gap={8}>
         <MetricTile
           id="m_analyze"
-          label={zh ? '分析耗时' : 'ANALYZE PASS'}
+          label={zh ? '分析耗时' : 'ANALYZE TIME'}
           value={(s.analyze_ms || 0).toFixed(1) + ' ms'}
           accent={primaryCol}
           cardBg={cardBg}
@@ -225,7 +231,7 @@ function render(s) {
         />
         <MetricTile
           id="m_render"
-          label={zh ? '排版渲染' : 'TYPESET RENDER'}
+          label={zh ? '排版耗时' : 'TYPESET TIME'}
           value={(s.render_ms || 0).toFixed(1) + ' ms'}
           accent={impactCol}
           cardBg={cardBg}
@@ -235,7 +241,7 @@ function render(s) {
         />
         <MetricTile
           id="m_works"
-          label={zh ? '作品库' : 'ARCHIVE WORKS'}
+          label={zh ? '作品 / 页数' : 'WORKS / PAGES'}
           value={worksVal}
           accent={cyanCol}
           cardBg={cardBg}
@@ -256,48 +262,38 @@ function render(s) {
       </Box>
 
       <Card
-        id="gpu_slot_card"
-        width={-1}
-        padding={10}
-        gap={6}
-        bg={cardBg}
-        borderColor={strongBd}
-        borderWidth={1.5}
-        radius={10}
-        shadows={[{ x: 3, y: 3, blur: 0, spread: 0, color: shadowCol }]}
-      >
-        <Slot id="gpu_bars_native" name="gpu-bars" width={-1} height={94} />
-      </Card>
-
-      <Card
         id="engine_status_card"
         width={-1}
         padding={10}
-        gap={6}
+        gap={7}
         bg={chromeBg}
         borderColor={borderCol}
         borderWidth={1}
         radius={8}
       >
         <Text fontSize={11} bold color={inkCol}>
-          {zh ? '运行平面' : 'RUNTIME PLANES'}
+          {zh ? '引擎与模型状态' : 'ENGINE & MODELS'}
         </Text>
         <Row width={-1} gap={6} alignItems="center">
           <Badge variant={engineOk ? 'success' : 'warning'} dot>
-            {engineOk ? (zh ? '算子在线' : 'ENGINE ONLINE') : (zh ? '演示 / 离线' : 'DEMO / OFFLINE')}
+            {engineOk ? (zh ? '视觉引擎就绪' : 'Engine Ready') : (zh ? '引擎待机' : 'Engine Standby')}
           </Badge>
           <Badge variant={llmOk ? 'info' : 'outline'}>
-            {llmOk ? (zh ? 'LLM 就绪' : 'LLM READY') : (zh ? '未配 LLM' : 'NO LLM')}
+            {llmOk ? (zh ? '翻译模型就绪' : 'LLM Ready') : (zh ? '未配模型' : 'No LLM')}
           </Badge>
         </Row>
         <Divider />
         <Row width={-1} justify="between">
-          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '计算设备' : 'Device'}</Text>
+          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '计算设备' : 'Compute Device'}</Text>
           <Text fontSize={10.5} mono color={inkCol}>{gpuLabel}</Text>
         </Row>
         <Row width={-1} justify="between">
-          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '当前模型' : 'Model'}</Text>
+          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '翻译模型' : 'Active LLM'}</Text>
           <Text fontSize={10.5} mono color={inkCol}>{llmLabel}</Text>
+        </Row>
+        <Row width={-1} justify="between">
+          <Text fontSize={10.5} mono color={mutedCol}>{zh ? '视觉模型' : 'Visual Models'}</Text>
+          <Text fontSize={10.5} mono color={modelsKnown && !modelsReady ? amberCol : inkCol}>{modelsVal}</Text>
         </Row>
       </Card>
     </Col>
@@ -320,22 +316,17 @@ void StudioInlayPanels::init(etch::Context* ctx) noexcept {
         narrative_doc_ = inlay::create_doc(ctx, &cfg);
     }
 
-    if (!telemetry_surface_) {
+    if (!quality_surface_) {
         InlaySurfaceDesc sdesc = inlay::surface_desc_default();
         sdesc.disable_jsx = false;
-        telemetry_surface_ = inlay::create_surface(ctx, &sdesc);
-        if (telemetry_surface_) {
-            inlay::surface_bind_slot(
-                telemetry_surface_,
-                ETCH_STR_LIT("gpu-bars"),
-                &StudioInlayPanels::render_gpu_bars_slot_,
-                this);
+        quality_surface_ = inlay::create_surface(ctx, &sdesc);
+        if (quality_surface_) {
             const EtchStr script_str{
-                kTelemetryTsxScript,
-                static_cast<uint32_t>(sizeof(kTelemetryTsxScript) - 1u),
+                kQualityTsxScript,
+                static_cast<uint32_t>(sizeof(kQualityTsxScript) - 1u),
                 true,
             };
-            inlay_surface_set_script(telemetry_surface_, script_str);
+            inlay_surface_set_script(quality_surface_, script_str);
         }
     }
 
@@ -352,17 +343,54 @@ void StudioInlayPanels::shutdown() noexcept {
         inlay_image_loader_destroy(thumb_loader_);
         thumb_loader_ = nullptr;
     }
-    if (telemetry_surface_) {
-        inlay_surface_destroy(telemetry_surface_);
-        telemetry_surface_ = nullptr;
+    if (quality_surface_) {
+        inlay_surface_destroy(quality_surface_);
+        quality_surface_ = nullptr;
     }
     if (narrative_doc_) {
         inlay_doc_destroy(narrative_doc_);
         narrative_doc_ = nullptr;
     }
     last_narrative_md_.clear();
-    last_telemetry_json_.clear();
+    last_quality_json_.clear();
     ctx_ = nullptr;
+}
+
+void StudioInlayPanels::set_locale(UiLang lang) noexcept {
+    const bool zh = (lang == UiLang::Zh);
+    InlayUiStringsDesc ui = inlay::ui_strings_desc_default();
+    if (zh) {
+        ui.copy = ETCH_STR_LIT("复制");
+        ui.copied = ETCH_STR_LIT("已复制");
+        ui.select_placeholder = ETCH_STR_LIT("请选择...");
+        ui.menu_label = ETCH_STR_LIT("菜单");
+        ui.back_label = ETCH_STR_LIT("返回");
+        ui.prev_label = ETCH_STR_LIT("上一页");
+        ui.next_label = ETCH_STR_LIT("下一页");
+        ui.field_required = ETCH_STR_LIT("此项为必填");
+        ui.no_results = ETCH_STR_LIT("暂无结果");
+        ui.search_placeholder = ETCH_STR_LIT("搜索...");
+        ui.close_label = ETCH_STR_LIT("关闭");
+    } else {
+        ui.copy = ETCH_STR_LIT("Copy");
+        ui.copied = ETCH_STR_LIT("Copied");
+        ui.select_placeholder = ETCH_STR_LIT("Select...");
+        ui.menu_label = ETCH_STR_LIT("Menu");
+        ui.back_label = ETCH_STR_LIT("Back");
+        ui.prev_label = ETCH_STR_LIT("Previous");
+        ui.next_label = ETCH_STR_LIT("Next");
+        ui.field_required = ETCH_STR_LIT("Required");
+        ui.no_results = ETCH_STR_LIT("No results");
+        ui.search_placeholder = ETCH_STR_LIT("Search...");
+        ui.close_label = ETCH_STR_LIT("Close");
+    }
+    if (narrative_doc_) {
+        inlay::doc_set_ui_strings(narrative_doc_, &ui);
+    }
+    if (quality_surface_) {
+        inlay::surface_set_locale(quality_surface_, zh ? ETCH_STR_LIT("zh-CN") : ETCH_STR_LIT("en-US"));
+        inlay::surface_set_ui_strings(quality_surface_, &ui);
+    }
 }
 
 void StudioInlayPanels::sync_narrative_doc(
@@ -509,9 +537,9 @@ void StudioInlayPanels::sync_narrative_doc(
         }
     } else {
         if (zh) {
-            md << "尚未加载页面。请在左侧选择漫画页面，或运行 `--demo` 查看光学不变量（$L_\\infty = 0$）与阅读顺序图谱。\n";
+            md << "尚未加载页面。请在左侧选择漫画页面，或点击「导入漫画」开始处理。\n";
         } else {
-            md << "No active page loaded. Select a manga page or run `--demo` to inspect optical invariants ($L_\\infty = 0$) and reading-order DAGs.\n";
+            md << "No active page loaded. Select a manga page on the left or click Import Manga to begin.\n";
         }
     }
 
@@ -583,36 +611,17 @@ InlayDocResult StudioInlayPanels::render_narrative_doc(
     return inlay::doc_view(narrative_doc_, &vd);
 }
 
-void StudioInlayPanels::sync_telemetry_state(
+void StudioInlayPanels::sync_quality_state(
     const PageDomModel* page,
     const HealthInfo& health,
     const StoreStats& stats,
+    const SetupStatus& setup,
+    bool setup_loaded,
     const MangaPalette& palette,
-    const etch::FrameStats& frame_stats,
     UiLang lang)
 {
-    slot_snapshot_.draw_calls = frame_stats.draw_call_count;
-    slot_snapshot_.prim_count = frame_stats.prim_count;
-    slot_snapshot_.arena_kb = static_cast<float>(frame_stats.arena_used_bytes) / 1024.0f;
-    slot_snapshot_.frame_ms = static_cast<float>(frame_stats.layout_ms + frame_stats.gpu_submit_ms);
-    slot_snapshot_.ui_lang = lang;
-    slot_snapshot_.palette = palette;
-    if (page) {
-        slot_snapshot_.unmasked_linf = page->metrics.unmasked_linf;
-        slot_snapshot_.bit_exact_ratio = page->metrics.bit_exact_unmasked_ratio;
-        slot_snapshot_.analyze_ms = page->metrics.analyze_ms;
-        slot_snapshot_.render_ms = page->metrics.render_ms;
-    } else {
-        slot_snapshot_.unmasked_linf = 0;
-        slot_snapshot_.bit_exact_ratio = 1.0;
-        slot_snapshot_.analyze_ms = 0.0;
-        slot_snapshot_.render_ms = 0.0;
-    }
+    if (!quality_surface_) return;
 
-    if (!telemetry_surface_) return;
-
-    // Build deterministic domain-only JSON so unchanged frames produce identical JSON
-    // and execute STRICTLY ZERO QuickJS-NG ticks!
     JsonValue j = JsonValue::object();
     j.set("dark", palette.dark);
     j.set("lang", ui_lang_code(lang));
@@ -646,167 +655,37 @@ void StudioInlayPanels::sync_telemetry_state(
     j.set("gpu_name", health.gpu_name);
     j.set("active_device", health.active_device);
     j.set("llm_model", health.llm_model);
+    j.set("setup_loaded", setup_loaded);
+    j.set("models_ready", setup.models_ready);
+    j.set("models_total", static_cast<int>(setup.models.size()));
+    j.set("models_ready_count", setup.ready_model_count());
     j.set("store_works", stats.works);
     j.set("store_pages", stats.pages);
     j.set("store_characters", stats.characters);
     j.set("store_glossary", stats.glossary_size);
 
     const std::string next_json = j.dump(false);
-    if (next_json == last_telemetry_json_) {
+    if (next_json == last_quality_json_) {
         return;
     }
-    last_telemetry_json_ = next_json;
-    inlay_surface_set_state_json(telemetry_surface_, to_c_str(last_telemetry_json_));
+    last_quality_json_ = next_json;
+    inlay_surface_set_state_json(quality_surface_, to_c_str(last_quality_json_));
 }
 
-void StudioInlayPanels::render_gpu_bars_slot_(
-    InlaySurface*,
-    uint32_t,
-    float width_px,
-    float height_px,
-    EtchStr,
-    void* user_data) noexcept
-{
-    auto* self = static_cast<StudioInlayPanels*>(user_data);
-    if (!self) return;
-    const GpuSlotSnapshot& snap = self->slot_snapshot_;
-    const MangaPalette& p = snap.palette;
-    const StudioFonts& f = snap.fonts;
-
-    const float w = (width_px > 40.0f) ? width_px : 260.0f;
-    const float h = (height_px > 40.0f) ? height_px : 94.0f;
-
-    etch::begin_box({
-        .axis = etch::Axis::Col,
-        .width = etch::Sizing::grow(),
-        .height = etch::Sizing::fixed(h),
-    });
-
-    const UiLang lang = snap.ui_lang;
-    etch::draw_text({
-        .text = tr(lang, "零拷贝 GPU 插槽", "ETCH GPU SLOT · ZERO-COPY"),
-        .pos = {0.0f, 7.0f},
-        .font_id = f.bold,
-        .size = 10.5f,
-        .color = p.ink,
-        .align_x = etch::AlignX::Left,
-        .align_y = etch::AlignY::Center,
-    });
-
-    const bool sealed = (snap.unmasked_linf == 0);
-    const etch::Color seal_col = sealed ? p.emerald : p.danger;
-    const etch::Str seal_txt = sealed
-        ? tr(lang, "L_inf == 0 通过", "L_inf == 0 OK")
-        : tr(lang, "L_inf 越界", "L_inf VIOLATION");
-    const etch::Vec2 seal_sz = etch::measure_text(seal_txt, f.mono, 9.5f);
-    const float seal_w = std::clamp(seal_sz.x + 16.0f, 92.0f, std::max(96.0f, w * 0.56f));
-    etch::draw_rect({
-        .rect = {w - seal_w, 0.0f, seal_w, 17.0f},
-        .fill = with_alpha(seal_col, p.dark ? 48u : 32u),
-        .radius = etch::Corners::all(8.5f),
-        .border_color = seal_col,
-        .border_width = 1.0f,
-    });
-    etch::draw_text({
-        .text = seal_txt,
-        .pos = {w - seal_w * 0.5f, 8.5f},
-        .font_id = f.mono,
-        .size = 9.5f,
-        .color = seal_col,
-        .align_x = etch::AlignX::Center,
-        .align_y = etch::AlignY::Center,
-    });
-
-    const uint16_t label_font = (lang == UiLang::Zh) ? f.sans : f.mono;
-    auto draw_bar = [&](float y, etch::Str label, const char* val, float frac, etch::Color fill_col) noexcept {
-        etch::draw_text({
-            .text = label,
-            .pos = {0.0f, y},
-            .font_id = label_font,
-            .size = 10.0f,
-            .color = p.ink_muted,
-            .align_x = etch::AlignX::Left,
-            .align_y = etch::AlignY::Top,
-        });
-        etch::draw_text({
-            .text = etch::str_cstr(val),
-            .pos = {w, y},
-            .font_id = f.mono,
-            .size = 10.0f,
-            .color = p.ink,
-            .align_x = etch::AlignX::Right,
-            .align_y = etch::AlignY::Top,
-        });
-        const float bar_y = y + 13.5f;
-        const float bar_h = 6.0f;
-        etch::draw_rect({
-            .rect = {0.0f, bar_y, w, bar_h},
-            .fill = p.chrome,
-            .radius = etch::Corners::all(3.0f),
-            .border_color = p.border,
-            .border_width = 0.75f,
-        });
-        const float fill_w = std::max(4.0f, w * clampf(frac, 0.0f, 1.0f));
-        etch::draw_rect({
-            .rect = {0.0f, bar_y, fill_w, bar_h},
-            .fill = fill_col,
-            .radius = etch::Corners::all(3.0f),
-        });
-    };
-
-    char dc_buf[64] = {};
-    if (lang == UiLang::Zh) {
-        std::snprintf(dc_buf, sizeof(dc_buf), "%u 批次 · %u 图元", snap.draw_calls, snap.prim_count);
-    } else {
-        std::snprintf(dc_buf, sizeof(dc_buf), "%u DC · %u prims", snap.draw_calls, snap.prim_count);
-    }
-    draw_bar(22.0f, tr(lang, "绘制批次", "DRAW BATCH"), dc_buf, static_cast<float>(snap.prim_count) / 1024.0f, p.primary);
-
-    char arena_buf[48] = {};
-    std::snprintf(arena_buf, sizeof(arena_buf), "%.1f KB", snap.arena_kb);
-    draw_bar(46.0f, tr(lang, "帧内存池", "FRAME ARENA"), arena_buf, snap.arena_kb / 256.0f, p.cyan);
-
-    char ms_buf[64] = {};
-    if (lang == UiLang::Zh) {
-        std::snprintf(ms_buf, sizeof(ms_buf), "%.2f ms 界面 · %.1f ms Z1", snap.frame_ms, snap.render_ms);
-    } else {
-        std::snprintf(ms_buf, sizeof(ms_buf), "%.2f ms UI · %.1f ms Z1", snap.frame_ms, snap.render_ms);
-    }
-    draw_bar(70.0f, tr(lang, "帧延迟", "LATENCY"), ms_buf, snap.frame_ms / 16.67f, p.impact);
-
-    etch::end_box();
-}
-
-void StudioInlayPanels::render_telemetry_surface(
+void StudioInlayPanels::render_quality_surface(
     etch::Context*,
-    const MangaPalette& palette,
-    const StudioFonts& fonts,
+    const MangaPalette&,
+    const StudioFonts&,
     float avail_width,
     float avail_height) noexcept
 {
-    if (!telemetry_surface_) return;
-    slot_snapshot_.palette = palette;
-    slot_snapshot_.fonts = fonts;
+    if (!quality_surface_) return;
 
     InlaySurfaceViewDesc vd = inlay::surface_view_desc_default();
-    vd.id = etch::id("prismt_telemetry_inlay_surface");
+    vd.id = etch::id("prismt_quality_surface");
     vd.width_px = avail_width;
     vd.height_px = avail_height;
-    inlay::surface_view(telemetry_surface_, &vd);
-
-    if (inlay::surface_inspector_open(telemetry_surface_)) {
-        inlay::surface_inspector_overlay(telemetry_surface_, 340.0f);
-    }
-}
-
-void StudioInlayPanels::set_inspector_open(bool open) noexcept {
-    if (telemetry_surface_) {
-        inlay::surface_set_inspector_open(telemetry_surface_, open);
-    }
-}
-
-bool StudioInlayPanels::inspector_open() const noexcept {
-    return telemetry_surface_ ? inlay::surface_inspector_open(telemetry_surface_) : false;
+    inlay::surface_view(quality_surface_, &vd);
 }
 
 bool StudioInlayPanels::request_thumb_memory(
@@ -847,13 +726,13 @@ uint32_t StudioInlayPanels::thumb_epoch() const noexcept {
     return thumb_loader_ ? inlay_image_loader_epoch(thumb_loader_) : 0u;
 }
 
-InlaySurfaceStats StudioInlayPanels::telemetry_stats() const noexcept {
-    return telemetry_surface_ ? inlay_surface_stats(telemetry_surface_) : InlaySurfaceStats{};
+InlaySurfaceStats StudioInlayPanels::quality_stats() const noexcept {
+    return quality_surface_ ? inlay_surface_stats(quality_surface_) : InlaySurfaceStats{};
 }
 
-std::string StudioInlayPanels::telemetry_error() const {
-    if (!telemetry_surface_) return {};
-    const EtchStr e = inlay_surface_error(telemetry_surface_);
+std::string StudioInlayPanels::quality_error() const {
+    if (!quality_surface_) return {};
+    const EtchStr e = inlay_surface_error(quality_surface_);
     return (e.chars && e.length > 0u) ? std::string(e.chars, e.length) : std::string{};
 }
 

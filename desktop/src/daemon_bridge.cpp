@@ -41,6 +41,15 @@ std::wstring utf8_to_wide_path(std::string_view s) {
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
     return out;
 }
+
+std::string wide_to_utf8_path(std::wstring_view ws) {
+    if (ws.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
 #endif
 
 std::filesystem::path utf8_to_fs_path(std::string_view s) {
@@ -49,6 +58,37 @@ std::filesystem::path utf8_to_fs_path(std::string_view s) {
 #else
     return std::filesystem::path(s);
 #endif
+}
+
+std::string fs_path_to_utf8(const std::filesystem::path& p) {
+#ifdef _WIN32
+    return wide_to_utf8_path(p.wstring());
+#else
+    return p.string();
+#endif
+}
+
+std::string sanitize_export_stem(std::string_view filename, int index_one_based) {
+    std::string stem = fs_path_to_utf8(utf8_to_fs_path(filename).stem());
+    std::string cleaned;
+    cleaned.reserve(stem.size());
+    for (unsigned char c : stem) {
+        if (c < 0x20u || c == '<' || c == '>' || c == ':' || c == '"' ||
+            c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+            cleaned.push_back('_');
+        } else {
+            cleaned.push_back(static_cast<char>(c));
+        }
+    }
+    while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.')) {
+        cleaned.pop_back();
+    }
+    char prefix[24] = {};
+    std::snprintf(prefix, sizeof(prefix), "%03d_", index_one_based);
+    if (cleaned.empty()) {
+        return std::string(prefix) + "page.png";
+    }
+    return std::string(prefix) + cleaned + ".png";
 }
 
 bool write_file_atomic(const std::string& dst_utf8, const std::string& data, std::string& out_err) {
@@ -342,6 +382,11 @@ uint32_t DaemonBridge::refresh_bootstrap() {
                 parse_sources_response(p.value, payload.sources, payload.builtin_sources);
             }
         }
+        if (const auto r_setup = http_.get("/api/v1/setup/status", 10000); r_setup.ok()) {
+            if (auto p = parse_json(r_setup.body); p.ok) {
+                payload.setup_status = parse_setup_status(p.value);
+            }
+        }
 
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
@@ -405,6 +450,9 @@ uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
 
         if (const auto r_raw = http_.get(base + "/raw", 30000); r_raw.ok()) {
             payload.raw_png = string_to_bytes(r_raw.body);
+        }
+        if (const auto r_clean = http_.get(base + "/clean", 30000); r_clean.ok()) {
+            payload.clean_png = string_to_bytes(r_clean.body);
         }
         if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
             payload.composite_png = string_to_bytes(r_comp.body);
@@ -781,6 +829,29 @@ uint32_t DaemonBridge::upsert_glossary(int64_t work_id, const GlossaryTerm& term
     });
 }
 
+uint32_t DaemonBridge::delete_glossary(int64_t work_id, int64_t term_id) {
+    return enqueue([this, work_id, term_id](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<PersonasUpdatedPayload>();
+        payload.work_id = work_id;
+        payload.label = "glossary_deleted";
+
+        const auto r = http_.del("/api/v1/works/" + std::to_string(work_id) + "/glossary/" + std::to_string(term_id), 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "delete glossary failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
+            if (auto parsed = parse_json(r_p.body); parsed.ok) {
+                payload.personas = parse_personas(parsed.value);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
 uint32_t DaemonBridge::upsert_character(int64_t work_id, const Character& character) {
     const std::string body = serialize_character(character).dump();
     return enqueue([this, work_id, body](uint32_t req_id) {
@@ -805,6 +876,29 @@ uint32_t DaemonBridge::upsert_character(int64_t work_id, const Character& charac
     });
 }
 
+uint32_t DaemonBridge::delete_character(int64_t work_id, int64_t char_id) {
+    return enqueue([this, work_id, char_id](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<PersonasUpdatedPayload>();
+        payload.work_id = work_id;
+        payload.label = "character_deleted";
+
+        const auto r = http_.del("/api/v1/works/" + std::to_string(work_id) + "/characters/" + std::to_string(char_id), 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "delete character failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
+            if (auto parsed = parse_json(r_p.body); parsed.ok) {
+                payload.personas = parse_personas(parsed.value);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
 uint32_t DaemonBridge::upsert_relation(int64_t work_id, const CharacterRelation& relation) {
     const std::string body = serialize_relation(relation).dump();
     return enqueue([this, work_id, body](uint32_t req_id) {
@@ -816,6 +910,32 @@ uint32_t DaemonBridge::upsert_relation(int64_t work_id, const CharacterRelation&
         const auto r = http_.post_json("/api/v1/works/" + std::to_string(work_id) + "/relations", body, 15000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "upsert relation failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (const auto r_p = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000); r_p.ok()) {
+            if (auto parsed = parse_json(r_p.body); parsed.ok) {
+                payload.personas = parse_personas(parsed.value);
+            }
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::delete_relation(int64_t work_id, int64_t from_id, int64_t to_id) {
+    return enqueue([this, work_id, from_id, to_id](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<PersonasUpdatedPayload>();
+        payload.work_id = work_id;
+        payload.label = "relation_deleted";
+
+        const std::string url = "/api/v1/works/" + std::to_string(work_id) +
+                                "/relations?from_char_id=" + std::to_string(from_id) +
+                                "&to_char_id=" + std::to_string(to_id);
+        const auto r = http_.del(url, 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "delete relation failed");
             post_event_with_id(req_id, std::move(ev));
             return;
         }
@@ -922,6 +1042,140 @@ uint32_t DaemonBridge::export_file(std::string url_path, std::string save_to_dis
         }
         payload.bytes_written = r.body.size();
         ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::batch_export_work_pngs(int64_t work_id, std::vector<PageSummary> pages, std::string target_dir) {
+    return enqueue([this, work_id, pages = std::move(pages), target_dir = std::move(target_dir)](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<BatchExportedPayload>();
+        payload.target_dir = target_dir;
+
+        std::vector<PageSummary> list = pages;
+        if (list.empty() && work_id > 0) {
+            const auto r_pg = http_.get("/api/v1/pages?work_id=" + std::to_string(work_id), 20000);
+            if (r_pg.ok()) {
+                if (auto parsed = parse_json(r_pg.body); parsed.ok) {
+                    list = parse_pages_response(parsed.value);
+                }
+            }
+        }
+        if (list.empty()) {
+            ev.error = "no pages available to export";
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+
+        const std::filesystem::path dir_path = utf8_to_fs_path(target_dir);
+        std::error_code ec;
+        std::filesystem::create_directories(dir_path, ec);
+        if (ec) {
+            ev.error = "failed to create export directory: " + ec.message();
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+
+        for (size_t i = 0u; i < list.size(); ++i) {
+            if (stop_flag_.load(std::memory_order_acquire)) break;
+            const auto& pg = list[i];
+            const auto r = http_.get("/api/v1/pages/" + std::to_string(pg.id) + "/composite", 60000);
+            if (!r.ok() || r.body.empty()) {
+                ++payload.skipped_count;
+                continue;
+            }
+            const std::string out_name = sanitize_export_stem(pg.filename, static_cast<int>(i) + 1);
+            const std::string out_full = fs_path_to_utf8(dir_path / utf8_to_fs_path(out_name));
+            std::string write_err;
+            if (!write_file_atomic(out_full, r.body, write_err)) {
+                ev.error = std::move(write_err);
+                post_event_with_id(req_id, std::move(ev));
+                return;
+            }
+            ++payload.exported_count;
+            payload.total_bytes += r.body.size();
+        }
+
+        if (payload.exported_count == 0) {
+            ev.error = "no completed composite pages were available to export";
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::fetch_setup_status() {
+    return enqueue([this](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<SetupStatusLoadedPayload>();
+        const auto r = http_.get("/api/v1/setup/status", 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "fetch setup status failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid setup status JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        payload.status = parse_setup_status(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::start_setup_install(std::string profile, bool install_runtime, bool download_models) {
+    JsonValue body_json = JsonValue::object();
+    body_json.set("profile", profile.empty() ? std::string("auto") : std::move(profile));
+    body_json.set("install_runtime", install_runtime);
+    body_json.set("download_models", download_models);
+    const std::string body = body_json.dump();
+
+    return enqueue([this, body](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<SetupStatusLoadedPayload>();
+        payload.from_install_start = true;
+        const auto r = http_.post_json("/api/v1/setup/install", body, 30000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "start setup install failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        if (auto parsed = parse_json(r.body); parsed.ok) {
+            payload.status = parse_setup_status(parsed.value);
+        }
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::check_for_updates() {
+    return enqueue([this](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<UpdateCheckedPayload>();
+        const auto r = http_.get("/api/v1/update/check", 20000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "update check failed");
+            payload.result.checked = true;
+            payload.result.error = ev.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid update check JSON: " + parsed.error;
+            payload.result.checked = true;
+            payload.result.error = ev.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        payload.result = parse_update_check(parsed.value);
+        ev.ok = payload.result.error.empty();
+        if (!ev.ok) ev.error = payload.result.error;
         post_event_with_id(req_id, std::move(ev));
     });
 }

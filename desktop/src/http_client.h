@@ -91,11 +91,40 @@ private:
     std::atomic<uint64_t> sse_epoch_{0u};
 };
 
+class ManagedDaemonProcess {
+public:
+    ManagedDaemonProcess() = default;
+    ~ManagedDaemonProcess();
+
+    ManagedDaemonProcess(const ManagedDaemonProcess&) = delete;
+    ManagedDaemonProcess& operator=(const ManagedDaemonProcess&) = delete;
+    ManagedDaemonProcess(ManagedDaemonProcess&& other) noexcept;
+    ManagedDaemonProcess& operator=(ManagedDaemonProcess&& other) noexcept;
+
+    bool running() const noexcept;
+    void terminate() noexcept;
+
+private:
+    friend bool launch_local_prismtd(
+        const std::string& repo_root,
+        const std::string& listen_addr,
+        std::string* out_error,
+        ManagedDaemonProcess* out_handle);
+
+    uintptr_t job_handle_ = 0u;
+    uintptr_t process_handle_ = 0u;
+};
+
+std::string executable_directory_utf8();
+bool is_local_server_url(std::string_view url) noexcept;
+bool is_daemon_listening(const std::string& base_url, int timeout_ms = 350);
+
 std::string discover_local_admin_token(const std::string& hint_dir = {});
 
 bool launch_local_prismtd(
     const std::string& repo_root,
     const std::string& listen_addr = "127.0.0.1:3090",
-    std::string* out_error = nullptr);
+    std::string* out_error = nullptr,
+    ManagedDaemonProcess* out_handle = nullptr);
 
 }

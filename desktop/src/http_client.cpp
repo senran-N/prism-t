@@ -745,6 +745,106 @@ void HttpClient::stream_sse(
 #endif
 }
 
+std::string executable_directory_utf8() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len > 0u && len < std::size(buf)) {
+        const std::filesystem::path exe_path(std::wstring_view(buf, len));
+        if (exe_path.has_parent_path()) {
+            return wide_to_utf8(exe_path.parent_path().wstring());
+        }
+    }
+#endif
+    return {};
+}
+
+bool is_local_server_url(std::string_view url) noexcept {
+    std::string_view s = url;
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    if (const size_t pos = s.find("://"); pos != std::string_view::npos) {
+        s.remove_prefix(pos + 3u);
+    }
+    if (const size_t slash = s.find('/'); slash != std::string_view::npos) {
+        s = s.substr(0u, slash);
+    }
+    std::string_view host = s;
+    if (!host.empty() && host.front() == '[') {
+        if (const size_t rb = host.find(']'); rb != std::string_view::npos) {
+            host = host.substr(0u, rb + 1u);
+        }
+    } else if (const size_t colon = host.rfind(':'); colon != std::string_view::npos) {
+        host = host.substr(0u, colon);
+    }
+    return is_loopback_host(host);
+}
+
+bool is_daemon_listening(const std::string& base_url, int timeout_ms) {
+    HttpClient probe(base_url, {});
+    const int t = std::clamp(timeout_ms, 100, 5000);
+    probe.set_timeouts_ms(t, t, t, t);
+    const HttpResponse r = probe.get("/api/v1/health", t);
+    return r.error.empty() && r.status > 0;
+}
+
+ManagedDaemonProcess::~ManagedDaemonProcess() {
+    terminate();
+}
+
+ManagedDaemonProcess::ManagedDaemonProcess(ManagedDaemonProcess&& other) noexcept
+    : job_handle_(other.job_handle_), process_handle_(other.process_handle_) {
+    other.job_handle_ = 0u;
+    other.process_handle_ = 0u;
+}
+
+ManagedDaemonProcess& ManagedDaemonProcess::operator=(ManagedDaemonProcess&& other) noexcept {
+    if (this != &other) {
+        terminate();
+        job_handle_ = other.job_handle_;
+        process_handle_ = other.process_handle_;
+        other.job_handle_ = 0u;
+        other.process_handle_ = 0u;
+    }
+    return *this;
+}
+
+bool ManagedDaemonProcess::running() const noexcept {
+#ifdef _WIN32
+    if (process_handle_ == 0u) return false;
+    DWORD exit_code = 0;
+    if (!GetExitCodeProcess(reinterpret_cast<HANDLE>(process_handle_), &exit_code)) {
+        return false;
+    }
+    return exit_code == STILL_ACTIVE;
+#else
+    return false;
+#endif
+}
+
+void ManagedDaemonProcess::terminate() noexcept {
+#ifdef _WIN32
+    if (job_handle_ != 0u) {
+        HANDLE hjob = reinterpret_cast<HANDLE>(job_handle_);
+        TerminateJobObject(hjob, 0u);
+        CloseHandle(hjob);
+        job_handle_ = 0u;
+    }
+    if (process_handle_ != 0u) {
+        HANDLE hproc = reinterpret_cast<HANDLE>(process_handle_);
+        DWORD exit_code = 0;
+        if (GetExitCodeProcess(hproc, &exit_code) && exit_code == STILL_ACTIVE) {
+            TerminateProcess(hproc, 0u);
+        }
+        WaitForSingleObject(hproc, 1200u);
+        CloseHandle(hproc);
+        process_handle_ = 0u;
+    }
+#else
+    job_handle_ = 0u;
+    process_handle_ = 0u;
+#endif
+}
+
 std::string discover_local_admin_token(const std::string& hint_dir) {
     if (const char* env_tok = std::getenv("PRISM_T_ADMIN_TOKEN")) {
         const std::string t = trim_ascii(env_tok);
@@ -752,6 +852,16 @@ std::string discover_local_admin_token(const std::string& hint_dir) {
     }
 
     std::vector<std::filesystem::path> candidates;
+    const std::string exe_dir = executable_directory_utf8();
+    if (!exe_dir.empty()) {
+#ifdef _WIN32
+        const std::filesystem::path ed(utf8_to_wide(exe_dir));
+#else
+        const std::filesystem::path ed(exe_dir);
+#endif
+        candidates.push_back(ed / "data" / "admin.key");
+        candidates.push_back(ed / "admin.key");
+    }
     if (!hint_dir.empty()) {
 #ifdef _WIN32
         const std::filesystem::path h(utf8_to_wide(hint_dir));
@@ -761,6 +871,13 @@ std::string discover_local_admin_token(const std::string& hint_dir) {
         candidates.push_back(h / "data" / "admin.key");
         candidates.push_back(h / "admin.key");
     }
+#ifdef _WIN32
+    if (const wchar_t* local_app = _wgetenv(L"LOCALAPPDATA")) {
+        if (local_app[0] != L'\0') {
+            candidates.push_back(std::filesystem::path(local_app) / L"Prism-T" / L"admin.key");
+        }
+    }
+#endif
     candidates.push_back(std::filesystem::path("data") / "admin.key");
     candidates.push_back(std::filesystem::path("..") / "data" / "admin.key");
     candidates.push_back(std::filesystem::path("..") / ".." / "data" / "admin.key");
@@ -781,15 +898,22 @@ std::string discover_local_admin_token(const std::string& hint_dir) {
 bool launch_local_prismtd(
     const std::string& repo_root,
     const std::string& listen_addr,
-    std::string* out_error)
+    std::string* out_error,
+    ManagedDaemonProcess* out_handle)
 {
 #ifndef _WIN32
     (void)repo_root;
     (void)listen_addr;
+    (void)out_handle;
     if (out_error) *out_error = "launch_local_prismtd is only supported on Windows";
     return false;
 #else
     std::vector<std::filesystem::path> exe_candidates;
+    const std::string exe_dir = executable_directory_utf8();
+    if (!exe_dir.empty()) {
+        const std::filesystem::path ed(utf8_to_wide(exe_dir));
+        exe_candidates.push_back(ed / L"prismtd.exe");
+    }
     if (!repo_root.empty()) {
         const std::filesystem::path root(utf8_to_wide(repo_root));
         exe_candidates.push_back(root / L"prismtd.exe");
@@ -807,36 +931,64 @@ bool launch_local_prismtd(
         }
     }
     if (found_exe.empty()) {
-        if (out_error) *out_error = "prismtd.exe not found in repository root";
+        if (out_error) *out_error = "prismtd.exe not found next to Prism-T.exe or in workspace";
         return false;
     }
 
     const std::wstring wlisten = utf8_to_wide(listen_addr.empty() ? std::string("127.0.0.1:3090") : listen_addr);
     std::wstring cmd = L"\"" + found_exe.wstring() + L"\" serve --listen " + wlisten;
-    std::wstring work_dir = !repo_root.empty()
-                                ? std::filesystem::path(utf8_to_wide(repo_root)).wstring()
-                                : found_exe.parent_path().wstring();
+    std::wstring work_dir = found_exe.parent_path().wstring();
+
+    HANDLE hjob = nullptr;
+    if (out_handle != nullptr) {
+        hjob = CreateJobObjectW(nullptr, nullptr);
+        if (hjob != nullptr) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+                CloseHandle(hjob);
+                hjob = nullptr;
+            }
+        }
+    }
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
+    const DWORD create_flags = (out_handle != nullptr)
+                                   ? (CREATE_NO_WINDOW | CREATE_SUSPENDED)
+                                   : (CREATE_NO_WINDOW | DETACHED_PROCESS);
     const BOOL ok = CreateProcessW(
         found_exe.c_str(),
         cmd.data(),
         nullptr,
         nullptr,
         FALSE,
-        CREATE_NO_WINDOW | DETACHED_PROCESS,
+        create_flags,
         nullptr,
         work_dir.empty() ? nullptr : work_dir.c_str(),
         &si,
         &pi);
     if (!ok) {
+        if (hjob) CloseHandle(hjob);
         if (out_error) *out_error = "CreateProcessW failed: " + format_win32_error(GetLastError());
         return false;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+
+    if (out_handle != nullptr) {
+        if (hjob != nullptr && !AssignProcessToJobObject(hjob, pi.hProcess)) {
+            CloseHandle(hjob);
+            hjob = nullptr;
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+        out_handle->terminate();
+        out_handle->job_handle_ = reinterpret_cast<uintptr_t>(hjob);
+        out_handle->process_handle_ = reinterpret_cast<uintptr_t>(pi.hProcess);
+    } else {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
     return true;
 #endif
 }

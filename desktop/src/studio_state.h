@@ -28,7 +28,7 @@ enum class LeftDockTab : uint8_t {
 enum class RightDockTab : uint8_t {
     Bubble = 0,
     Narrative = 1,
-    Telemetry = 2,
+    Quality = 2,
 };
 
 enum class ActiveModal : uint8_t {
@@ -36,6 +36,7 @@ enum class ActiveModal : uint8_t {
     CommandPalette = 1,
     ImportTranslate = 2,
     Settings = 3,
+    About = 4,
 };
 
 enum class PendingDialogKind : uint8_t {
@@ -45,6 +46,8 @@ enum class PendingDialogKind : uint8_t {
     SavePsd = 3,
     SaveCbz = 4,
     SaveCompositePng = 5,
+    ImportFolder = 6,
+    BatchExportFolder = 7,
 };
 
 enum class ToastLevel : uint8_t {
@@ -67,6 +70,7 @@ struct LaunchOptions {
     StageViewMode initial_view = StageViewMode::Split;
     RightDockTab initial_right_tab = RightDockTab::Bubble;
     LeftDockTab initial_left_tab = LeftDockTab::Works;
+    ActiveModal initial_modal = ActiveModal::None;
     bool open_palette = false;
     bool open_jobs = false;
     bool trigger_burst = false;
@@ -106,11 +110,15 @@ inline constexpr std::array<ColorSwatch, 4> kOutlineColorPresets = {{
 }};
 
 inline constexpr std::array<const char*, 5> kFontCategories = {
-    "gothic", "mincho", "rounded", "brush", "comic",
+    "gothic", "mincho", "rounded", "brush", "comic_sans",
 };
 
 inline constexpr std::array<const char*, 5> kFontCategoryLabels = {
     "Gothic", "Mincho", "Rounded", "Brush", "Comic",
+};
+
+inline constexpr std::array<const char*, 6> kBubbleKinds = {
+    "speech_oval", "shout_spiky", "thought_cloud", "narration_box", "floating_sfx", "diegetic_surface",
 };
 
 inline constexpr std::array<const char*, 2> kOrientations = {
@@ -125,9 +133,29 @@ inline constexpr std::array<const char*, 4> kDeviceOptions = {
     "auto", "cuda", "dml", "cpu",
 };
 
+inline constexpr std::array<const char*, 3> kSetupProfiles = {
+    "auto", "cuda", "cpu",
+};
+
 inline constexpr std::array<const char*, 4> kReasoningEfforts = {
     "omit", "low", "medium", "high",
 };
+
+struct BuiltinLlmProviderPreset {
+    const char* name;
+    const char* base_url;
+    const char* default_model;
+    bool supports_vision;
+};
+
+inline constexpr std::array<BuiltinLlmProviderPreset, 6> kLlmProviderPresets = {{
+    {"OpenAI",      "https://api.openai.com/v1",                               "gpt-4.1-mini",                true},
+    {"DeepSeek",    "https://api.deepseek.com/v1",                             "deepseek-chat",               false},
+    {"Gemini",      "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash",            true},
+    {"OpenRouter",  "https://openrouter.ai/api/v1",                            "google/gemini-2.5-flash",     true},
+    {"SiliconFlow", "https://api.siliconflow.cn/v1",                           "Qwen/Qwen2.5-VL-72B-Instruct", true},
+    {"Ollama",      "http://127.0.0.1:11434/v1",                               "qwen2.5:14b",                 false},
+}};
 
 inline constexpr std::array<const char*, 3> kSourceProbeKinds = {
     "mangadex", "opds", "direct",
@@ -163,19 +191,23 @@ inline int find_cstr_index(const char* const* arr, size_t count, std::string_vie
     return fallback;
 }
 
-inline int match_color_preset(const std::array<int, 4>& rgba, const ColorSwatch* presets, size_t count) noexcept {
-    int best_idx = 0;
-    int best_dist = 1000000;
+inline int find_font_category_index(std::string_view value) noexcept {
+    if (value == "comic" || value == "comic_sans") return 4;
+    return find_cstr_index(kFontCategories.data(), kFontCategories.size(), value, 0);
+}
+
+inline int find_bubble_kind_index(std::string_view value) noexcept {
+    if (value == "shout_burst") return 1;
+    if (value == "free_sfx") return 4;
+    if (value == "diegetic") return 5;
+    return find_cstr_index(kBubbleKinds.data(), kBubbleKinds.size(), value, 0);
+}
+
+inline int find_exact_color_preset(const std::array<int, 4>& rgba, const ColorSwatch* presets, size_t count) noexcept {
     for (size_t i = 0u; i < count; ++i) {
-        const auto& p = presets[i].rgba;
-        const int d = std::abs(rgba[0] - p[0]) + std::abs(rgba[1] - p[1]) +
-                      std::abs(rgba[2] - p[2]) + std::abs(rgba[3] - p[3]);
-        if (d < best_dist) {
-            best_dist = d;
-            best_idx = static_cast<int>(i);
-        }
+        if (presets[i].rgba == rgba) return static_cast<int>(i);
     }
-    return best_idx;
+    return -1;
 }
 
 struct NodeDraft {
@@ -183,11 +215,19 @@ struct NodeDraft {
     char speaker[128] = {};
     int font_category_idx = 0;
     int orientation_idx = 0;
+    int bubble_kind_idx = 0;
     TextTrack track = TextTrack::Primary;
     float outline_width = 0.0f;
     float blend_alpha = 1.0f;
-    int fg_color_preset = 0;
-    int outline_color_preset = 0;
+    float source_font_size_px = 0.0f;
+    std::array<int, 4> orig_fg_rgba = {15, 14, 28, 255};
+    std::array<int, 4> fg_rgba = {15, 14, 28, 255};
+    std::array<int, 4> orig_outline_rgba = {255, 255, 255, 255};
+    std::array<int, 4> outline_rgba = {255, 255, 255, 255};
+    int fg_color_preset = -1;
+    int outline_color_preset = -1;
+    bool fg_modified = false;
+    bool outline_modified = false;
     bool dirty = false;
     int synced_node_idx = -1;
     int64_t synced_page_id = -1;
@@ -197,11 +237,19 @@ struct NodeDraft {
         speaker[0] = '\0';
         font_category_idx = 0;
         orientation_idx = 0;
+        bubble_kind_idx = 0;
         track = TextTrack::Primary;
         outline_width = 0.0f;
         blend_alpha = 1.0f;
-        fg_color_preset = 0;
-        outline_color_preset = 0;
+        source_font_size_px = 0.0f;
+        orig_fg_rgba = {15, 14, 28, 255};
+        fg_rgba = orig_fg_rgba;
+        orig_outline_rgba = {255, 255, 255, 255};
+        outline_rgba = orig_outline_rgba;
+        fg_color_preset = -1;
+        outline_color_preset = -1;
+        fg_modified = false;
+        outline_modified = false;
         dirty = false;
         synced_node_idx = -1;
         synced_page_id = -1;
@@ -210,13 +258,21 @@ struct NodeDraft {
     void sync_from(int64_t page_id, int node_idx, const TextNodeView& node) noexcept {
         copy_str_to_buf(node.target_text, target_text, sizeof(target_text));
         copy_str_to_buf(node.speaker_cluster_id, speaker, sizeof(speaker));
-        font_category_idx = find_cstr_index(kFontCategories.data(), kFontCategories.size(), node.style.font_category, 0);
+        font_category_idx = find_font_category_index(node.style.font_category);
         orientation_idx = find_cstr_index(kOrientations.data(), kOrientations.size(), node.style.orientation, 0);
+        bubble_kind_idx = find_bubble_kind_index(node.bubble_kind);
         track = node.track;
         outline_width = static_cast<float>(std::clamp(node.style.outline_width_px, 0.0, 12.0));
         blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.05, 1.0));
-        fg_color_preset = match_color_preset(node.style.fg_color_rgba, kFgColorPresets.data(), kFgColorPresets.size());
-        outline_color_preset = match_color_preset(node.style.outline_color_rgba, kOutlineColorPresets.data(), kOutlineColorPresets.size());
+        source_font_size_px = static_cast<float>(std::clamp(node.style.source_font_size_px, 0.0, 140.0));
+        orig_fg_rgba = node.style.fg_color_rgba;
+        fg_rgba = orig_fg_rgba;
+        orig_outline_rgba = node.style.outline_color_rgba;
+        outline_rgba = orig_outline_rgba;
+        fg_color_preset = find_exact_color_preset(fg_rgba, kFgColorPresets.data(), kFgColorPresets.size());
+        outline_color_preset = find_exact_color_preset(outline_rgba, kOutlineColorPresets.data(), kOutlineColorPresets.size());
+        fg_modified = false;
+        outline_modified = false;
         dirty = false;
         synced_node_idx = node_idx;
         synced_page_id = page_id;
@@ -225,13 +281,68 @@ struct NodeDraft {
     void apply_to(TextNodeView& node) const {
         node.target_text = target_text;
         node.speaker_cluster_id = speaker;
+        node.bubble_kind = kBubbleKinds[static_cast<size_t>(std::clamp(bubble_kind_idx, 0, static_cast<int>(kBubbleKinds.size()) - 1))];
         node.style.font_category = kFontCategories[static_cast<size_t>(std::clamp(font_category_idx, 0, static_cast<int>(kFontCategories.size()) - 1))];
         node.style.orientation = kOrientations[static_cast<size_t>(std::clamp(orientation_idx, 0, static_cast<int>(kOrientations.size()) - 1))];
         node.track = track;
         node.style.outline_width_px = static_cast<double>(outline_width);
         node.style.blend_alpha = static_cast<double>(blend_alpha);
-        node.style.fg_color_rgba = kFgColorPresets[static_cast<size_t>(std::clamp(fg_color_preset, 0, static_cast<int>(kFgColorPresets.size()) - 1))].rgba;
-        node.style.outline_color_rgba = kOutlineColorPresets[static_cast<size_t>(std::clamp(outline_color_preset, 0, static_cast<int>(kOutlineColorPresets.size()) - 1))].rgba;
+        node.style.source_font_size_px = (source_font_size_px > 0.5f) ? static_cast<double>(source_font_size_px) : 0.0;
+        node.style.fg_color_rgba = fg_rgba;
+        node.style.outline_color_rgba = outline_rgba;
+    }
+};
+
+struct DomUndoSnapshot {
+    PageDomModel dom;
+    int selected_node_idx = -1;
+};
+
+struct DomUndoStack {
+    static constexpr size_t kMaxDepth = 30u;
+    std::vector<DomUndoSnapshot> undo_stack;
+    std::vector<DomUndoSnapshot> redo_stack;
+
+    void clear() noexcept {
+        undo_stack.clear();
+        redo_stack.clear();
+    }
+
+    bool can_undo() const noexcept { return !undo_stack.empty(); }
+    bool can_redo() const noexcept { return !redo_stack.empty(); }
+
+    void push(const PageDomModel& current, int selected_idx) {
+        undo_stack.push_back(DomUndoSnapshot{current, selected_idx});
+        if (undo_stack.size() > kMaxDepth) {
+            undo_stack.erase(undo_stack.begin());
+        }
+        redo_stack.clear();
+    }
+
+    bool undo(PageDomModel& current, int& selected_idx) {
+        if (undo_stack.empty()) return false;
+        redo_stack.push_back(DomUndoSnapshot{current, selected_idx});
+        if (redo_stack.size() > kMaxDepth) {
+            redo_stack.erase(redo_stack.begin());
+        }
+        DomUndoSnapshot prev = std::move(undo_stack.back());
+        undo_stack.pop_back();
+        current = std::move(prev.dom);
+        selected_idx = prev.selected_node_idx;
+        return true;
+    }
+
+    bool redo(PageDomModel& current, int& selected_idx) {
+        if (redo_stack.empty()) return false;
+        undo_stack.push_back(DomUndoSnapshot{current, selected_idx});
+        if (undo_stack.size() > kMaxDepth) {
+            undo_stack.erase(undo_stack.begin());
+        }
+        DomUndoSnapshot next = std::move(redo_stack.back());
+        redo_stack.pop_back();
+        current = std::move(next.dom);
+        selected_idx = next.selected_node_idx;
+        return true;
     }
 };
 
@@ -250,6 +361,7 @@ struct SettingsDraft {
     int device_idx = 0;
     int max_concurrency = 1;
     char target_lang[32] = "zh-CN";
+    char proxy_url[256] = {};
     char llm_base_url[512] = {};
     char llm_api_key[256] = {};
     char llm_model[256] = {};
@@ -263,6 +375,9 @@ struct SettingsDraft {
     char server_url[256] = "http://127.0.0.1:3090";
     char admin_token[256] = {};
     int preset_idx = -1;
+    int builtin_provider_idx = -1;
+    bool show_local_presets = false;
+    bool show_advanced_connection = false;
     bool loaded = false;
     bool saving = false;
     bool testing = false;
@@ -275,6 +390,7 @@ struct SettingsDraft {
         max_concurrency = std::clamp(b.settings.max_concurrency, 1, 8);
         copy_str_to_buf(b.settings.target_lang.empty() ? std::string_view("zh-CN") : std::string_view(b.settings.target_lang),
                         target_lang, sizeof(target_lang));
+        copy_str_to_buf(b.settings.proxy_url, proxy_url, sizeof(proxy_url));
         copy_str_to_buf(b.settings.llm_base_url, llm_base_url, sizeof(llm_base_url));
         llm_api_key[0] = '\0';
         copy_str_to_buf(b.settings.llm_model, llm_model, sizeof(llm_model));
@@ -286,6 +402,13 @@ struct SettingsDraft {
         llm_audit = b.settings.llm_vision_audit;
         clear_api_key = false;
         preset_idx = -1;
+        builtin_provider_idx = -1;
+        for (size_t i = 0u; i < kLlmProviderPresets.size(); ++i) {
+            if (b.settings.llm_base_url == kLlmProviderPresets[i].base_url) {
+                builtin_provider_idx = static_cast<int>(i);
+                break;
+            }
+        }
         loaded = true;
     }
 
@@ -294,6 +417,7 @@ struct SettingsDraft {
         j.set("device", kDeviceOptions[static_cast<size_t>(std::clamp(device_idx, 0, static_cast<int>(kDeviceOptions.size()) - 1))]);
         j.set("max_concurrency", std::clamp(max_concurrency, 1, 8));
         j.set("target_lang", std::string(target_lang));
+        j.set("proxy_url", std::string(proxy_url));
         j.set("llm_base_url", std::string(llm_base_url));
         if (llm_api_key[0] != '\0') {
             j.set("llm_api_key", std::string(llm_api_key));
@@ -338,8 +462,13 @@ struct PersonasDraft {
     char char_raw[128] = {};
     char char_target[128] = {};
     char char_style[128] = {};
+    int rel_from_idx = 0;
+    int rel_to_idx = 1;
+    char rel_honorific[128] = {};
+    char rel_note[128] = {};
     bool glossary_form_open = false;
     bool char_form_open = false;
+    bool relation_form_open = false;
 };
 
 struct CommandPaletteState {
@@ -385,6 +514,11 @@ struct StudioState {
 
     bool demo_mode = false;
     bool daemon_online = false;
+    bool daemon_launching = false;
+    bool daemon_launch_failed = false;
+    std::string daemon_launch_error;
+    float daemon_launch_elapsed_s = 0.0f;
+    float daemon_retry_accum_s = 0.0f;
     bool sse_connected = false;
     std::string sse_status_text = "Connecting...";
     std::string repo_root;
@@ -394,11 +528,21 @@ struct StudioState {
 
     HealthInfo health;
     StoreStats stats;
+    SetupStatus setup_status;
+    bool setup_loaded = false;
+    bool setup_was_installing = false;
+    float setup_poll_accum_s = 0.0f;
+    int setup_profile_idx = 0;
+    UpdateCheckResult update_check;
+    bool checking_update = false;
+
     std::vector<Work> works;
     std::vector<PageSummary> pages;
     std::optional<PageDomModel> active_dom;
     std::vector<uint8_t> active_raw_png;
+    std::vector<uint8_t> active_clean_png;
     std::vector<uint8_t> active_comp_png;
+    DomUndoStack undo_stack;
     WorkPersonas personas;
     std::vector<ComicSource> sources;
     std::vector<BuiltinSourceKind> builtin_sources;
@@ -430,10 +574,8 @@ struct StudioState {
     std::vector<StudioToast> toasts;
     uint32_t next_toast_id = 1u;
 
-    etch::FrameStats last_frame_stats = {};
     etch::Vec2 viewport = {1440.0f, 900.0f};
     etch::Vec2 last_canvas_size = {0.0f, 0.0f};
-    std::string gpu_driver_label = "GPU";
 };
 
 }

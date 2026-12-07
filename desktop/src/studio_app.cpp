@@ -3,10 +3,16 @@
 #include <SDL3/SDL_keycode.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace prismt {
 
@@ -23,17 +29,22 @@ constexpr uint32_t kCmdPalette        = etch::id("prismt.cmd.palette");
 constexpr uint32_t kCmdPaletteAlt     = etch::id("prismt.cmd.palette_alt");
 constexpr uint32_t kCmdImport         = etch::id("prismt.cmd.import");
 constexpr uint32_t kCmdSettings       = etch::id("prismt.cmd.settings");
+constexpr uint32_t kCmdAbout          = etch::id("prismt.cmd.about");
+constexpr uint32_t kCmdCheckUpdate    = etch::id("prismt.cmd.check_update");
 constexpr uint32_t kCmdToggleLeft     = etch::id("prismt.cmd.toggle_left_dock");
 constexpr uint32_t kCmdToggleRight    = etch::id("prismt.cmd.toggle_right_dock");
 constexpr uint32_t kCmdToggleJobs     = etch::id("prismt.cmd.toggle_jobs_drawer");
 constexpr uint32_t kCmdToggleTheme    = etch::id("prismt.cmd.toggle_theme");
 constexpr uint32_t kCmdToggleLang     = etch::id("prismt.cmd.toggle_lang");
 constexpr uint32_t kCmdCommitRerender = etch::id("prismt.cmd.commit_rerender");
-constexpr uint32_t kCmdToggleHud      = etch::id("prismt.cmd.toggle_hud");
+constexpr uint32_t kCmdUndo           = etch::id("prismt.cmd.undo");
+constexpr uint32_t kCmdRedo           = etch::id("prismt.cmd.redo");
+constexpr uint32_t kCmdRedoAlt        = etch::id("prismt.cmd.redo_alt");
 constexpr uint32_t kCmdPrevPage       = etch::id("prismt.cmd.prev_page");
 constexpr uint32_t kCmdNextPage       = etch::id("prismt.cmd.next_page");
 constexpr uint32_t kCmdViewFinal      = etch::id("prismt.cmd.view_final");
 constexpr uint32_t kCmdViewRaw        = etch::id("prismt.cmd.view_raw");
+constexpr uint32_t kCmdViewClean      = etch::id("prismt.cmd.view_clean");
 constexpr uint32_t kCmdViewSplit      = etch::id("prismt.cmd.view_split");
 constexpr uint32_t kCmdViewDiff       = etch::id("prismt.cmd.view_diff");
 constexpr uint32_t kCmdToggleBoxes    = etch::id("prismt.cmd.toggle_boxes");
@@ -45,9 +56,9 @@ constexpr uint32_t kCmdRetranslate    = etch::id("prismt.cmd.retranslate_page");
 constexpr uint32_t kCmdExportPsd      = etch::id("prismt.cmd.export_psd");
 constexpr uint32_t kCmdExportCbz      = etch::id("prismt.cmd.export_cbz");
 constexpr uint32_t kCmdExportPng      = etch::id("prismt.cmd.export_png");
+constexpr uint32_t kCmdExportBatchPng = etch::id("prismt.cmd.export_batch_png");
 constexpr uint32_t kCmdRefresh        = etch::id("prismt.cmd.refresh_bootstrap");
 constexpr uint32_t kCmdToggleVfx      = etch::id("prismt.cmd.toggle_vfx");
-constexpr uint32_t kCmdLaunchDaemon   = etch::id("prismt.cmd.launch_daemon");
 
 constexpr uint32_t kThemeSpringId     = etch::id("prismt.theme.blend");
 
@@ -60,13 +71,124 @@ etch::Str to_etch_str(const std::string& s) noexcept {
     return etch::Str{s.data(), static_cast<uint32_t>(s.size()), false};
 }
 
-bool is_supported_drop_ext(const std::filesystem::path& p) {
-    std::string ext = p.extension().string();
+std::filesystem::path utf8_to_fs_path(std::string_view s) {
+#ifdef _WIN32
+    if (s.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring w(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), needed);
+    return std::filesystem::path(std::move(w));
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+std::string fs_path_to_utf8(const std::filesystem::path& p) {
+#ifdef _WIN32
+    const std::wstring w = p.wstring();
+    if (w.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+#else
+    return p.string();
+#endif
+}
+
+bool is_supported_image_ext(const std::filesystem::path& p) {
+    std::string ext = fs_path_to_utf8(p.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
     });
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
-           ext == ".cbz" || ext == ".zip" || ext == ".bmp";
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
+}
+
+bool is_supported_drop_ext(const std::filesystem::path& p) {
+    if (is_supported_image_ext(p)) return true;
+    std::string ext = fs_path_to_utf8(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return ext == ".cbz" || ext == ".zip";
+}
+
+bool natural_less(std::string_view a, std::string_view b) noexcept {
+    size_t ia = 0u;
+    size_t ib = 0u;
+    while (ia < a.size() && ib < b.size()) {
+        const unsigned char ca = static_cast<unsigned char>(a[ia]);
+        const unsigned char cb = static_cast<unsigned char>(b[ib]);
+        if (std::isdigit(ca) && std::isdigit(cb)) {
+            size_t za = ia;
+            while (za < a.size() && a[za] == '0') ++za;
+            size_t zb = ib;
+            while (zb < b.size() && b[zb] == '0') ++zb;
+            size_t ea = za;
+            while (ea < a.size() && std::isdigit(static_cast<unsigned char>(a[ea]))) ++ea;
+            size_t eb = zb;
+            while (eb < b.size() && std::isdigit(static_cast<unsigned char>(b[eb]))) ++eb;
+            const size_t la = ea - za;
+            const size_t lb = eb - zb;
+            if (la != lb) return la < lb;
+            for (size_t k = 0u; k < la; ++k) {
+                if (a[za + k] != b[zb + k]) return a[za + k] < b[zb + k];
+            }
+            if ((ea - ia) != (eb - ib)) return (ea - ia) < (eb - ib);
+            ia = ea;
+            ib = eb;
+        } else {
+            const int la = std::tolower(ca);
+            const int lb = std::tolower(cb);
+            if (la != lb) return la < lb;
+            ++ia;
+            ++ib;
+        }
+    }
+    return a.size() < b.size();
+}
+
+void collect_images_from_folder_impl(
+    const std::filesystem::path& dir,
+    int depth,
+    int max_depth,
+    std::vector<std::string>& out)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) return;
+
+    std::vector<std::filesystem::path> files;
+    std::vector<std::filesystem::path> subdirs;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::error_code e2;
+        if (entry.is_regular_file(e2) && is_supported_image_ext(entry.path())) {
+            files.push_back(entry.path());
+        } else if (depth < max_depth && entry.is_directory(e2)) {
+            subdirs.push_back(entry.path());
+        }
+    }
+
+    auto path_cmp = [](const std::filesystem::path& x, const std::filesystem::path& y) {
+        return natural_less(fs_path_to_utf8(x.filename()), fs_path_to_utf8(y.filename()));
+    };
+    std::sort(files.begin(), files.end(), path_cmp);
+    std::sort(subdirs.begin(), subdirs.end(), path_cmp);
+
+    for (const auto& f : files) {
+        out.push_back(fs_path_to_utf8(f));
+    }
+    for (const auto& sub : subdirs) {
+        collect_images_from_folder_impl(sub, depth + 1, max_depth, out);
+    }
+}
+
+std::vector<std::string> collect_images_from_folder(const std::filesystem::path& dir, int max_depth = 2) {
+    std::vector<std::string> out;
+    collect_images_from_folder_impl(dir, 0, max_depth, out);
+    return out;
 }
 
 std::string strip_scheme_host_port(std::string_view url) {
@@ -216,10 +338,8 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
     inlay_panels_.init(ctx_);
 
     state_.reduced_motion = fx_.reduced_motion();
-    if (const char* drv = etch::gpu_driver_name(ctx_); drv && drv[0] != '\0') {
-        state_.gpu_driver_label = drv;
-    }
 
+    apply_locale_strings_();
     register_commands_();
 
     bridge_.set_endpoint(state_.server_url, state_.admin_token);
@@ -227,15 +347,28 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
         load_demo_workspace();
     } else {
         bridge_.start(ctx_, !state_.headless_mode);
-        if (opts.autostart_daemon) {
-            std::string launch_err;
-            launch_local_prismtd(state_.repo_root, strip_scheme_host_port(state_.server_url), &launch_err);
+        if (opts.autostart_daemon && is_local_server_url(state_.server_url)) {
+            if (!is_daemon_listening(state_.server_url, 250)) {
+                std::string launch_err;
+                if (launch_local_prismtd(state_.repo_root, strip_scheme_host_port(state_.server_url), &launch_err, &managed_daemon_)) {
+                    state_.daemon_launching = true;
+                    state_.daemon_launch_failed = false;
+                    state_.daemon_launch_error.clear();
+                    state_.daemon_launch_elapsed_s = 0.0f;
+                    state_.daemon_retry_accum_s = 0.0f;
+                } else {
+                    state_.daemon_launch_failed = true;
+                    state_.daemon_launch_error = launch_err;
+                }
+            }
         }
         bridge_.refresh_bootstrap();
     }
 
     if (opts.open_palette) {
         open_modal(ActiveModal::CommandPalette);
+    } else if (opts.initial_modal != ActiveModal::None) {
+        open_modal(opts.initial_modal);
     }
 
     initialized_ = true;
@@ -244,12 +377,56 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
 void StudioApp::shutdown() {
     if (!initialized_) return;
     bridge_.stop();
+    managed_daemon_.terminate();
     inlay_panels_.shutdown();
     canvas_.shutdown(ctx_);
     fx_.shutdown(ctx_);
     ctx_ = nullptr;
     window_ = nullptr;
     initialized_ = false;
+}
+
+void StudioApp::apply_locale_strings_() noexcept {
+    if (!ctx_) return;
+    const bool zh = (state_.ui_lang == UiLang::Zh);
+    etch::set_locale(ctx_, zh ? etch::str_lit("zh-CN") : etch::str_lit("en-US"));
+    etch::UiStringsDesc ui = {};
+    if (zh) {
+        ui.cut = etch::str_lit("剪切");
+        ui.copy = etch::str_lit("复制");
+        ui.paste = etch::str_lit("粘贴");
+        ui.select_all = etch::str_lit("全选");
+        ui.undo = etch::str_lit("撤销");
+        ui.redo = etch::str_lit("重做");
+        ui.on = etch::str_lit("开");
+        ui.off = etch::str_lit("关");
+        ui.increase = etch::str_lit("增加");
+        ui.decrease = etch::str_lit("减少");
+    } else {
+        ui.cut = etch::str_lit("Cut");
+        ui.copy = etch::str_lit("Copy");
+        ui.paste = etch::str_lit("Paste");
+        ui.select_all = etch::str_lit("Select All");
+        ui.undo = etch::str_lit("Undo");
+        ui.redo = etch::str_lit("Redo");
+        ui.on = etch::str_lit("On");
+        ui.off = etch::str_lit("Off");
+        ui.increase = etch::str_lit("Increase");
+        ui.decrease = etch::str_lit("Decrease");
+    }
+    etch::set_ui_strings(ctx_, ui);
+    inlay_panels_.set_locale(state_.ui_lang);
+}
+
+void StudioApp::refresh_local_token_if_needed_() {
+    if (state_.demo_mode || !is_local_server_url(state_.server_url)) return;
+    if (!state_.admin_token.empty()) return;
+    const std::string discovered = discover_local_admin_token(state_.repo_root);
+    if (!discovered.empty()) {
+        state_.admin_token = discovered;
+        copy_str_to_buf(state_.admin_token, state_.settings_draft.admin_token, sizeof(state_.settings_draft.admin_token));
+        bridge_.set_endpoint(state_.server_url, state_.admin_token);
+    }
 }
 
 void StudioApp::load_demo_workspace() {
@@ -470,9 +647,24 @@ void StudioApp::load_demo_workspace() {
     };
     state_.settings_draft.sync_from_bundle(demo_bundle);
 
+    state_.setup_status = SetupStatus{};
+    state_.setup_status.ready = true;
+    state_.setup_status.runtime_ready = true;
+    state_.setup_status.models_ready = true;
+    state_.setup_status.cuda_available = true;
+    state_.setup_status.recommended_profile = "cuda";
+    state_.setup_status.active_profile = "cuda";
+    state_.setup_status.models = {
+        SetupModelStatus{.id = "ctd", .name = "Comic Text Detector", .ready = true, .required = true},
+        SetupModelStatus{.id = "lama", .name = "AnimeMangaInpainting (LaMa)", .ready = true, .required = true},
+        SetupModelStatus{.id = "manga_ocr", .name = "manga-ocr-nar-small", .ready = true, .required = true},
+    };
+    state_.setup_loaded = true;
+    state_.undo_stack.clear();
+
     sync_node_draft_if_needed_();
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
-    inlay_panels_.sync_telemetry_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, palette_, state_.last_frame_stats, state_.ui_lang);
+    inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
 }
 
 void StudioApp::trigger_demo_burst(const char* custom_sfx) noexcept {
@@ -493,10 +685,16 @@ void StudioApp::open_modal(ActiveModal modal) noexcept {
         state_.palette_state.selected_row = 0;
         state_.palette_state.focus_input_next = true;
     } else if (modal == ActiveModal::Settings) {
+        refresh_local_token_if_needed_();
         copy_str_to_buf(state_.server_url, state_.settings_draft.server_url, sizeof(state_.settings_draft.server_url));
         copy_str_to_buf(state_.admin_token, state_.settings_draft.admin_token, sizeof(state_.settings_draft.admin_token));
         if (!state_.demo_mode) {
             bridge_.fetch_settings();
+            bridge_.fetch_setup_status();
+        }
+    } else if (modal == ActiveModal::About) {
+        if (!state_.demo_mode && !state_.update_check.checked && !state_.checking_update) {
+            trigger_update_check_(false);
         }
     }
     if (ctx_) etch::request_redraw(ctx_);
@@ -539,6 +737,7 @@ void StudioApp::toggle_theme() noexcept {
 void StudioApp::set_language(UiLang lang, bool trigger_fx) noexcept {
     if (state_.ui_lang == lang) return;
     state_.ui_lang = lang;
+    apply_locale_strings_();
     if (trigger_fx) {
         const etch::Rect tb = etch::element_bounds(etch::id("prismt_tb_lang"));
         const etch::Vec2 origin = (tb.w > 1.0f && tb.h > 1.0f)
@@ -554,17 +753,22 @@ void StudioApp::toggle_language() noexcept {
 }
 
 int32_t StudioApp::next_wait_timeout_ms() const noexcept {
-    const int32_t surf_ms = inlay_panels_.telemetry_surface()
-        ? inlay_surface_next_timer_ms(inlay_panels_.telemetry_surface())
+    const int32_t surf_ms = inlay_panels_.quality_surface()
+        ? inlay_surface_next_timer_ms(inlay_panels_.quality_surface())
         : -1;
     const float target_blend = state_.dark_mode ? 1.0f : 0.0f;
     const bool theme_animating = std::fabs(state_.theme_blend - target_blend) > 0.002f;
     const bool job_scanning = state_.active_job.has_value() &&
                               (state_.active_job->status == "running" || state_.active_job->status == "queued");
+    const bool bg_polling = state_.setup_status.installing || (state_.daemon_launching && !state_.daemon_online);
 
     if (fx_.is_active() || !state_.toasts.empty() || theme_animating || job_scanning) {
         if (surf_ms >= 0 && surf_ms < 16) return surf_ms;
         return 16;
+    }
+    if (bg_polling) {
+        if (surf_ms >= 0 && surf_ms < 250) return surf_ms;
+        return 250;
     }
     return surf_ms;
 }
@@ -575,33 +779,38 @@ const std::vector<StudioApp::BilingualCommandMeta>& StudioApp::command_catalog()
         {kCmdPaletteAlt,     "palette.open_alt", "命令面板（全部命令）",            "工作区", "Command Palette (All Commands)",    "Workspace", static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_P, true, true},
         {kCmdImport,         "import.open",      "导入并翻译漫画...",             "文件",   "Import & Translate Manga...",       "File",      etch::Mod_Primary, SDLK_O, true,  false},
         {kCmdSettings,       "settings.open",    "打开工作室与模型设置",            "工作区", "Open Studio & LLM Settings",        "Workspace", etch::Mod_Primary, SDLK_COMMA, true, false},
+        {kCmdAbout,          "about.open",       "关于 Prism-T",                  "帮助",   "About Prism-T",                     "Help",      etch::Mod_None, 0u, true, false},
+        {kCmdCheckUpdate,    "update.check",     "检查更新",                      "帮助",   "Check for Updates",                 "Help",      etch::Mod_None, 0u, true, false},
         {kCmdToggleLang,     "ui.toggle_lang",   "切换界面语言（简体中文 / English）","界面", "Switch UI Language (Chinese / English)","Interface", static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_G, true, false},
         {kCmdToggleLeft,     "dock.left",        "显示 / 隐藏左侧作品与页面栏",     "视图",   "Toggle Works & Pages Left Dock",    "View",      etch::Mod_Primary, SDLK_B, true,  false},
         {kCmdToggleRight,    "dock.right",       "显示 / 隐藏右侧检查器栏",         "视图",   "Toggle Right Inspector Dock",       "View",      etch::Mod_Primary, SDLK_I, true,  false},
-        {kCmdToggleJobs,     "drawer.jobs",      "显示 / 隐藏任务管线与 SSE 日志",  "视图",   "Toggle Jobs & SSE Log Drawer",      "View",      etch::Mod_Primary, SDLK_J, true,  false},
+        {kCmdToggleJobs,     "drawer.jobs",      "显示 / 隐藏任务管线与实时日志",    "视图",   "Toggle Jobs & Activity Drawer",     "View",      etch::Mod_Primary, SDLK_J, true,  false},
         {kCmdToggleTheme,    "theme.toggle",     "切换浅色作画纸 / 午夜墨黑主题",   "外观",   "Switch Sakuga Paper / Midnight Ink","Theme",     static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L, true, false},
         {kCmdCommitRerender, "node.commit",      "提交气泡修改并重渲 Z1",          "排版",   "Commit Bubble Edit & Re-Render Z1", "Typeset",   etch::Mod_Primary, SDLK_RETURN, true, false},
-        {kCmdToggleHud,      "debug.inspector",  "切换 Etch HUD 与 Inlay 调试器",  "调试",   "Toggle Etch HUD & Inlay Inspector", "Debug",     etch::Mod_None, SDLK_F12, true, false},
+        {kCmdUndo,           "edit.undo",        "撤销页面编辑",                  "编辑",   "Undo Page Edit",                    "Edit",      etch::Mod_Primary, SDLK_Z, false, false},
+        {kCmdRedo,           "edit.redo",        "重做页面编辑",                  "编辑",   "Redo Page Edit",                    "Edit",      static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_Z, false, false},
+        {kCmdRedoAlt,        "edit.redo_alt",    "重做页面编辑",                  "编辑",   "Redo Page Edit",                    "Edit",      etch::Mod_Primary, SDLK_Y, false, true},
 
         {kCmdPrevPage,       "page.prev",        "切换至上一页",                   "舞台",   "Previous Manga Page",               "Stage",     etch::Mod_None, SDLK_LEFTBRACKET,  false, false},
         {kCmdNextPage,       "page.next",        "切换至下一页",                   "舞台",   "Next Manga Page",                   "Stage",     etch::Mod_None, SDLK_RIGHTBRACKET, false, false},
         {kCmdViewFinal,      "stage.view_final", "舞台视图：成图预览",              "舞台",   "Stage View: Final Composite",       "Stage",     etch::Mod_None, SDLK_1, false, false},
         {kCmdViewRaw,        "stage.view_raw",   "舞台视图：原图对照",              "舞台",   "Stage View: Raw Source",            "Stage",     etch::Mod_None, SDLK_2, false, false},
-        {kCmdViewSplit,      "stage.view_split", "舞台视图：斜切对比幕帘",          "舞台",   "Stage View: Sakuga Split Curtain",  "Stage",     etch::Mod_None, SDLK_3, false, false},
-        {kCmdViewDiff,       "stage.view_diff",  "舞台视图：像素差异检查 (L_inf)",  "舞台",   "Stage View: Optical Diff (L_inf)",  "Stage",     etch::Mod_None, SDLK_4, false, false},
+        {kCmdViewClean,      "stage.view_clean", "舞台视图：去字底图 (Z0)",         "舞台",   "Stage View: Clean Z0 Plate",        "Stage",     etch::Mod_None, SDLK_3, false, false},
+        {kCmdViewSplit,      "stage.view_split", "舞台视图：斜切对比幕帘",          "舞台",   "Stage View: Split Curtain",         "Stage",     etch::Mod_None, SDLK_4, false, false},
+        {kCmdViewDiff,       "stage.view_diff",  "舞台视图：像素差异检查 (L_inf)",  "舞台",   "Stage View: Optical Diff (L_inf)",  "Stage",     etch::Mod_None, SDLK_5, false, false},
         {kCmdToggleBoxes,    "stage.boxes",      "显示 / 隐藏气泡边界框",           "舞台",   "Toggle Bubble Overlay Boxes",       "Stage",     etch::Mod_None, SDLK_B, false, false},
-        {kCmdToggleFlow,     "stage.flow",       "显示 / 隐藏阅读顺序流 DAG",       "舞台",   "Toggle Reading-Order Flow DAG",     "Stage",     etch::Mod_None, SDLK_F, false, false},
+        {kCmdToggleFlow,     "stage.flow",       "显示 / 隐藏阅读顺序流",           "舞台",   "Toggle Reading-Order Flow",         "Stage",     etch::Mod_None, SDLK_F, false, false},
         {kCmdToggleLoupe,    "stage.loupe",      "开启 / 关闭光学像素放大镜",       "舞台",   "Toggle Optical Pixel Loupe",        "Stage",     etch::Mod_None, SDLK_Z, false, false},
         {kCmdToggleDrawBox,  "stage.draw_box",   "手动框选新建文本节点",            "舞台",   "Draw New Manual Text Box",          "Stage",     etch::Mod_None, SDLK_N, false, false},
         {kCmdFitZoom,        "stage.fit",        "画面缩放适应视口",                "舞台",   "Fit Manga Page to Viewport",        "Stage",     etch::Mod_None, SDLK_0, false, false},
 
         {kCmdRetranslate,    "page.retranslate", "使用 LLM 重新翻译当前页",         "翻译",   "Retranslate Active Page with LLM",  "Translate", etch::Mod_None, 0u, false, false},
-        {kCmdExportPsd,      "export.psd",       "导出分层 Photoshop (.psd)",      "导出",   "Export Layered Photoshop (.psd)",   "Export",    etch::Mod_None, 0u, false, false},
-        {kCmdExportCbz,      "export.cbz",       "导出当前作品归档 (.cbz)",         "导出",   "Export Active Work Archive (.cbz)", "Export",    etch::Mod_None, 0u, false, false},
         {kCmdExportPng,      "export.png",       "保存当前成图 (.png)",             "导出",   "Save Rendered Composite (.png)",    "Export",    etch::Mod_None, 0u, false, false},
-        {kCmdRefresh,        "daemon.refresh",   "刷新作品库与服务状态",             "服务",   "Refresh Works & Health from Daemon","Daemon",    etch::Mod_None, 0u, false, false},
-        {kCmdToggleVfx,      "vfx.toggle",       "开启 / 关闭作画 VFX 特效",        "外观",   "Toggle Sakuga VFX Overlays",        "Theme",     etch::Mod_None, 0u, false, false},
-        {kCmdLaunchDaemon,   "daemon.launch",    "启动本地 prismtd 控制平面",       "服务",   "Launch Local prismtd Daemon",       "Daemon",    etch::Mod_None, 0u, false, false},
+        {kCmdExportPsd,      "export.psd",       "导出分层 Photoshop (.psd)",      "导出",   "Export Layered Photoshop (.psd)",   "Export",    etch::Mod_None, 0u, false, false},
+        {kCmdExportBatchPng, "export.batch_png", "批量导出当前作品 PNG 文件夹...",   "导出",   "Batch Export Work PNGs to Folder...","Export",   etch::Mod_None, 0u, false, false},
+        {kCmdExportCbz,      "export.cbz",       "导出当前作品归档 (.cbz)",         "导出",   "Export Active Work Archive (.cbz)", "Export",    etch::Mod_None, 0u, false, false},
+        {kCmdRefresh,        "daemon.refresh",   "刷新作品库与引擎状态",             "服务",   "Refresh Catalog & Engine Status",   "Service",   etch::Mod_None, 0u, false, false},
+        {kCmdToggleVfx,      "vfx.toggle",       "开启 / 关闭界面动效",             "外观",   "Toggle UI Animations",              "Theme",     etch::Mod_None, 0u, false, false},
     };
     return kCatalog;
 }
@@ -635,6 +844,12 @@ void StudioApp::execute_command_id_(uint32_t cmd_id) {
         case kCmdSettings:
             open_modal(ActiveModal::Settings);
             break;
+        case kCmdAbout:
+            open_modal(ActiveModal::About);
+            break;
+        case kCmdCheckUpdate:
+            trigger_update_check_(true);
+            break;
         case kCmdToggleLeft:
             state_.left_dock_open = !state_.left_dock_open;
             canvas_.reset_fit();
@@ -654,14 +869,15 @@ void StudioApp::execute_command_id_(uint32_t cmd_id) {
             toggle_language();
             break;
         case kCmdCommitRerender:
-            commit_node_edit_(false);
+            commit_node_edit_(false, true);
             break;
-        case kCmdToggleHud: {
-            const bool next = !etch::debug_hud_open(ctx_);
-            etch::set_debug_hud_open(ctx_, next);
-            inlay_panels_.set_inspector_open(next);
+        case kCmdUndo:
+            if (state_.active_modal == ActiveModal::None) undo_page_edit_();
             break;
-        }
+        case kCmdRedo:
+        case kCmdRedoAlt:
+            if (state_.active_modal == ActiveModal::None) redo_page_edit_();
+            break;
         case kCmdPrevPage:
             if (state_.active_modal == ActiveModal::None) step_page_(-1);
             break;
@@ -673,6 +889,9 @@ void StudioApp::execute_command_id_(uint32_t cmd_id) {
             break;
         case kCmdViewRaw:
             if (state_.active_modal == ActiveModal::None) set_view_mode(StageViewMode::Raw);
+            break;
+        case kCmdViewClean:
+            if (state_.active_modal == ActiveModal::None) set_view_mode(StageViewMode::CleanZ0);
             break;
         case kCmdViewSplit:
             if (state_.active_modal == ActiveModal::None) set_view_mode(StageViewMode::Split);
@@ -709,20 +928,21 @@ void StudioApp::execute_command_id_(uint32_t cmd_id) {
         case kCmdExportPng:
             start_export_dialog_(PendingDialogKind::SaveCompositePng);
             break;
+        case kCmdExportBatchPng:
+            start_export_dialog_(PendingDialogKind::BatchExportFolder);
+            break;
         case kCmdRefresh:
             if (!state_.demo_mode) {
+                refresh_local_token_if_needed_();
                 bridge_.refresh_bootstrap();
-                push_toast_(tr_cstr(state_.ui_lang, "正在同步服务", "Syncing Daemon"),
-                            tr_cstr(state_.ui_lang, "正在刷新作品库、统计与算子状态", "Refreshing works, stats, and engine health"),
+                push_toast_(tr_cstr(state_.ui_lang, "正在同步服务", "Syncing Service"),
+                            tr_cstr(state_.ui_lang, "正在刷新作品库、统计与引擎状态", "Refreshing works, stats, and engine status"),
                             ToastLevel::Info, 2.5f);
             }
             break;
         case kCmdToggleVfx:
             state_.vfx_enabled = !state_.vfx_enabled;
             fx_.set_enabled(state_.vfx_enabled);
-            break;
-        case kCmdLaunchDaemon:
-            launch_daemon_now_();
             break;
         default:
             break;
@@ -786,12 +1006,17 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
         [&](BootstrapLoadedPayload& p) {
             state_.daemon_online = ev.ok;
             if (!ev.ok) {
-                state_.sse_status_text = tr_cstr(lang, "服务离线", "Daemon offline");
-                if (!state_.headless_mode && state_.works.empty()) {
-                    push_toast_(tr_cstr(lang, "prismtd 未连接", "prismtd Offline"), ev.error, ToastLevel::Warn, 4.5f);
+                state_.sse_status_text = tr_cstr(lang, "服务启动中", "Service Offline");
+                if (!state_.headless_mode && !state_.daemon_launching && state_.works.empty()) {
+                    push_toast_(tr_cstr(lang, "本地服务未连接", "Local Service Offline"), ev.error, ToastLevel::Warn, 4.5f);
                 }
                 return;
             }
+            state_.daemon_launching = false;
+            state_.daemon_launch_failed = false;
+            state_.daemon_launch_error.clear();
+            refresh_local_token_if_needed_();
+
             state_.health = std::move(p.health);
             state_.stats = p.stats;
             state_.works = std::move(p.works);
@@ -799,6 +1024,14 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.active_job = std::move(p.active_job);
             state_.sources = std::move(p.sources);
             state_.builtin_sources = std::move(p.builtin_sources);
+            if (p.setup_status.has_value()) {
+                state_.setup_status = std::move(*p.setup_status);
+                state_.setup_loaded = true;
+                state_.setup_was_installing = state_.setup_status.installing;
+                state_.setup_profile_idx = find_cstr_index(
+                    kSetupProfiles.data(), kSetupProfiles.size(),
+                    state_.setup_status.recommended_profile, 0);
+            }
             update_window_progress_();
 
             bool found_work = false;
@@ -845,14 +1078,16 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.selected_page_id = p.page_id;
             state_.active_dom = std::move(p.dom_model);
             state_.active_raw_png = std::move(p.raw_png);
+            state_.active_clean_png = std::move(p.clean_png);
             state_.active_comp_png = std::move(p.composite_png);
+            state_.undo_stack.clear();
             state_.personas = std::move(p.personas);
             state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : 0;
             state_.node_draft.synced_page_id = -1;
             sync_node_draft_if_needed_();
 
-            if (!state_.active_raw_png.empty() || !state_.active_comp_png.empty()) {
-                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png);
+            if (!state_.active_raw_png.empty() || !state_.active_comp_png.empty() || !state_.active_clean_png.empty()) {
+                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
                 inlay_panels_.request_thumb_memory(
                     "page:" + std::to_string(p.page_id),
                     !state_.active_comp_png.empty() ? state_.active_comp_png : state_.active_raw_png,
@@ -878,7 +1113,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.health = p.health;
             push_toast_(tr_cstr(lang, "设置已应用", "Settings Applied"),
                         p.settings_bundle.warning.empty()
-                            ? tr_cstr(lang, "运行时配置已写入 prismtd", "Runtime settings saved to prismtd")
+                            ? tr_cstr(lang, "运行时配置已保存", "Runtime settings saved")
                             : p.settings_bundle.warning,
                         p.settings_bundle.warning.empty() ? ToastLevel::Success : ToastLevel::Warn);
             fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "OK!");
@@ -978,7 +1213,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.active_dom = std::move(p.dom_model);
             if (!p.composite_png.empty()) {
                 state_.active_comp_png = std::move(p.composite_png);
-                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png);
+                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
                 inlay_panels_.request_thumb_memory("page:" + std::to_string(p.page_id), state_.active_comp_png, true);
             }
             state_.node_draft.dirty = false;
@@ -1008,7 +1243,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.active_dom = std::move(p.dom_model);
             if (!p.composite_png.empty()) {
                 state_.active_comp_png = std::move(p.composite_png);
-                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png);
+                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
             }
             state_.node_draft.synced_page_id = -1;
             sync_node_draft_if_needed_();
@@ -1041,7 +1276,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                             ToastLevel::Success);
                 fx_.trigger(SakugaBurstKind::SlashSwitch, vp_center, state_.viewport, palette_, "読取!");
                 if (p.result.is_text && !updated.target_text.empty()) {
-                    commit_node_edit_(false);
+                    commit_node_edit_(false, false);
                 }
             }
         },
@@ -1129,9 +1364,81 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             char sz_buf[64] = {};
             std::snprintf(sz_buf, sizeof(sz_buf), "%.1f KB -> %s",
                           static_cast<double>(p.bytes_written) / 1024.0,
-                          std::filesystem::path(p.saved_path).filename().string().c_str());
+                          fs_path_to_utf8(utf8_to_fs_path(p.saved_path).filename()).c_str());
             push_toast_(p.label + tr_cstr(lang, " 已导出", " Exported"), sz_buf, ToastLevel::Success, 5.0f);
             fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "ピカッ!");
+        },
+        [&](BatchExportedPayload& p) {
+            state_.busy_export = false;
+            if (!ev.ok) {
+                push_toast_(tr_cstr(lang, "批量导出失败", "Batch Export Failed"), ev.error, ToastLevel::Error);
+                fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                return;
+            }
+            char detail[128] = {};
+            if (lang == UiLang::Zh) {
+                std::snprintf(detail, sizeof(detail), "已导出 %d 页 PNG（跳过 %d 页，共 %.1f MB）",
+                              p.exported_count, p.skipped_count, static_cast<double>(p.total_bytes) / (1024.0 * 1024.0));
+            } else {
+                std::snprintf(detail, sizeof(detail), "Exported %d PNGs (%d skipped, %.1f MB)",
+                              p.exported_count, p.skipped_count, static_cast<double>(p.total_bytes) / (1024.0 * 1024.0));
+            }
+            push_toast_(tr_cstr(lang, "批量导出完成", "Batch Export Complete"), detail, ToastLevel::Success, 5.5f);
+            fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "完了!");
+        },
+        [&](SetupStatusLoadedPayload& p) {
+            if (!ev.ok) {
+                if (p.from_install_start) {
+                    push_toast_(tr_cstr(lang, "初始化启动失败", "Setup Start Failed"), ev.error, ToastLevel::Error);
+                    fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                }
+                return;
+            }
+            const bool prev_installing = state_.setup_was_installing;
+            state_.setup_status = std::move(p.status);
+            state_.setup_loaded = true;
+            state_.setup_was_installing = state_.setup_status.installing;
+            if (p.from_install_start) {
+                state_.setup_status.installing = true;
+                state_.setup_was_installing = true;
+                state_.setup_poll_accum_s = 0.0f;
+                push_toast_(tr_cstr(lang, "正在初始化运行环境与模型", "Initializing Engine & Models"),
+                            state_.setup_status.message.empty()
+                                ? tr_cstr(lang, "正在后台准备视觉引擎与权重...", "Preparing visual runtime and weights...")
+                                : state_.setup_status.message,
+                            ToastLevel::Info, 4.0f);
+            } else if (prev_installing && !state_.setup_status.installing) {
+                if (state_.setup_status.ready) {
+                    push_toast_(tr_cstr(lang, "环境与模型初始化完成", "Setup Complete"),
+                                tr_cstr(lang, "视觉引擎与模型已全部就绪", "Visual runtime and models are ready"),
+                                ToastLevel::Success, 5.5f);
+                    fx_.trigger(SakugaBurstKind::JobComplete, vp_center, state_.viewport, palette_, "完了!");
+                    bridge_.refresh_bootstrap();
+                } else if (!state_.setup_status.error.empty()) {
+                    push_toast_(tr_cstr(lang, "环境初始化遇到错误", "Setup Error"), state_.setup_status.error, ToastLevel::Error, 6.0f);
+                    fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                }
+            }
+        },
+        [&](UpdateCheckedPayload& p) {
+            state_.checking_update = false;
+            state_.update_check = std::move(p.result);
+            state_.update_check.checked = true;
+            if (state_.update_check.current_version.empty()) {
+                state_.update_check.current_version = PRISMT_APP_VERSION;
+            }
+            if (state_.update_check.release_url.empty()) {
+                state_.update_check.release_url = PRISMT_RELEASES_URL;
+            }
+            if (!ev.ok) {
+                if (state_.update_check.error.empty()) state_.update_check.error = ev.error;
+                return;
+            }
+            if (state_.update_check.update_available) {
+                push_toast_(tr_cstr(lang, "发现新版本", "Update Available"),
+                            "Prism-T " + state_.update_check.latest_version,
+                            ToastLevel::Info, 5.0f);
+            }
         },
         [&](ToastErrorPayload&) {
             push_toast_(tr_cstr(lang, "工作台错误", "Studio Error"), ev.error, ToastLevel::Error);
@@ -1156,8 +1463,29 @@ void StudioApp::poll_file_dialogs_() {
                 }
             }
             if (state_.import_draft.work_title[0] == '\0' && !state_.import_draft.files.empty()) {
-                const auto stem = std::filesystem::path(state_.import_draft.files[0]).stem().string();
+                const std::string stem = fs_path_to_utf8(utf8_to_fs_path(state_.import_draft.files[0]).stem());
                 copy_str_to_buf(stem, state_.import_draft.work_title, sizeof(state_.import_draft.work_title));
+            }
+            break;
+        }
+        case PendingDialogKind::ImportFolder: {
+            const std::string dir_utf8(res.paths[0].chars, res.paths[0].length);
+            const std::filesystem::path dir_p = utf8_to_fs_path(dir_utf8);
+            std::vector<std::string> found = collect_images_from_folder(dir_p, 2);
+            if (found.empty()) {
+                push_toast_(tr_cstr(state_.ui_lang, "文件夹无可用图片", "No Images Found"),
+                            tr_cstr(state_.ui_lang, "所选文件夹中未找到 PNG / JPG / WebP / BMP 图片",
+                                    "Selected folder contains no PNG / JPG / WebP / BMP images"),
+                            ToastLevel::Warn);
+                break;
+            }
+            state_.import_draft.files = std::move(found);
+            const std::string folder_name = fs_path_to_utf8(dir_p.filename());
+            if (!folder_name.empty()) {
+                copy_str_to_buf(folder_name, state_.import_draft.work_title, sizeof(state_.import_draft.work_title));
+            }
+            if (state_.active_modal != ActiveModal::ImportTranslate) {
+                open_modal(ActiveModal::ImportTranslate);
             }
             break;
         }
@@ -1174,7 +1502,7 @@ void StudioApp::poll_file_dialogs_() {
             const std::string path(res.paths[0].chars, res.paths[0].length);
             if (state_.demo_mode) {
                 push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "连接 prismtd 控制平面后可导出原生分层 PSD", "Connect prismtd daemon to export binary PSD layers"),
+                            tr_cstr(state_.ui_lang, "导入真实漫画后可导出原生分层 PSD", "Import a real manga page to export binary PSD layers"),
                             ToastLevel::Info);
             } else if (state_.selected_page_id > 0) {
                 state_.busy_export = true;
@@ -1186,11 +1514,11 @@ void StudioApp::poll_file_dialogs_() {
             const std::string path(res.paths[0].chars, res.paths[0].length);
             if (state_.demo_mode) {
                 push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "连接 prismtd 控制平面后可导出整部作品 CBZ", "Connect prismtd daemon to export work CBZ archive"),
+                            tr_cstr(state_.ui_lang, "导入真实漫画后可导出整部作品 CBZ", "Import a real work to export a CBZ archive"),
                             ToastLevel::Info);
             } else if (state_.selected_work_id > 0) {
                 state_.busy_export = true;
-                bridge_.export_file("/api/v1/works/" + std::to_string(state_.selected_work_id) + "/export/cbz", path, "CBZ");
+                bridge_.export_file("/api/v1/works/" + std::to_string(state_.selected_work_id) + "/export/cbz?skip_incomplete=1", path, "CBZ");
             }
             break;
         }
@@ -1198,11 +1526,23 @@ void StudioApp::poll_file_dialogs_() {
             const std::string path(res.paths[0].chars, res.paths[0].length);
             if (state_.demo_mode) {
                 push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "连接 prismtd 控制平面后可保存合成 PNG", "Connect prismtd daemon to save composite PNG"),
+                            tr_cstr(state_.ui_lang, "导入真实漫画后可保存合成 PNG", "Import a real manga page to save composite PNG"),
                             ToastLevel::Info);
             } else if (state_.selected_page_id > 0) {
                 state_.busy_export = true;
                 bridge_.export_file("/api/v1/pages/" + std::to_string(state_.selected_page_id) + "/composite", path, "PNG");
+            }
+            break;
+        }
+        case PendingDialogKind::BatchExportFolder: {
+            const std::string dir_utf8(res.paths[0].chars, res.paths[0].length);
+            if (state_.demo_mode) {
+                push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
+                            tr_cstr(state_.ui_lang, "导入真实漫画后可批量导出整部作品 PNG", "Import a real work to batch export PNGs"),
+                            ToastLevel::Info);
+            } else if (state_.selected_work_id > 0) {
+                state_.busy_export = true;
+                bridge_.batch_export_work_pngs(state_.selected_work_id, state_.pages, dir_utf8);
             }
             break;
         }
@@ -1216,27 +1556,71 @@ void StudioApp::poll_dropped_files_() {
     if (drops.empty()) return;
 
     std::vector<std::string> accepted;
+    std::string suggested_title;
     for (const etch::Str& s : drops) {
         if (!s.chars || s.length == 0u) continue;
-        std::string p(s.chars, s.length);
-        if (is_supported_drop_ext(std::filesystem::path(p))) {
-            accepted.push_back(std::move(p));
+        const std::string p_utf8(s.chars, s.length);
+        const std::filesystem::path fsp = utf8_to_fs_path(p_utf8);
+        std::error_code ec;
+        if (std::filesystem::is_directory(fsp, ec)) {
+            auto found = collect_images_from_folder(fsp, 2);
+            if (!found.empty() && suggested_title.empty()) {
+                suggested_title = fs_path_to_utf8(fsp.filename());
+            }
+            for (auto& img : found) {
+                accepted.push_back(std::move(img));
+            }
+        } else if (is_supported_drop_ext(fsp)) {
+            accepted.push_back(p_utf8);
         }
     }
     if (accepted.empty()) {
         push_toast_(tr_cstr(state_.ui_lang, "不支持的文件格式", "Unsupported Drop"),
-                    tr_cstr(state_.ui_lang, "请拖入 PNG、JPG、WebP、CBZ 或 ZIP 漫画文件", "Drop PNG, JPG, WebP, CBZ, or ZIP manga files"),
+                    tr_cstr(state_.ui_lang, "请拖入图片文件夹或 PNG、JPG、WebP、CBZ、ZIP 文件",
+                            "Drop an image folder or PNG, JPG, WebP, CBZ, ZIP files"),
                     ToastLevel::Warn);
         return;
     }
 
     state_.import_draft.files = std::move(accepted);
-    if (state_.import_draft.work_title[0] == '\0' && !state_.import_draft.files.empty()) {
-        copy_str_to_buf(std::filesystem::path(state_.import_draft.files[0]).stem().string(),
+    if (!suggested_title.empty()) {
+        copy_str_to_buf(suggested_title, state_.import_draft.work_title, sizeof(state_.import_draft.work_title));
+    } else if (state_.import_draft.work_title[0] == '\0' && !state_.import_draft.files.empty()) {
+        copy_str_to_buf(fs_path_to_utf8(utf8_to_fs_path(state_.import_draft.files[0]).stem()),
                         state_.import_draft.work_title, sizeof(state_.import_draft.work_title));
     }
     open_modal(ActiveModal::ImportTranslate);
     fx_.trigger(SakugaBurstKind::ClickSpark, etch::os_drop_pos(), state_.viewport, palette_, "DROP!");
+}
+
+void StudioApp::tick_background_polls_(float dt) {
+    if (state_.demo_mode || state_.headless_mode) return;
+    const float safe_dt = (std::isfinite(dt) && dt > 0.0f) ? std::min(dt, 0.25f) : 0.0f;
+
+    if (state_.daemon_launching && !state_.daemon_online) {
+        state_.daemon_launch_elapsed_s += safe_dt;
+        state_.daemon_retry_accum_s += safe_dt;
+        if (state_.daemon_retry_accum_s >= 0.45f) {
+            state_.daemon_retry_accum_s = 0.0f;
+            refresh_local_token_if_needed_();
+            bridge_.refresh_bootstrap();
+        }
+        if (state_.daemon_launch_elapsed_s >= 15.0f) {
+            state_.daemon_launching = false;
+            state_.daemon_launch_failed = true;
+            if (state_.daemon_launch_error.empty()) {
+                state_.daemon_launch_error = tr_cstr(state_.ui_lang, "本地服务启动超时", "Local service startup timed out");
+            }
+        }
+    }
+
+    if (state_.setup_status.installing) {
+        state_.setup_poll_accum_s += safe_dt;
+        if (state_.setup_poll_accum_s >= 1.0f) {
+            state_.setup_poll_accum_s = 0.0f;
+            bridge_.fetch_setup_status();
+        }
+    }
 }
 
 void StudioApp::tick_toasts_(float dt) noexcept {
@@ -1314,6 +1698,7 @@ void StudioApp::select_work_(int64_t work_id, bool auto_load_first_page) {
 
 void StudioApp::select_page_(int64_t page_id) {
     state_.selected_page_id = page_id;
+    state_.undo_stack.clear();
     if (state_.demo_mode) {
         if (state_.active_dom) {
             for (const auto& p : state_.pages) {
@@ -1356,11 +1741,110 @@ void StudioApp::select_node_(int node_idx) noexcept {
     sync_node_draft_if_needed_();
 }
 
-void StudioApp::commit_node_edit_(bool mark_reviewed) {
+void StudioApp::push_undo_snapshot_() {
+    if (!state_.active_dom) return;
+    state_.undo_stack.push(*state_.active_dom, state_.selected_node_idx);
+}
+
+void StudioApp::undo_page_edit_() {
+    if (!state_.active_dom || !state_.undo_stack.can_undo()) return;
+    if (!state_.undo_stack.undo(*state_.active_dom, state_.selected_node_idx)) return;
+    if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
+        state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : static_cast<int>(state_.active_dom->nodes.size()) - 1;
+    }
+    state_.node_draft.synced_page_id = -1;
+    sync_node_draft_if_needed_();
+    inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
+    if (state_.demo_mode) {
+        canvas_.trigger_scan_sweep();
+        push_toast_(tr_cstr(state_.ui_lang, "已撤销", "Undone"),
+                    tr_cstr(state_.ui_lang, "已恢复上一版页面编辑状态", "Restored previous page state"),
+                    ToastLevel::Info, 2.2f);
+        return;
+    }
+    state_.busy_rerender = true;
+    bridge_.rerender_page(state_.active_dom->summary.id,
+                          state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+}
+
+void StudioApp::redo_page_edit_() {
+    if (!state_.active_dom || !state_.undo_stack.can_redo()) return;
+    if (!state_.undo_stack.redo(*state_.active_dom, state_.selected_node_idx)) return;
+    if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
+        state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : static_cast<int>(state_.active_dom->nodes.size()) - 1;
+    }
+    state_.node_draft.synced_page_id = -1;
+    sync_node_draft_if_needed_();
+    inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
+    if (state_.demo_mode) {
+        canvas_.trigger_scan_sweep();
+        push_toast_(tr_cstr(state_.ui_lang, "已重做", "Redone"),
+                    tr_cstr(state_.ui_lang, "已恢复重做状态", "Restored redone page state"),
+                    ToastLevel::Info, 2.2f);
+        return;
+    }
+    state_.busy_rerender = true;
+    bridge_.rerender_page(state_.active_dom->summary.id,
+                          state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+}
+
+void StudioApp::move_selected_node_order_(int delta) {
+    if (!state_.active_dom || state_.selected_node_idx < 0 || delta == 0) return;
+    auto& nodes = state_.active_dom->nodes;
+    const size_t sel = static_cast<size_t>(state_.selected_node_idx);
+    if (sel >= nodes.size() || nodes.size() < 2u) return;
+
+    std::vector<size_t> order(nodes.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return nodes[a].reading_order < nodes[b].reading_order;
+    });
+
+    size_t pos = 0u;
+    for (size_t k = 0u; k < order.size(); ++k) {
+        if (order[k] == sel) {
+            pos = k;
+            break;
+        }
+    }
+    const int target_pos = static_cast<int>(pos) + (delta < 0 ? -1 : 1);
+    if (target_pos < 0 || static_cast<size_t>(target_pos) >= order.size()) return;
+
+    const size_t other = order[static_cast<size_t>(target_pos)];
+    push_undo_snapshot_();
+    TextNodeView na = nodes[sel];
+    TextNodeView nb = nodes[other];
+    if (na.reading_order == nb.reading_order) {
+        for (size_t k = 0u; k < order.size(); ++k) {
+            TextNodeView normalized = nodes[order[k]];
+            normalized.reading_order = state_.active_dom->zero_based_reading_order
+                ? static_cast<int>(k)
+                : static_cast<int>(k + 1u);
+            state_.active_dom->apply_node_edit(order[k], normalized);
+        }
+        na = nodes[sel];
+        nb = nodes[other];
+    }
+    std::swap(na.reading_order, nb.reading_order);
+    state_.active_dom->apply_node_edit(sel, na);
+    state_.active_dom->apply_node_edit(other, nb);
+    inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
+
+    if (!state_.demo_mode) {
+        state_.busy_rerender = true;
+        bridge_.rerender_page(state_.active_dom->summary.id,
+                              state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+    }
+}
+
+void StudioApp::commit_node_edit_(bool mark_reviewed, bool push_undo) {
     if (!state_.active_dom || state_.selected_node_idx < 0) return;
     const size_t idx = static_cast<size_t>(state_.selected_node_idx);
     if (idx >= state_.active_dom->nodes.size()) return;
 
+    if (push_undo) {
+        push_undo_snapshot_();
+    }
     TextNodeView updated = state_.active_dom->nodes[idx];
     state_.node_draft.apply_to(updated);
     if (mark_reviewed) {
@@ -1390,6 +1874,7 @@ void StudioApp::commit_node_edit_(bool mark_reviewed) {
 void StudioApp::delete_selected_node_() {
     if (!state_.active_dom || state_.selected_node_idx < 0) return;
     const size_t idx = static_cast<size_t>(state_.selected_node_idx);
+    push_undo_snapshot_();
     if (!state_.active_dom->delete_node(idx)) return;
 
     if (state_.active_dom->nodes.empty()) {
@@ -1441,6 +1926,12 @@ void StudioApp::retranslate_active_page_() {
     bridge_.retranslate_page(state_.active_dom->summary.id, state_.active_dom->target_lang);
 }
 
+void StudioApp::open_folder_import_dialog_() {
+    if (!ctx_) return;
+    state_.pending_dialog = PendingDialogKind::ImportFolder;
+    etch::open_folder_dialog(ctx_, window_, nullptr, static_cast<uint32_t>(PendingDialogKind::ImportFolder), false);
+}
+
 void StudioApp::start_export_dialog_(PendingDialogKind kind) {
     if (!ctx_) return;
     if (kind == PendingDialogKind::SavePsd) {
@@ -1464,20 +1955,38 @@ void StudioApp::start_export_dialog_(PendingDialogKind kind) {
         state_.pending_dialog = kind;
         etch::open_save_file_dialog(ctx_, window_, kCbzFilter, nullptr, static_cast<uint32_t>(kind));
     } else if (kind == PendingDialogKind::SaveCompositePng) {
-        if (!state_.active_dom) return;
+        if (!state_.active_dom) {
+            push_toast_(tr_cstr(state_.ui_lang, "未选择页面", "No Page Selected"),
+                        tr_cstr(state_.ui_lang, "请先选择漫画页面再导出 PNG", "Select a manga page before exporting PNG"),
+                        ToastLevel::Warn);
+            return;
+        }
         static constexpr etch::FileDialogFilter kPngFilter[] = {{"PNG Image", "png"}};
         state_.pending_dialog = kind;
         etch::open_save_file_dialog(ctx_, window_, kPngFilter, nullptr, static_cast<uint32_t>(kind));
+    } else if (kind == PendingDialogKind::BatchExportFolder) {
+        if (state_.selected_work_id <= 0) {
+            push_toast_(tr_cstr(state_.ui_lang, "未选择作品", "No Work Selected"),
+                        tr_cstr(state_.ui_lang, "请先选择作品再批量导出 PNG", "Select a work before batch exporting PNGs"),
+                        ToastLevel::Warn);
+            return;
+        }
+        state_.pending_dialog = kind;
+        etch::open_folder_dialog(ctx_, window_, nullptr, static_cast<uint32_t>(kind), false);
     }
 }
 
 void StudioApp::launch_daemon_now_() {
     std::string err;
-    const bool ok = launch_local_prismtd(state_.repo_root, strip_scheme_host_port(state_.server_url), &err);
+    const bool ok = launch_local_prismtd(state_.repo_root, strip_scheme_host_port(state_.server_url), &err, &managed_daemon_);
     if (ok) {
-        const std::string addr = strip_scheme_host_port(state_.server_url);
-        push_toast_(tr_cstr(state_.ui_lang, "正在启动 prismtd", "Launching prismtd"),
-                    (state_.ui_lang == UiLang::Zh) ? ("正在拉起本地控制平面 " + addr) : ("Starting local control plane on " + addr),
+        state_.daemon_launching = true;
+        state_.daemon_launch_failed = false;
+        state_.daemon_launch_error.clear();
+        state_.daemon_launch_elapsed_s = 0.0f;
+        state_.daemon_retry_accum_s = 0.0f;
+        push_toast_(tr_cstr(state_.ui_lang, "正在启动本地服务", "Starting Local Service"),
+                    tr_cstr(state_.ui_lang, "正在拉起本地翻译服务，请稍候...", "Starting local translation service..."),
                     ToastLevel::Info);
         if (state_.demo_mode) {
             state_.demo_mode = false;
@@ -1485,8 +1994,42 @@ void StudioApp::launch_daemon_now_() {
         }
         bridge_.refresh_bootstrap();
     } else {
-        push_toast_(tr_cstr(state_.ui_lang, "启动失败", "Launch Failed"), err, ToastLevel::Error);
+        state_.daemon_launch_failed = true;
+        state_.daemon_launch_error = err;
+        push_toast_(tr_cstr(state_.ui_lang, "服务启动失败", "Service Launch Failed"), err, ToastLevel::Error);
     }
+}
+
+void StudioApp::trigger_setup_install_() {
+    if (state_.demo_mode) {
+        push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
+                    tr_cstr(state_.ui_lang, "演示模式下环境已模拟就绪", "Runtime and models are simulated ready in demo mode"),
+                    ToastLevel::Info);
+        return;
+    }
+    refresh_local_token_if_needed_();
+    const char* profile = kSetupProfiles[static_cast<size_t>(std::clamp(state_.setup_profile_idx, 0, static_cast<int>(kSetupProfiles.size()) - 1))];
+    const bool need_runtime = !state_.setup_status.runtime_ready;
+    const bool need_models = !state_.setup_status.models_ready;
+    bridge_.start_setup_install(profile, need_runtime || !need_models, need_models || !need_runtime);
+}
+
+void StudioApp::trigger_update_check_(bool open_about_modal) {
+    if (open_about_modal && state_.active_modal != ActiveModal::About) {
+        state_.active_modal = ActiveModal::About;
+    }
+    if (state_.demo_mode) {
+        state_.checking_update = false;
+        state_.update_check = UpdateCheckResult{};
+        state_.update_check.checked = true;
+        state_.update_check.current_version = PRISMT_APP_VERSION;
+        state_.update_check.latest_version = PRISMT_APP_VERSION;
+        state_.update_check.update_available = false;
+        state_.update_check.release_url = PRISMT_RELEASES_URL;
+        return;
+    }
+    state_.checking_update = true;
+    bridge_.check_for_updates();
 }
 
 void StudioApp::trigger_source_probe_(const std::string& manga_id_override) {
@@ -1584,7 +2127,6 @@ void StudioApp::update_window_progress_() noexcept {
 void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     if (!ctx_) return;
     state_.viewport = viewport_size;
-    state_.last_frame_stats = etch::frame_stats(ctx_);
 
     drain_daemon_events_();
     poll_file_dialogs_();
@@ -1592,6 +2134,7 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     inlay_panels_.poll_thumbs(4u);
     handle_triggered_commands_();
     sync_node_draft_if_needed_();
+    tick_background_polls_(dt);
 
     const float target_theme = state_.dark_mode ? 1.0f : 0.0f;
     const float next_blend = etch::spring(kThemeSpringId, target_theme, state_.theme_blend, etch::SpringSpec::fluid());
@@ -1604,7 +2147,7 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     tick_toasts_(dt);
 
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
-    inlay_panels_.sync_telemetry_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, palette_, state_.last_frame_stats, state_.ui_lang);
+    inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
 
     const etch::Vec2 shake = fx_.shake_offset();
     const bool apply_shake = (std::fabs(shake.x) > 0.05f || std::fabs(shake.y) > 0.05f);
@@ -1841,15 +2384,19 @@ void StudioApp::render_title_bar_() {
     if (etch::hovered(kStatusPillId)) etch::set_cursor(etch::Cursor::Hand);
     const bool online = state_.daemon_online && state_.health.engine_connected;
     const etch::Color dot_col = state_.demo_mode ? palette_.cyan : (online ? palette_.emerald : palette_.amber);
-    etch::Str pill_txt = tr(lang, "离线 · 启动", "OFFLINE · Launch");
+    etch::Str pill_txt = state_.daemon_launching
+        ? tr(lang, "服务启动中...", "Starting...")
+        : tr(lang, "等待服务", "Standby");
     if (state_.demo_mode) {
-        pill_txt = tr(lang, "演示 · GPU", "DEMO · GPU");
+        pill_txt = tr(lang, "演示模式", "Demo");
     } else if (online) {
         pill_txt = state_.health.cuda_available
-            ? tr(lang, "在线 · CUDA", "ONLINE · CUDA")
-            : tr(lang, "在线 · CPU", "ONLINE · CPU");
+            ? tr(lang, "引擎就绪 · CUDA", "Engine · CUDA")
+            : tr(lang, "引擎就绪 · CPU", "Engine · CPU");
     } else if (state_.daemon_online) {
-        pill_txt = tr(lang, "等待算子", "ENGINE WAIT");
+        pill_txt = (state_.setup_loaded && !state_.setup_status.ready)
+            ? tr(lang, "需初始化模型", "Setup Required")
+            : tr(lang, "引擎待机", "Engine Standby");
     }
     etch::begin_box({
         .id = kStatusPillId,
@@ -1881,7 +2428,7 @@ void StudioApp::render_title_bar_() {
     });
     etch::end_box();
     if (etch::clicked(kStatusPillId)) {
-        if (!state_.daemon_online && !state_.demo_mode) {
+        if (!state_.daemon_online && !state_.demo_mode && !state_.daemon_launching) {
             launch_daemon_now_();
         } else {
             open_modal(ActiveModal::Settings);
@@ -1942,6 +2489,10 @@ void StudioApp::render_title_bar_() {
     if (titlebar_icon_button(etch::id("prismt_tb_settings"), icons_.settings, state_.active_modal == ActiveModal::Settings, palette_.primary, palette_,
                              tr_cstr(lang, "工作室与模型设置 (Ctrl+,)", "Studio & LLM Settings (Ctrl+,)"))) {
         open_modal(ActiveModal::Settings);
+    }
+    if (titlebar_icon_button(etch::id("prismt_tb_about"), icons_.info, state_.active_modal == ActiveModal::About, palette_.impact, palette_,
+                             tr_cstr(lang, "关于 Prism-T 与检查更新", "About Prism-T & Updates"))) {
+        open_modal(ActiveModal::About);
     }
 
     if (window_ != nullptr) {
@@ -2097,13 +2648,15 @@ void StudioApp::render_center_column_() {
                 etch::request_focus(etch::id("prismt_bubble_target_input"));
             }
             if (inter.node_bbox_committed && state_.active_dom && inter.edited_index < state_.active_dom->nodes.size()) {
+                push_undo_snapshot_();
                 TextNodeView updated = state_.active_dom->nodes[inter.edited_index];
                 updated.bbox = inter.new_bbox;
                 state_.active_dom->apply_node_edit(inter.edited_index, updated);
                 select_node_(static_cast<int>(inter.edited_index));
-                commit_node_edit_(false);
+                commit_node_edit_(false, false);
             }
             if (inter.new_box_drawn && state_.active_dom) {
+                push_undo_snapshot_();
                 TextNodeView manual;
                 int next_order = 1;
                 if (!state_.active_dom->nodes.empty()) {
@@ -2184,7 +2737,7 @@ void StudioApp::render_status_bar_() {
     etch::set_a11y_override({
         .element_id = kStatusBarId,
         .role = etch::A11yRole::Status,
-        .label = etch::str_lit("Studio Telemetry Status Bar"),
+        .label = etch::str_lit("Studio Status Bar"),
         .has_role = true,
         .has_label = true,
     });
@@ -2302,16 +2855,16 @@ void StudioApp::render_status_bar_() {
     etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(12.0f), .background = palette_.border_strong});
 
     etch::Color conn_dot = palette_.amber;
-    etch::Str conn_txt = tr(lang, "离线", "OFFLINE");
+    etch::Str conn_txt = state_.daemon_launching ? tr(lang, "启动中", "Starting") : tr(lang, "待连接", "Offline");
     if (state_.sse_connected) {
         conn_dot = palette_.emerald;
-        conn_txt = tr(lang, "SSE 实时", "SSE");
+        conn_txt = tr(lang, "实时同步", "Synced");
     } else if (state_.daemon_online) {
         conn_dot = palette_.cyan;
-        conn_txt = tr(lang, "HTTP 已连", "HTTP");
+        conn_txt = tr(lang, "已连接", "Connected");
     } else if (state_.demo_mode) {
         conn_dot = palette_.primary;
-        conn_txt = tr(lang, "演示", "DEMO");
+        conn_txt = tr(lang, "演示", "Demo");
     }
     etch::begin_box({
         .axis = etch::Axis::Row,
@@ -2332,17 +2885,42 @@ void StudioApp::render_status_bar_() {
     });
     etch::end_box();
 
-    char gpu_buf[64] = {};
-    std::snprintf(gpu_buf, sizeof(gpu_buf), "%s · %u DC",
-                  state_.gpu_driver_label.c_str(),
-                  state_.last_frame_stats.draw_call_count);
-    etch::text(etch::str_cstr(gpu_buf), {
-        .color = palette_.ink_muted,
+    const uint32_t kVerBtnId = etch::id("prismt_sb_version");
+    const bool ver_hov = etch::hovered(kVerBtnId);
+    if (ver_hov) etch::set_cursor(etch::Cursor::Hand);
+    etch::begin_box({
+        .id = kVerBtnId,
+        .axis = etch::Axis::Row,
+        .width = etch::Sizing::fit(),
+        .height = etch::Sizing::fixed(18.0f),
+        .padding = etch::Padding::xy(6.0f, 0.0f),
+        .gap = 4.0f,
+        .align_y = etch::AlignY::Center,
+        .background = ver_hov ? palette_.subtle_tint : etch::Color::transparent(),
+        .radius = etch::Corners::all(4.0f),
+        .focusable = true,
+    });
+    if (state_.update_check.update_available) {
+        etch::box({
+            .width = etch::Sizing::fixed(5.5f),
+            .height = etch::Sizing::fixed(5.5f),
+            .background = palette_.impact,
+            .radius = etch::Corners::all(3.0f),
+        });
+    }
+    etch::text(etch::str_lit("v" PRISMT_APP_VERSION), {
+        .color = ver_hov ? palette_.primary : palette_.ink_muted,
         .font_size_px = 10.0f,
         .font_id = fonts_.mono,
         .wrap = false,
         .opentype_flags = etch::OpenTypeFlag_TabularNums,
     });
+    etch::end_box();
+    etch::set_tooltip(kVerBtnId, tr(lang, "关于 Prism-T v" PRISMT_APP_VERSION " 与检查更新",
+                                    "About Prism-T v" PRISMT_APP_VERSION " & Check for Updates"));
+    if (etch::clicked(kVerBtnId)) {
+        open_modal(ActiveModal::About);
+    }
 
     etch::end_box();
 }
@@ -2474,15 +3052,15 @@ void StudioApp::render_drag_drop_overlay_() {
 
     const UiLang lang = state_.ui_lang;
     etch::icon({.icon_id = icons_.upload, .size_px = 34.0f, .color = palette_.impact});
-    etch::text(tr(lang, "拖放漫画图片或 CBZ 归档包", "DROP MANGA PAGES OR CBZ ARCHIVE"), {
+    etch::text(tr(lang, "拖放漫画图片、文件夹或 CBZ 归档包", "DROP MANGA IMAGES, FOLDER, OR CBZ ARCHIVE"), {
         .color = palette_.ink,
         .font_size_px = 15.0f,
         .font_id = fonts_.bold,
         .letter_spacing = 0.6f,
         .wrap = false,
     });
-    etch::text(tr(lang, "PNG · JPG · WebP · CBZ · ZIP  ->  立即加入 Prism-T 翻译队列",
-                  "PNG · JPG · WebP · CBZ · ZIP  ->  Instant Prism-T Translation Queue"), {
+    etch::text(tr(lang, "文件夹 · PNG · JPG · WebP · CBZ · ZIP  ->  立即加入 Prism-T 翻译队列",
+                  "Folder · PNG · JPG · WebP · CBZ · ZIP  ->  Instant Prism-T Queue"), {
         .color = palette_.ink_muted,
         .font_size_px = 11.5f,
         .font_id = fonts_.mono,

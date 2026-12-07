@@ -191,6 +191,7 @@ HealthInfo parse_health(const JsonValue& j) {
     HealthInfo h;
     if (!j.is_object()) return h;
     h.engine_connected = j.get_bool("engine_connected", false);
+    h.version = j.get_string("version");
     h.device = j.get_string("device", "auto");
     h.max_concurrency = j.get_int("max_concurrency", 1);
     h.llm_configured = j.get_bool("llm_configured", false);
@@ -826,6 +827,7 @@ RuntimeSettings parse_runtime_settings(const JsonValue& j) {
     s.device = j.get_string("device", "auto");
     s.max_concurrency = j.get_int("max_concurrency", 1);
     s.target_lang = j.get_string("target_lang", "zh-CN");
+    s.proxy_url = j.get_string("proxy_url");
     s.llm_base_url = j.get_string("llm_base_url");
     s.llm_api_key = j.get_string("llm_api_key");
     s.llm_model = j.get_string("llm_model");
@@ -885,6 +887,73 @@ TranslateBoxResult parse_translate_box_result(const JsonValue& j) {
     r.source_text = j.get_string("source_text");
     r.target_text = j.get_string("target_text");
     r.target_segments = parse_string_list(j.at("target_segments"));
+    return r;
+}
+
+SetupStatus parse_setup_status(const JsonValue& j) {
+    SetupStatus s;
+    if (!j.is_object()) return s;
+    const JsonValue& obj = (j.find("status") && j.find("status")->is_object()) ? *j.find("status") : j;
+
+    s.runtime_ready = obj.get_bool("runtime_ready", obj.get_bool("engine_ready", false));
+    s.models_ready = obj.get_bool("models_ready", false);
+    s.uv_available = obj.get_bool("uv_available", false);
+    s.cuda_available = obj.get_bool("cuda_available", obj.get_bool("nvidia_gpu_detected", false));
+    s.recommended_profile = obj.get_string("recommended_profile", s.cuda_available ? "cuda" : "cpu");
+    s.active_profile = obj.get_string("active_profile", obj.get_string("profile"));
+    s.data_dir = obj.get_string("data_dir");
+    s.models_dir = obj.get_string("models_dir");
+    s.python_path = obj.get_string("python_path");
+    s.installing = obj.get_bool("installing", obj.get_bool("running", false));
+    s.stage = obj.get_string("stage", obj.get_string("current_stage"));
+    s.message = obj.get_string("message", obj.get_string("status_message"));
+    double prog = obj.get_double("progress", 0.0);
+    if (prog > 1.0 && prog <= 100.0) {
+        prog /= 100.0;
+    }
+    s.progress = std::clamp(prog, 0.0, 1.0);
+    s.error = obj.get_string("error", obj.get_string("last_error"));
+
+    if (const JsonValue* models = obj.find("models"); models && models->is_array()) {
+        s.models.reserve(models->size());
+        bool all_req_ready = true;
+        for (const auto& item : models->as_array()) {
+            if (!item.is_object()) continue;
+            SetupModelStatus m;
+            m.id = item.get_string("id", item.get_string("key"));
+            const std::string lbl = item.get_string("label");
+            m.name = !lbl.empty() ? lbl : item.get_string("name", m.id);
+            m.ready = item.get_bool("ready", item.get_bool("available", item.get_bool("installed", item.get_bool("present", false))));
+            m.required = item.get_bool("required", true);
+            m.size_bytes = item.get_int64("size_bytes", 0);
+            m.downloaded_bytes = item.get_int64("downloaded_bytes", 0);
+            m.license = item.get_string("license");
+            m.path = item.get_string("path");
+            if (m.required && !m.ready) {
+                all_req_ready = false;
+            }
+            s.models.push_back(std::move(m));
+        }
+        if (!obj.find("models_ready")) {
+            s.models_ready = all_req_ready;
+        }
+    }
+    s.ready = obj.get_bool("ready", s.runtime_ready && s.models_ready);
+    return s;
+}
+
+UpdateCheckResult parse_update_check(const JsonValue& j) {
+    UpdateCheckResult r;
+    r.checked = true;
+    if (!j.is_object()) return r;
+    r.current_version = j.get_string("current_version");
+    r.latest_version = j.get_string("latest_version", j.get_string("tag_name"));
+    r.update_available = j.get_bool("update_available", j.get_bool("has_update", false));
+    r.release_url = j.get_string("release_url", j.get_string("html_url"));
+    r.download_url = j.get_string("download_url", r.release_url);
+    r.release_notes = j.get_string("release_notes", j.get_string("body"));
+    r.published_at = j.get_string("published_at");
+    r.error = j.get_string("error");
     return r;
 }
 

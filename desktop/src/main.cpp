@@ -1,3 +1,5 @@
+#include "app_icon_data.h"
+#include "http_client.h"
 #include "studio_app.h"
 
 #include <SDL3/SDL.h>
@@ -13,27 +15,59 @@
 #include <string_view>
 #include <thread>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace {
+
+#ifdef _WIN32
+void attach_parent_console_if_needed() noexcept {
+    auto handle_is_valid = [](DWORD std_id) noexcept -> bool {
+        HANDLE h = GetStdHandle(std_id);
+        return h != nullptr && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+    };
+    const bool has_stdout = handle_is_valid(STD_OUTPUT_HANDLE);
+    const bool has_stderr = handle_is_valid(STD_ERROR_HANDLE);
+    if (has_stdout && has_stderr) return;
+
+    if (GetConsoleWindow() == nullptr && !AttachConsole(ATTACH_PARENT_PROCESS)) {
+        return;
+    }
+    SetConsoleOutputCP(CP_UTF8);
+    FILE* fp = nullptr;
+    if (!has_stdout) {
+        freopen_s(&fp, "CONOUT$", "w", stdout);
+    }
+    if (!has_stderr) {
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+    }
+}
+#else
+void attach_parent_console_if_needed() noexcept {}
+#endif
 
 void print_usage() {
     std::printf(
-        "Prism-T Native GPU Studio\n"
-        "Usage: prismt-desktop [options]\n"
-        "  --server <url>        Control plane URL (default: http://127.0.0.1:3090)\n"
-        "  --token <tok>         Admin token override (default: PRISM_T_ADMIN_TOKEN or data/admin.key)\n"
+        "Prism-T v" PRISMT_APP_VERSION " — Manga Localization Studio\n"
+        "Usage: Prism-T [options]\n"
+        "  --server <url>        Local service URL (default: http://127.0.0.1:3090)\n"
+        "  --token <tok>         Admin token override (default: PRISM_T_ADMIN_TOKEN or admin.key)\n"
         "  --demo                Launch with interactive synthetic optical demo workspace\n"
         "  --headless <png>      Render headless PNG screenshot and exit\n"
         "  --width <px>          Viewport width (default: 1440)\n"
         "  --height <px>         Viewport height (default: 900)\n"
         "  --lang <zh|en>        UI language: zh | en (default: zh)\n"
         "  --dark / --light      Initial theme (default: --light Sakuga Paper)\n"
-        "  --view <mode>         Stage view mode: final | raw | split | diff\n"
-        "  --tab <name>          Right inspector tab: bubble | narrative | telemetry\n"
+        "  --view <mode>         Stage view mode: final | raw | clean | split | diff\n"
+        "  --tab <name>          Right inspector tab: bubble | narrative | quality\n"
         "  --left-tab <name>     Left dock tab: works | pages | sources\n"
+        "  --modal <name>        Open modal on launch: about | settings | import\n"
         "  --palette             Open Command Palette on launch\n"
-        "  --jobs                Open Jobs & Live SSE drawer on launch\n"
-        "  --burst               Trigger Sakuga VFX CommitImpact burst (ideal for --headless)\n"
-        "  --autostart           Auto-launch local prismtd.exe if not already running\n"
+        "  --jobs                Open Jobs & Activity drawer on launch\n"
+        "  --burst               Trigger CommitImpact burst (ideal for --headless)\n"
+        "  --autostart           Auto-launch local prismtd.exe (default in windowed mode)\n"
+        "  --no-autostart        Do not auto-launch local prismtd.exe\n"
         "  --renderer <driver>   Force SDL3 GPU driver: vulkan | direct3d12 | metal\n"
         "  -h, --help            Print this help message\n");
 }
@@ -41,7 +75,19 @@ void print_usage() {
 std::string detect_repo_root(const char* argv0) {
     std::error_code ec;
     std::filesystem::path start = std::filesystem::current_path(ec);
-    if (argv0 && argv0[0] != '\0') {
+    const std::string exe_dir = prismt::executable_directory_utf8();
+    if (!exe_dir.empty()) {
+#ifdef _WIN32
+        const int wn = MultiByteToWideChar(CP_UTF8, 0, exe_dir.data(), static_cast<int>(exe_dir.size()), nullptr, 0);
+        if (wn > 0) {
+            std::wstring w(static_cast<size_t>(wn), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, exe_dir.data(), static_cast<int>(exe_dir.size()), w.data(), wn);
+            start = std::filesystem::path(std::move(w));
+        }
+#else
+        start = std::filesystem::path(exe_dir);
+#endif
+    } else if (argv0 && argv0[0] != '\0') {
         std::filesystem::path exe_p(argv0);
         if (exe_p.is_relative()) exe_p = std::filesystem::absolute(exe_p, ec);
         if (exe_p.has_parent_path()) start = exe_p.parent_path();
@@ -50,22 +96,33 @@ std::string detect_repo_root(const char* argv0) {
     for (int depth = 0; depth < 6; ++depth) {
         if (std::filesystem::exists(cur / "prismtd.exe", ec) ||
             std::filesystem::exists(cur / "go.mod", ec)) {
+#ifdef _WIN32
+            const std::wstring w = cur.wstring();
+            const int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+            if (un > 0) {
+                std::string out(static_cast<size_t>(un), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), un, nullptr, nullptr);
+                return out;
+            }
+#endif
             return cur.string();
         }
         if (!cur.has_parent_path() || cur.parent_path() == cur) break;
         cur = cur.parent_path();
     }
-    return std::filesystem::current_path(ec).string();
+    return exe_dir.empty() ? std::filesystem::current_path(ec).string() : exe_dir;
 }
 
 bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_show_help) {
     out_show_help = false;
     opts.repo_root = detect_repo_root(argc > 0 ? argv[0] : nullptr);
+    bool autostart_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         auto next_val = [&](const char* flag) -> const char* {
             if (i + 1 >= argc) {
+                attach_parent_console_if_needed();
                 std::fprintf(stderr, "Missing value for %s\n", flag);
                 return nullptr;
             }
@@ -110,6 +167,7 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             } else if (sv == "en" || sv == "en-US" || sv == "en-us") {
                 opts.ui_lang = prismt::UiLang::En;
             } else {
+                attach_parent_console_if_needed();
                 std::fprintf(stderr, "Unknown --lang '%s' (expected zh|en)\n", v);
                 return false;
             }
@@ -119,10 +177,12 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             const std::string_view sv(v);
             if (sv == "final") opts.initial_view = prismt::StageViewMode::Final;
             else if (sv == "raw") opts.initial_view = prismt::StageViewMode::Raw;
+            else if (sv == "clean" || sv == "z0") opts.initial_view = prismt::StageViewMode::CleanZ0;
             else if (sv == "split") opts.initial_view = prismt::StageViewMode::Split;
             else if (sv == "diff") opts.initial_view = prismt::StageViewMode::OpticalDiff;
             else {
-                std::fprintf(stderr, "Unknown --view mode '%s' (expected final|raw|split|diff)\n", v);
+                attach_parent_console_if_needed();
+                std::fprintf(stderr, "Unknown --view mode '%s' (expected final|raw|clean|split|diff)\n", v);
                 return false;
             }
         } else if (arg == "--tab") {
@@ -131,9 +191,10 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             const std::string_view sv(v);
             if (sv == "bubble") opts.initial_right_tab = prismt::RightDockTab::Bubble;
             else if (sv == "narrative") opts.initial_right_tab = prismt::RightDockTab::Narrative;
-            else if (sv == "telemetry") opts.initial_right_tab = prismt::RightDockTab::Telemetry;
+            else if (sv == "quality" || sv == "telemetry") opts.initial_right_tab = prismt::RightDockTab::Quality;
             else {
-                std::fprintf(stderr, "Unknown --tab '%s' (expected bubble|narrative|telemetry)\n", v);
+                attach_parent_console_if_needed();
+                std::fprintf(stderr, "Unknown --tab '%s' (expected bubble|narrative|quality)\n", v);
                 return false;
             }
         } else if (arg == "--left-tab") {
@@ -144,7 +205,20 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             else if (sv == "pages") opts.initial_left_tab = prismt::LeftDockTab::Pages;
             else if (sv == "sources") opts.initial_left_tab = prismt::LeftDockTab::Sources;
             else {
+                attach_parent_console_if_needed();
                 std::fprintf(stderr, "Unknown --left-tab '%s' (expected works|pages|sources)\n", v);
+                return false;
+            }
+        } else if (arg == "--modal") {
+            const char* v = next_val("--modal");
+            if (!v) return false;
+            const std::string_view sv(v);
+            if (sv == "about") opts.initial_modal = prismt::ActiveModal::About;
+            else if (sv == "settings") opts.initial_modal = prismt::ActiveModal::Settings;
+            else if (sv == "import") opts.initial_modal = prismt::ActiveModal::ImportTranslate;
+            else {
+                attach_parent_console_if_needed();
+                std::fprintf(stderr, "Unknown --modal '%s' (expected about|settings|import)\n", v);
                 return false;
             }
         } else if (arg == "--palette") {
@@ -155,14 +229,22 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             opts.trigger_burst = true;
         } else if (arg == "--autostart") {
             opts.autostart_daemon = true;
+            autostart_explicit = true;
+        } else if (arg == "--no-autostart") {
+            opts.autostart_daemon = false;
+            autostart_explicit = true;
         } else if (arg == "--renderer") {
             const char* v = next_val("--renderer");
             if (!v) return false;
             opts.gpu_driver = v;
         } else {
+            attach_parent_console_if_needed();
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return false;
         }
+    }
+    if (!autostart_explicit) {
+        opts.autostart_daemon = (!opts.demo_mode && opts.headless_png.empty());
     }
     return true;
 }
@@ -311,13 +393,22 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
 
     const Uint64 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     guard.window = etch::create_desktop_window(
-        "Prism-T Studio",
+        "Prism-T",
         static_cast<float>(opts.width),
         static_cast<float>(opts.height),
         win_flags);
     if (!guard.window) {
         std::fprintf(stderr, "Failed to create desktop window: %s\n", SDL_GetError());
         return 1;
+    }
+    if (SDL_Surface* icon_surf = SDL_CreateSurfaceFrom(
+            prismt::kAppIconWidth,
+            prismt::kAppIconHeight,
+            SDL_PIXELFORMAT_RGBA32,
+            const_cast<uint8_t*>(prismt::kAppIconRgba),
+            prismt::kAppIconWidth * 4)) {
+        SDL_SetWindowIcon(guard.window, icon_surf);
+        SDL_DestroySurface(icon_surf);
     }
     etch::set_desktop_window_min_size(guard.window, 1024.0f, 640.0f);
 
@@ -384,14 +475,17 @@ int main(int argc, char** argv) {
     prismt::LaunchOptions opts;
     bool show_help = false;
     if (!parse_args(argc, argv, opts, show_help)) {
+        attach_parent_console_if_needed();
         print_usage();
         return 2;
     }
     if (show_help) {
+        attach_parent_console_if_needed();
         print_usage();
         return 0;
     }
     if (!opts.headless_png.empty()) {
+        attach_parent_console_if_needed();
         return run_headless_mode(opts);
     }
     return run_windowed_mode(opts);

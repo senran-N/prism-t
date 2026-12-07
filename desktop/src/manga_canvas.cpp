@@ -208,7 +208,7 @@ struct CanvasBuffer {
     }
 };
 
-void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
+void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& clean, CanvasBuffer& comp) {
     constexpr uint32_t kW = 768u;
     constexpr uint32_t kH = 1080u;
     raw.w = kW; raw.h = kH;
@@ -303,6 +303,7 @@ void generate_synthetic_manga_buffers(CanvasBuffer& raw, CanvasBuffer& comp) {
     raw.stroke_rect(554, 406, 156, 186, 3, 29, 26, 74);
     raw.stroke_rect(560, 412, 144, 174, 1, 140, 134, 196);
 
+    clean = raw;
     comp = raw;
 
     raw.draw_raw_vertical_script(526, 78, 158, 120, 4, 0x11A4u);
@@ -408,9 +409,11 @@ void MangaCanvas::ensure_fallback_texture_(etch::Context* ctx) noexcept {
 void MangaCanvas::clear_images(etch::Context* ctx) noexcept {
     if (ctx) {
         if (raw_tex_) etch::destroy_texture(ctx, &raw_tex_);
+        if (clean_tex_) etch::destroy_texture(ctx, &clean_tex_);
         if (comp_tex_) etch::destroy_texture(ctx, &comp_tex_);
     }
     raw_tex_ = {};
+    clean_tex_ = {};
     comp_tex_ = {};
     page_w_ = 0u;
     page_h_ = 0u;
@@ -421,12 +424,14 @@ void MangaCanvas::clear_images(etch::Context* ctx) noexcept {
 bool MangaCanvas::set_page_images(
     etch::Context* ctx,
     const std::vector<uint8_t>& raw_png,
-    const std::vector<uint8_t>& comp_png) noexcept
+    const std::vector<uint8_t>& comp_png,
+    const std::vector<uint8_t>& clean_png) noexcept
 {
     if (!ctx) return false;
     ensure_fallback_texture_(ctx);
 
     etch::LoadedTexture new_raw = {};
+    etch::LoadedTexture new_clean = {};
     etch::LoadedTexture new_comp = {};
 
     auto upload_encoded = [&](const std::vector<uint8_t>& bytes, const char* name) noexcept -> etch::LoadedTexture {
@@ -449,19 +454,22 @@ bool MangaCanvas::set_page_images(
     };
 
     new_raw = upload_encoded(raw_png, "prismt_page_raw");
+    new_clean = upload_encoded(clean_png, "prismt_page_clean_z0");
     new_comp = upload_encoded(comp_png, "prismt_page_comp");
 
-    if (!new_raw && !new_comp) {
+    if (!new_raw && !new_comp && !new_clean) {
         return false;
     }
 
     if (raw_tex_) etch::destroy_texture(ctx, &raw_tex_);
+    if (clean_tex_) etch::destroy_texture(ctx, &clean_tex_);
     if (comp_tex_) etch::destroy_texture(ctx, &comp_tex_);
     raw_tex_ = new_raw;
+    clean_tex_ = new_clean;
     comp_tex_ = new_comp;
 
-    page_w_ = comp_tex_ ? comp_tex_.width : raw_tex_.width;
-    page_h_ = comp_tex_ ? comp_tex_.height : raw_tex_.height;
+    page_w_ = comp_tex_ ? comp_tex_.width : (raw_tex_ ? raw_tex_.width : clean_tex_.width);
+    page_h_ = comp_tex_ ? comp_tex_.height : (raw_tex_ ? raw_tex_.height : clean_tex_.height);
     needs_upload_flush_ = true;
     fit_pending_ = true;
     snap_camera_next_ = true;
@@ -475,10 +483,12 @@ void MangaCanvas::set_synthetic_demo_page(etch::Context* ctx) noexcept {
     ensure_fallback_texture_(ctx);
 
     CanvasBuffer raw;
+    CanvasBuffer clean;
     CanvasBuffer comp;
-    generate_synthetic_manga_buffers(raw, comp);
+    generate_synthetic_manga_buffers(raw, clean, comp);
 
     if (raw_tex_) etch::destroy_texture(ctx, &raw_tex_);
+    if (clean_tex_) etch::destroy_texture(ctx, &clean_tex_);
     if (comp_tex_) etch::destroy_texture(ctx, &comp_tex_);
 
     raw_tex_ = etch::create_texture_rgba(ctx, {
@@ -487,6 +497,14 @@ void MangaCanvas::set_synthetic_demo_page(etch::Context* ctx) noexcept {
         .height = raw.h,
         .srgb = true,
         .debug_name = "prismt_demo_raw",
+        .generate_mipmaps = true,
+    });
+    clean_tex_ = etch::create_texture_rgba(ctx, {
+        .rgba_pixels = clean.rgba.data(),
+        .width = clean.w,
+        .height = clean.h,
+        .srgb = true,
+        .debug_name = "prismt_demo_clean_z0",
         .generate_mipmaps = true,
     });
     comp_tex_ = etch::create_texture_rgba(ctx, {
@@ -775,7 +793,7 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
             .align_y = etch::AlignY::Center,
         });
         etch::draw_text({
-            .text = tr(ui_lang, "请在左侧选择漫画页，或启动 --demo 体验", "Select a work page or launch --demo"),
+            .text = tr(ui_lang, "请在左侧选择漫画页，或拖入图片与文件夹开始处理", "Select a page on the left or drop images / folders"),
             .pos = {cx, cy + 30.0f},
             .font_id = fonts.sans,
             .size = 11.5f,
@@ -1089,11 +1107,21 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
             loupe_rad = 0.145f;
         }
 
+        float shader_mode = 0.0f;
+        switch (view_mode) {
+            case StageViewMode::Final:       shader_mode = 0.0f; break;
+            case StageViewMode::Raw:         shader_mode = 1.0f; break;
+            case StageViewMode::CleanZ0:     shader_mode = 1.0f; break;
+            case StageViewMode::Split:       shader_mode = 2.0f; break;
+            case StageViewMode::OpticalDiff: shader_mode = 3.0f; break;
+        }
+        const etch::LoadedTexture& slot0_tex = (view_mode == StageViewMode::CleanZ0 && clean_tex_) ? clean_tex_ : raw_tex_;
+
         const std::array<float, 16> cur_params = {
-            static_cast<float>(view_mode), split_pos_, slash_tilt, scan_progress_,
+            shader_mode, split_pos_, slash_tilt, scan_progress_,
             loupe_u, loupe_v, loupe_rad, loupe_zoom,
             palette.dark ? 0.0f : 1.0f, 0.85f, pulse_time_, aspect,
-            raw_tex_ ? 1.0f : 0.0f, comp_tex_ ? 1.0f : 0.0f, border_flash_, 0.0f,
+            slot0_tex ? 1.0f : 0.0f, comp_tex_ ? 1.0f : 0.0f, border_flash_, static_cast<float>(view_mode),
         };
         bool params_changed = (surf_w != last_surf_w_ || surf_h != last_surf_h_);
         if (!params_changed) {
@@ -1116,7 +1144,7 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
         eval.height = surf_h;
         eval.revision = stage_rev_;
         eval.enabled = true;
-        eval.textures[0] = raw_tex_ ? raw_tex_.texture : fallback_tex_.texture;
+        eval.textures[0] = slot0_tex ? slot0_tex.texture : fallback_tex_.texture;
         eval.textures[1] = comp_tex_ ? comp_tex_.texture : fallback_tex_.texture;
         eval.params[0] = {cur_params[0], cur_params[1], cur_params[2], cur_params[3]};
         eval.params[1] = {cur_params[4], cur_params[5], cur_params[6], cur_params[7]};

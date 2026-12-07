@@ -90,24 +90,34 @@ public:
 
 private:
     void register_commands_();
+    void apply_locale_strings_() noexcept;
     void handle_triggered_commands_();
     void drain_daemon_events_();
     void handle_daemon_event_(DaemonEvent&& ev);
     void poll_file_dialogs_();
     void poll_dropped_files_();
     void tick_toasts_(float dt) noexcept;
+    void tick_background_polls_(float dt);
     void sync_node_draft_if_needed_() noexcept;
+    void refresh_local_token_if_needed_();
 
     void select_work_(int64_t work_id, bool auto_load_first_page = true);
     void select_page_(int64_t page_id);
     void step_page_(int delta);
     void select_node_(int node_idx) noexcept;
-    void commit_node_edit_(bool mark_reviewed = false);
+    void push_undo_snapshot_();
+    void undo_page_edit_();
+    void redo_page_edit_();
+    void move_selected_node_order_(int delta);
+    void commit_node_edit_(bool mark_reviewed = false, bool push_undo = true);
     void delete_selected_node_();
     void vision_ocr_selected_node_();
     void retranslate_active_page_();
+    void open_folder_import_dialog_();
     void start_export_dialog_(PendingDialogKind kind);
     void launch_daemon_now_();
+    void trigger_setup_install_();
+    void trigger_update_check_(bool open_about_modal = false);
     void trigger_source_probe_(const std::string& manga_id_override = {});
     void start_source_chapter_translate_(const SourceChapterEntry& ch);
     void push_toast_(std::string title, std::string detail, ToastLevel level, float life = 4.2f);
@@ -134,13 +144,14 @@ private:
     void render_right_dock_();
     void render_bubble_tab_();
     void render_narrative_tab_();
-    void render_telemetry_tab_();
+    void render_quality_tab_();
     void render_jobs_drawer_();
 
     void render_modals_();
     void render_command_palette_(float opacity);
     void render_import_modal_(float opacity);
     void render_settings_modal_(float opacity);
+    void render_about_modal_(float opacity);
 
     void execute_command_id_(uint32_t cmd_id);
     std::string format_shortcut_hint_(uint16_t mods, uint32_t keycode) const;
@@ -150,6 +161,7 @@ private:
     bool initialized_ = false;
 
     StudioState state_;
+    ManagedDaemonProcess managed_daemon_;
     DaemonBridge bridge_;
     SakugaFxEngine fx_;
     MangaCanvas canvas_;

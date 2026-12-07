@@ -1106,7 +1106,8 @@ bool comic_pill_tab(
     bool active,
     const MangaPalette& p,
     const StudioFonts& fonts,
-    int badge_count) noexcept
+    int badge_count,
+    float pad_x) noexcept
 {
     const bool is_hovered = etch::hovered(tab_id);
     if (is_hovered) {
@@ -1118,7 +1119,7 @@ bool comic_pill_tab(
         .axis = etch::Axis::Row,
         .width = etch::Sizing::fit(),
         .height = etch::Sizing::fixed(28.0f),
-        .padding = etch::Padding::xy(10.0f, 0.0f),
+        .padding = etch::Padding::xy(pad_x, 0.0f),
         .gap = 6.0f,
         .align_x = etch::AlignX::Center,
         .align_y = etch::AlignY::Center,

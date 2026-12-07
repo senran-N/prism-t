@@ -17,8 +17,9 @@ namespace prismt {
 enum class StageViewMode : uint8_t {
     Final = 0,
     Raw = 1,
-    Split = 2,
-    OpticalDiff = 3,
+    CleanZ0 = 2,
+    Split = 3,
+    OpticalDiff = 4,
 };
 
 enum class CanvasTool : uint8_t {
@@ -68,7 +69,8 @@ public:
     bool set_page_images(
         etch::Context* ctx,
         const std::vector<uint8_t>& raw_png,
-        const std::vector<uint8_t>& comp_png) noexcept;
+        const std::vector<uint8_t>& comp_png,
+        const std::vector<uint8_t>& clean_png = {}) noexcept;
 
     void set_synthetic_demo_page(etch::Context* ctx) noexcept;
 
@@ -86,7 +88,7 @@ public:
     void trigger_scan_sweep() noexcept;
     void trigger_border_flash() noexcept;
 
-    bool has_images() const noexcept { return static_cast<bool>(raw_tex_) || static_cast<bool>(comp_tex_); }
+    bool has_images() const noexcept { return static_cast<bool>(raw_tex_) || static_cast<bool>(comp_tex_) || static_cast<bool>(clean_tex_); }
     uint32_t page_width() const noexcept { return page_w_; }
     uint32_t page_height() const noexcept { return page_h_; }
 
@@ -107,6 +109,7 @@ private:
 
     etch::ShaderSurfaceId stage_shader_ = 0u;
     etch::LoadedTexture raw_tex_ = {};
+    etch::LoadedTexture clean_tex_ = {};
     etch::LoadedTexture comp_tex_ = {};
     etch::LoadedTexture fallback_tex_ = {};
     bool needs_upload_flush_ = false;

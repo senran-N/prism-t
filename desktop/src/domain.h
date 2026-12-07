@@ -15,6 +15,7 @@ namespace prismt {
 
 struct HealthInfo {
     bool engine_connected = false;
+    std::string version;
     std::string device = "auto";
     std::string active_device;
     int max_concurrency = 1;
@@ -354,6 +355,7 @@ struct RuntimeSettings {
     std::string device = "auto";
     int max_concurrency = 1;
     std::string target_lang = "zh-CN";
+    std::string proxy_url;
     std::string llm_base_url;
     std::string llm_api_key;
     std::string llm_model;
@@ -401,6 +403,64 @@ struct TranslateBoxResult {
     std::vector<std::string> target_segments;
 };
 
+struct SetupModelStatus {
+    std::string id;
+    std::string name;
+    bool ready = false;
+    bool required = true;
+    int64_t size_bytes = 0;
+    int64_t downloaded_bytes = 0;
+    std::string license;
+    std::string path;
+};
+
+struct SetupStatus {
+    bool ready = false;
+    bool runtime_ready = false;
+    bool models_ready = false;
+    bool uv_available = false;
+    bool cuda_available = false;
+    std::string recommended_profile = "cpu";
+    std::string active_profile;
+    std::string data_dir;
+    std::string models_dir;
+    std::string python_path;
+    bool installing = false;
+    std::string stage;
+    std::string message;
+    double progress = 0.0;
+    std::string error;
+    std::vector<SetupModelStatus> models;
+
+    int ready_model_count() const noexcept {
+        int c = 0;
+        for (const auto& m : models) {
+            if (m.ready) ++c;
+        }
+        return c;
+    }
+
+    int missing_required_model_count() const noexcept {
+        int c = 0;
+        for (const auto& m : models) {
+            if (m.required && !m.ready) ++c;
+        }
+        return c;
+    }
+};
+
+struct UpdateCheckResult {
+    bool checked = false;
+    std::string current_version;
+    std::string latest_version;
+    bool update_available = false;
+    std::string release_url;
+    std::string download_url;
+    std::string release_notes;
+    std::string published_at;
+    std::string error;
+};
+
 int display_reading_order(const PageDomModel& dom, size_t idx) noexcept;
 
 HealthInfo parse_health(const JsonValue& j);
@@ -425,6 +485,8 @@ RuntimeSettings parse_runtime_settings(const JsonValue& j);
 SettingsBundle parse_settings_bundle(const JsonValue& j);
 TestLlmOutcome parse_test_llm_outcome(const JsonValue& j);
 TranslateBoxResult parse_translate_box_result(const JsonValue& j);
+SetupStatus parse_setup_status(const JsonValue& j);
+UpdateCheckResult parse_update_check(const JsonValue& j);
 
 JsonValue serialize_glossary_term(const GlossaryTerm& term);
 JsonValue serialize_character(const Character& ch);

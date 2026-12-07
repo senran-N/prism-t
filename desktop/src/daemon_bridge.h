@@ -29,6 +29,7 @@ struct BootstrapLoadedPayload {
     uint64_t sse_version = 0;
     std::vector<ComicSource> sources;
     std::vector<BuiltinSourceKind> builtin_sources;
+    std::optional<SetupStatus> setup_status;
 };
 
 struct PagesLoadedPayload {
@@ -41,6 +42,7 @@ struct PageFullLoadedPayload {
     int64_t work_id = 0;
     PageDomModel dom_model;
     std::vector<uint8_t> raw_png;
+    std::vector<uint8_t> clean_png;
     std::vector<uint8_t> composite_png;
     WorkPersonas personas;
 };
@@ -133,6 +135,22 @@ struct FileExportedPayload {
     size_t bytes_written = 0;
 };
 
+struct BatchExportedPayload {
+    std::string target_dir;
+    int exported_count = 0;
+    int skipped_count = 0;
+    size_t total_bytes = 0;
+};
+
+struct SetupStatusLoadedPayload {
+    SetupStatus status;
+    bool from_install_start = false;
+};
+
+struct UpdateCheckedPayload {
+    UpdateCheckResult result;
+};
+
 struct ToastErrorPayload {};
 
 using DaemonPayload = std::variant<
@@ -156,6 +174,9 @@ using DaemonPayload = std::variant<
     SourcesUpdatedPayload,
     SourceProbedPayload,
     FileExportedPayload,
+    BatchExportedPayload,
+    SetupStatusLoadedPayload,
+    UpdateCheckedPayload,
     ToastErrorPayload>;
 
 struct DaemonEvent {
@@ -214,12 +235,19 @@ public:
     uint32_t rename_work(int64_t work_id, std::string title);
     uint32_t delete_work(int64_t work_id);
     uint32_t upsert_glossary(int64_t work_id, const GlossaryTerm& term);
+    uint32_t delete_glossary(int64_t work_id, int64_t term_id);
     uint32_t upsert_character(int64_t work_id, const Character& character);
+    uint32_t delete_character(int64_t work_id, int64_t char_id);
     uint32_t upsert_relation(int64_t work_id, const CharacterRelation& relation);
+    uint32_t delete_relation(int64_t work_id, int64_t from_id, int64_t to_id);
     uint32_t create_source(const ComicSource& source);
     uint32_t delete_source(int64_t source_id);
     uint32_t probe_source(const JsonValue& probe_payload);
     uint32_t export_file(std::string url_path, std::string save_to_disk_path, std::string label);
+    uint32_t batch_export_work_pngs(int64_t work_id, std::vector<PageSummary> pages, std::string target_dir);
+    uint32_t fetch_setup_status();
+    uint32_t start_setup_install(std::string profile, bool install_runtime, bool download_models);
+    uint32_t check_for_updates();
 
 private:
     struct Command {

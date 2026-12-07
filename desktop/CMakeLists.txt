@@ -58,14 +58,28 @@ add_library(prismt_core STATIC
 )
 prismt_configure_cpp(prismt_core)
 target_include_directories(prismt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(prismt_core PUBLIC
+    PRISMT_APP_VERSION="0.1.0"
+    PRISMT_REPO_URL="https://github.com/senran-N/prism-t"
+    PRISMT_RELEASES_URL="https://github.com/senran-N/prism-t/releases"
+    PRISMT_ISSUES_URL="https://github.com/senran-N/prism-t/issues"
+)
 target_link_libraries(prismt_core PUBLIC Inlay::inlay)
 if(WIN32)
     target_link_libraries(prismt_core PRIVATE winhttp shell32)
 endif()
 
-add_executable(prismt-desktop
-    src/main.cpp
-)
+if(WIN32)
+    add_executable(prismt-desktop WIN32
+        src/main.cpp
+        resources/prismt.rc
+    )
+    set_target_properties(prismt-desktop PROPERTIES OUTPUT_NAME "Prism-T")
+else()
+    add_executable(prismt-desktop
+        src/main.cpp
+    )
+endif()
 prismt_configure_cpp(prismt-desktop)
 target_link_libraries(prismt-desktop PRIVATE prismt_core)
 prismt_copy_runtime_dlls(prismt-desktop)

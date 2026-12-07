@@ -518,6 +518,7 @@ void test_domain_fixtures() {
                 "device": "cuda",
                 "max_concurrency": 2,
                 "target_lang": "zh-CN",
+                "proxy_url": "http://127.0.0.1:7890",
                 "llm_base_url": "https://api.example.com/v1",
                 "llm_model": "claude-sonnet",
                 "llm_reasoning_effort": "low",
@@ -543,15 +544,151 @@ void test_domain_fixtures() {
         CHECK(pset.ok);
         const SettingsBundle sb = parse_settings_bundle(pset.value);
         CHECK(sb.settings.device == "cuda");
+        CHECK(sb.settings.proxy_url == "http://127.0.0.1:7890");
         CHECK(sb.settings.llm_batch_size == 24);
         CHECK(sb.llm_api_key_set && sb.llm_api_key_masked == "****9f2a");
         CHECK(sb.engine_managed);
         CHECK(sb.local_presets.size() == 1 && sb.local_presets[0].supports_vision);
 
+        SettingsDraft sd;
+        sd.sync_from_bundle(sb);
+        const JsonValue spayload = sd.build_payload();
+        CHECK(spayload.get_string("proxy_url") == "http://127.0.0.1:7890");
+
         const auto ptest = parse_json(R"({"ok":true,"latency_ms":642,"model":"gpt-4o","reasoning_effort":"none"})");
         CHECK(ptest.ok);
         const TestLlmOutcome tlo = parse_test_llm_outcome(ptest.value);
         CHECK(tlo.ok && tlo.latency_ms == 642 && tlo.model == "gpt-4o");
+    }
+
+    {
+        // SetupStatus and UpdateCheckResult JSON parsing
+        const auto psetup = parse_json(R"JSON({
+            "ready": false,
+            "runtime_ready": true,
+            "models_ready": false,
+            "uv_available": true,
+            "cuda_available": true,
+            "recommended_profile": "cuda",
+            "installing": true,
+            "stage": "downloading_models",
+            "message": "Downloading LaMa weights...",
+            "progress": 65.0,
+            "models": [
+                {"id": "comic_text", "name": "comic_text", "label": "Comic Text Detector (ONNX)", "ready": true, "required": true, "size_bytes": 96000000},
+                {"id": "lama", "name": "lama", "label": "Anime/Manga Big-LaMa Inpainter", "ready": false, "required": true, "size_bytes": 205000000},
+                {"id": "source_ocr", "name": "source_ocr", "label": "Manga OCR NAR Small (ONNX)", "ready": true, "required": true, "size_bytes": 180000000}
+            ]
+        })JSON");
+        CHECK(psetup.ok);
+        const SetupStatus ss = parse_setup_status(psetup.value);
+        CHECK(!ss.ready);
+        CHECK(ss.runtime_ready);
+        CHECK(!ss.models_ready);
+        CHECK(ss.cuda_available);
+        CHECK(ss.recommended_profile == "cuda");
+        CHECK(ss.installing);
+        CHECK(std::abs(ss.progress - 0.65) < 1e-6);
+        CHECK(ss.models.size() == 3u);
+        CHECK(ss.models[0].name == "Comic Text Detector (ONNX)");
+        CHECK(ss.ready_model_count() == 2);
+        CHECK(ss.missing_required_model_count() == 1);
+
+        const auto pupd = parse_json(R"JSON({
+            "current_version": "0.1.0",
+            "latest_version": "0.2.0",
+            "has_update": true,
+            "release_url": "https://github.com/senran-N/prism-t/releases/tag/v0.2.0",
+            "repo_url": "https://github.com/senran-N/prism-t",
+            "release_notes": "New release"
+        })JSON");
+        CHECK(pupd.ok);
+        const UpdateCheckResult uc = parse_update_check(pupd.value);
+        CHECK(uc.checked);
+        CHECK(uc.current_version == "0.1.0");
+        CHECK(uc.latest_version == "0.2.0");
+        CHECK(uc.update_available);
+        CHECK(uc.release_url.find("/releases/tag/v0.2.0") != std::string::npos);
+
+        CHECK(is_local_server_url("http://127.0.0.1:3090"));
+        CHECK(is_local_server_url("http://localhost:3090/api"));
+        CHECK(is_local_server_url("http://[::1]:3090"));
+        CHECK(!is_local_server_url("https://api.example.com:3090"));
+    }
+
+    {
+        // Color preservation, comic_sans font category, bubble kind, and DomUndoStack tests
+        TextNodeView custom;
+        custom.id = "node_color_test";
+        custom.bubble_kind = "shout_spiky";
+        custom.target_text = "原始台词";
+        custom.style.font_category = "comic_sans";
+        custom.style.source_font_size_px = 34.0;
+        custom.style.fg_color_rgba = {42, 18, 95, 255};
+        custom.style.outline_color_rgba = {240, 210, 120, 255};
+
+        NodeDraft draft;
+        draft.sync_from(99, 0, custom);
+        CHECK(draft.fg_color_preset == -1);
+        CHECK(draft.outline_color_preset == -1);
+        CHECK(draft.font_category_idx == 4);
+        CHECK(draft.bubble_kind_idx == 1);
+        CHECK(std::abs(draft.source_font_size_px - 34.0f) < 1e-4f);
+
+        copy_str_to_buf("修改后的台词", draft.target_text, sizeof(draft.target_text));
+        TextNodeView out_node = custom;
+        draft.apply_to(out_node);
+        CHECK(out_node.target_text == "修改后的台词");
+        CHECK(out_node.style.fg_color_rgba == (std::array<int, 4>{42, 18, 95, 255}));
+        CHECK(out_node.style.outline_color_rgba == (std::array<int, 4>{240, 210, 120, 255}));
+        CHECK(out_node.style.font_category == "comic_sans");
+        CHECK(out_node.bubble_kind == "shout_spiky");
+        CHECK(std::abs(out_node.style.source_font_size_px - 34.0) < 1e-4);
+
+        // Legacy "comic" key maps to index 4 and upgrades cleanly to "comic_sans"
+        TextNodeView legacy_comic = custom;
+        legacy_comic.style.font_category = "comic";
+        draft.sync_from(99, 0, legacy_comic);
+        CHECK(draft.font_category_idx == 4);
+        draft.apply_to(legacy_comic);
+        CHECK(legacy_comic.style.font_category == "comic_sans");
+
+        // DomUndoStack push / undo / redo / cap
+        DomUndoStack stack;
+        PageDomModel cur = MangaCanvas::make_demo_dom();
+        int sel = 0;
+        CHECK(!stack.can_undo() && !stack.can_redo());
+
+        stack.push(cur, sel);
+        cur.nodes[0].target_text = "编辑一次";
+        sel = 1;
+        stack.push(cur, sel);
+        cur.nodes[0].target_text = "编辑两次";
+        sel = 2;
+
+        CHECK(stack.can_undo() && !stack.can_redo());
+        CHECK(stack.undo(cur, sel));
+        CHECK(cur.nodes[0].target_text == "编辑一次" && sel == 1);
+        CHECK(stack.can_undo() && stack.can_redo());
+
+        CHECK(stack.undo(cur, sel));
+        CHECK(cur.nodes[0].target_text == "今夜，斩断这道边界！" && sel == 0);
+        CHECK(!stack.can_undo() && stack.can_redo());
+
+        CHECK(stack.redo(cur, sel));
+        CHECK(cur.nodes[0].target_text == "编辑一次" && sel == 1);
+
+        // New push clears redo branch
+        stack.push(cur, sel);
+        CHECK(!stack.can_redo());
+
+        // Depth cap check
+        for (int k = 0; k < 40; ++k) {
+            stack.push(cur, k % 4);
+        }
+        CHECK(stack.undo_stack.size() == DomUndoStack::kMaxDepth);
+        stack.clear();
+        CHECK(!stack.can_undo() && !stack.can_redo());
     }
 
     {
@@ -1101,11 +1238,12 @@ void test_studio_inlay_panels() {
 
     StudioInlayPanels panels;
     panels.init(ctx);
+    panels.set_locale(UiLang::Zh);
     CHECK(panels.narrative_doc() != nullptr);
-    CHECK(panels.telemetry_surface() != nullptr);
+    CHECK(panels.quality_surface() != nullptr);
     CHECK(panels.thumb_loader() != nullptr);
-    CHECK(panels.telemetry_error().empty());
-    CHECK(!panels.telemetry_stats().has_error);
+    CHECK(panels.quality_error().empty());
+    CHECK(!panels.quality_stats().has_error);
 
     Work work;
     work.id = 1;
@@ -1140,12 +1278,15 @@ void test_studio_inlay_panels() {
     stats.characters = 12;
     stats.glossary_size = 29;
 
-    etch::FrameStats fstats;
-    fstats.draw_call_count = 9u;
-    fstats.prim_count = 342u;
-    fstats.arena_used_bytes = 54u * 1024u;
-    fstats.layout_ms = 0.65;
-    fstats.gpu_submit_ms = 0.48;
+    SetupStatus setup;
+    setup.ready = true;
+    setup.runtime_ready = true;
+    setup.models_ready = true;
+    setup.models = {
+        {.id = "ctd", .name = "Comic Text Detector", .ready = true, .required = true},
+        {.id = "lama", .name = "AnimeMangaInpainting (LaMa)", .ready = true, .required = true},
+        {.id = "manga_ocr", .name = "manga-ocr-nar-small", .ready = true, .required = true},
+    };
 
     panels.sync_narrative_doc(&work, &demo_dom, &personas);
     CHECK(panels.narrative_block_count() >= 6u);
@@ -1153,9 +1294,9 @@ void test_studio_inlay_panels() {
     panels.sync_narrative_doc(&work, &demo_dom, &personas);
     CHECK(panels.narrative_revision() == doc_rev_1);
 
-    panels.sync_telemetry_state(&demo_dom, health, stats, palette, fstats);
-    CHECK(panels.telemetry_error().empty());
-    CHECK(!panels.telemetry_stats().has_error);
+    panels.sync_quality_state(&demo_dom, health, stats, setup, true, palette);
+    CHECK(panels.quality_error().empty());
+    CHECK(!panels.quality_stats().has_error);
 
     constexpr uint32_t kW = 640u;
     constexpr uint32_t kH = 720u;
@@ -1176,8 +1317,8 @@ void test_studio_inlay_panels() {
             .border_color = palette.border,
             .border_sides = {0.0f, 1.0f, 0.0f, 0.0f},
         });
-        zed_section_header(etch::str_lit("OPTICAL TELEMETRY"), etch::str_lit("TSX + SLOT"), palette, fonts, palette.impact);
-        panels.render_telemetry_surface(ctx, palette, fonts, 314.0f, static_cast<float>(kH - 28u));
+        zed_section_header(etch::str_lit("PAGE QUALITY"), etch::str_lit("L_INF == 0"), palette, fonts, palette.impact);
+        panels.render_quality_surface(ctx, palette, fonts, 314.0f, static_cast<float>(kH - 28u));
         etch::end_box();
 
         etch::begin_box({
@@ -1186,7 +1327,7 @@ void test_studio_inlay_panels() {
             .height = etch::Sizing::grow(),
             .background = palette.surface,
         });
-        zed_section_header(etch::str_lit("NARRATIVE DOSSIER"), etch::str_lit("INLAY DOC"), palette, fonts, palette.primary);
+        zed_section_header(etch::str_lit("NARRATIVE DOSSIER"), etch::str_lit("LEXICON"), palette, fonts, palette.primary);
         panels.render_narrative_doc(palette, 325.0f, static_cast<float>(kH - 28u));
         etch::end_box();
 
@@ -1195,16 +1336,15 @@ void test_studio_inlay_panels() {
     };
 
     render_inlay_frame();
-    const InlaySurfaceStats stats_f1 = panels.telemetry_stats();
+    const InlaySurfaceStats stats_f1 = panels.quality_stats();
     CHECK(!stats_f1.has_error);
-    CHECK(panels.telemetry_error().empty());
+    CHECK(panels.quality_error().empty());
     CHECK(stats_f1.node_count > 10u);
 
-    fstats.layout_ms = 0.72;
-    fstats.prim_count = 358u;
-    panels.sync_telemetry_state(&demo_dom, health, stats, palette, fstats);
+    // Unchanged domain state must execute zero extra JS ticks
+    panels.sync_quality_state(&demo_dom, health, stats, setup, true, palette);
     render_inlay_frame();
-    const InlaySurfaceStats stats_f2 = panels.telemetry_stats();
+    const InlaySurfaceStats stats_f2 = panels.quality_stats();
     CHECK(!stats_f2.has_error);
     CHECK(stats_f2.js_ticks == stats_f1.js_ticks);
 
@@ -1294,7 +1434,35 @@ void test_studio_app_end_to_end() {
     CHECK(app.state().active_dom->nodes[0].track == TextTrack::Primary);
     CHECK(app.state().active_dom->nodes[2].track == TextTrack::Aside);
     CHECK(app.state().active_dom->metrics.unmasked_linf == 0);
-    CHECK(app.inlay_panels().telemetry_error().empty());
+    CHECK(app.inlay_panels().quality_error().empty());
+
+    // Verify framework debug commands are absent from command catalog and 0.1.0 commands exist
+    {
+        bool has_debug_hud = false;
+        bool has_about = false;
+        bool has_update = false;
+        bool has_undo = false;
+        bool has_redo = false;
+        bool has_clean_view = false;
+        bool has_batch_export = false;
+        for (const auto& cmd : StudioApp::command_catalog()) {
+            const std::string_view name(cmd.name);
+            if (name == "debug.inspector") has_debug_hud = true;
+            if (name == "about.open") has_about = true;
+            if (name == "update.check") has_update = true;
+            if (name == "edit.undo") has_undo = true;
+            if (name == "edit.redo") has_redo = true;
+            if (name == "stage.view_clean") has_clean_view = true;
+            if (name == "export.batch_png") has_batch_export = true;
+        }
+        CHECK(!has_debug_hud);
+        CHECK(has_about);
+        CHECK(has_update);
+        CHECK(has_undo);
+        CHECK(has_redo);
+        CHECK(has_clean_view);
+        CHECK(has_batch_export);
+    }
 
     constexpr uint32_t kW = 1440u;
     constexpr uint32_t kH = 900u;
@@ -1320,16 +1488,36 @@ void test_studio_app_end_to_end() {
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Toolbar, .label_contains = etch::str_lit("Manga Stage Toolbar")}));
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Region,  .label_contains = etch::str_lit("Works and Pages Catalog Dock")}));
     CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Region,  .label_contains = etch::str_lit("Right Inspector Dock")}));
-    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Status,  .label_contains = etch::str_lit("Studio Telemetry Status Bar")}));
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Status,  .label_contains = etch::str_lit("Studio Status Bar")}));
 
     step_frame(etch::Mod_None, SDLK_1);
     CHECK(app.state().view_mode == StageViewMode::Final);
     step_frame(etch::Mod_None, SDLK_2);
     CHECK(app.state().view_mode == StageViewMode::Raw);
-    step_frame(etch::Mod_None, SDLK_4);
-    CHECK(app.state().view_mode == StageViewMode::OpticalDiff);
     step_frame(etch::Mod_None, SDLK_3);
+    CHECK(app.state().view_mode == StageViewMode::CleanZ0);
+    step_frame(etch::Mod_None, SDLK_5);
+    CHECK(app.state().view_mode == StageViewMode::OpticalDiff);
+    step_frame(etch::Mod_None, SDLK_4);
     CHECK(app.state().view_mode == StageViewMode::Split);
+
+    // About modal & Quality tab rendering verification
+    app.open_modal(ActiveModal::About);
+    for (int i = 0; i < 4; ++i) step_frame();
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Dialog, .label_contains = etch::str_lit("About Prism-T")}));
+    step_frame(etch::Mod_None, SDLK_ESCAPE);
+    CHECK(app.state().active_modal == ActiveModal::None);
+
+    app.open_modal(ActiveModal::Settings);
+    for (int i = 0; i < 4; ++i) step_frame();
+    CHECK(etch::automation_assert_node(ctx, {.role = etch::A11yRole::Dialog, .label_contains = etch::str_lit("Studio and LLM Settings")}));
+    step_frame(etch::Mod_None, SDLK_ESCAPE);
+    CHECK(app.state().active_modal == ActiveModal::None);
+
+    app.state().right_tab = RightDockTab::Quality;
+    for (int i = 0; i < 4; ++i) step_frame();
+    CHECK(app.inlay_panels().quality_error().empty());
+    app.state().right_tab = RightDockTab::Bubble;
 
     step_frame(etch::Mod_Primary, SDLK_K);
     CHECK(app.state().active_modal == ActiveModal::CommandPalette);
@@ -1368,7 +1556,7 @@ void test_studio_app_end_to_end() {
     CHECK(app.state().ui_lang == UiLang::En);
     step_frame();
     CHECK(app.inlay_panels().narrative_revision() != rev_zh);
-    CHECK(app.inlay_panels().telemetry_error().empty());
+    CHECK(app.inlay_panels().quality_error().empty());
     {
         const auto en_set = app.query_palette("设置");
         CHECK(!en_set.empty());
@@ -1377,7 +1565,7 @@ void test_studio_app_end_to_end() {
     step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_G);
     CHECK(app.state().ui_lang == UiLang::Zh);
     step_frame();
-    CHECK(app.inlay_panels().telemetry_error().empty());
+    CHECK(app.inlay_panels().quality_error().empty());
 
     const uint32_t light_canvas_rgba = app.palette().canvas.pack_rgba8();
     step_frame(static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L);

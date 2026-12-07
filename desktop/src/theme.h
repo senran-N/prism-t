@@ -82,6 +82,7 @@ struct StudioIcons {
     uint16_t square = etch::kInvalidIcon;
     uint16_t crosshair = etch::kInvalidIcon;
     uint16_t undo = etch::kInvalidIcon;
+    uint16_t redo = etch::kInvalidIcon;
     uint16_t info = etch::kInvalidIcon;
     uint16_t alert_circle = etch::kInvalidIcon;
     uint16_t alert_triangle = etch::kInvalidIcon;
@@ -105,8 +106,12 @@ struct StudioIcons {
     uint16_t chevron_left = etch::kInvalidIcon;
     uint16_t chevron_right = etch::kInvalidIcon;
     uint16_t chevron_down = etch::kInvalidIcon;
+    uint16_t chevron_up = etch::kInvalidIcon;
     uint16_t arrow_left = etch::kInvalidIcon;
     uint16_t arrow_right = etch::kInvalidIcon;
+    uint16_t arrow_up = etch::kInvalidIcon;
+    uint16_t arrow_down = etch::kInvalidIcon;
+    uint16_t external_link = etch::kInvalidIcon;
 };
 
 StudioIcons init_studio_icons(etch::Context* ctx) noexcept;

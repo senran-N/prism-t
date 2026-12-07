@@ -399,6 +399,10 @@ StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
     ic.square = etch::builtin_icon(ctx, etch::str_lit("square"));
     ic.crosshair = etch::builtin_icon(ctx, etch::str_lit("crosshair"));
     ic.undo = etch::builtin_icon(ctx, etch::str_lit("undo"));
+    ic.redo = etch::register_svg_stroke_icon(
+        ctx,
+        etch::str_lit("M 21 7 L 21 13 L 15 13 M 21 13 A 9 9 0 0 0 6 8.3 L 3 11"),
+        stroke);
     ic.info = etch::builtin_icon(ctx, etch::str_lit("info"));
     ic.alert_circle = etch::builtin_icon(ctx, etch::str_lit("alert-circle"));
     ic.alert_triangle = etch::builtin_icon(ctx, etch::str_lit("alert-triangle"));
@@ -422,8 +426,12 @@ StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
     ic.chevron_left = etch::builtin_icon(ctx, etch::str_lit("chevron-left"));
     ic.chevron_right = etch::builtin_icon(ctx, etch::str_lit("chevron-right"));
     ic.chevron_down = etch::builtin_icon(ctx, etch::str_lit("chevron-down"));
+    ic.chevron_up = etch::builtin_icon(ctx, etch::str_lit("chevron-up"));
     ic.arrow_left = etch::builtin_icon(ctx, etch::str_lit("arrow-left"));
     ic.arrow_right = etch::builtin_icon(ctx, etch::str_lit("arrow-right"));
+    ic.arrow_up = etch::builtin_icon(ctx, etch::str_lit("arrow-up"));
+    ic.arrow_down = etch::builtin_icon(ctx, etch::str_lit("arrow-down"));
+    ic.external_link = etch::builtin_icon(ctx, etch::str_lit("external-link"));
 
     return ic;
 }

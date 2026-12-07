@@ -24,6 +24,7 @@ public:
 
     void init(etch::Context* ctx) noexcept;
     void shutdown() noexcept;
+    void set_locale(UiLang lang) noexcept;
 
     void sync_narrative_doc(
         const Work* work,
@@ -36,23 +37,21 @@ public:
         float avail_width,
         std::optional<float> fixed_height = std::nullopt) noexcept;
 
-    void sync_telemetry_state(
+    void sync_quality_state(
         const PageDomModel* page,
         const HealthInfo& health,
         const StoreStats& stats,
+        const SetupStatus& setup,
+        bool setup_loaded,
         const MangaPalette& palette,
-        const etch::FrameStats& frame_stats,
         UiLang lang = UiLang::Zh);
 
-    void render_telemetry_surface(
+    void render_quality_surface(
         etch::Context* ctx,
         const MangaPalette& palette,
         const StudioFonts& fonts,
         float avail_width = 0.0f,
         float avail_height = 0.0f) noexcept;
-
-    void set_inspector_open(bool open) noexcept;
-    bool inspector_open() const noexcept;
 
     bool request_thumb_memory(
         const std::string& key,
@@ -68,45 +67,22 @@ public:
     InlayImageLoadStatus thumb_status(const std::string& key) const noexcept;
     uint32_t thumb_epoch() const noexcept;
 
-    InlaySurfaceStats telemetry_stats() const noexcept;
-    std::string telemetry_error() const;
+    InlaySurfaceStats quality_stats() const noexcept;
+    std::string quality_error() const;
     uint32_t narrative_revision() const noexcept;
     uint32_t narrative_block_count() const noexcept;
     InlayDoc* narrative_doc() const noexcept { return narrative_doc_; }
-    InlaySurface* telemetry_surface() const noexcept { return telemetry_surface_; }
+    InlaySurface* quality_surface() const noexcept { return quality_surface_; }
     InlayImageLoader* thumb_loader() const noexcept { return thumb_loader_; }
 
 private:
-    struct GpuSlotSnapshot {
-        uint32_t draw_calls = 0u;
-        uint32_t prim_count = 0u;
-        float arena_kb = 0.0f;
-        float frame_ms = 0.0f;
-        int unmasked_linf = 0;
-        double bit_exact_ratio = 1.0;
-        double analyze_ms = 0.0;
-        double render_ms = 0.0;
-        UiLang ui_lang = UiLang::Zh;
-        MangaPalette palette = sakuga_paper_palette();
-        StudioFonts fonts = {};
-    };
-
-    static void render_gpu_bars_slot_(
-        InlaySurface* surface,
-        uint32_t element_id,
-        float width_px,
-        float height_px,
-        EtchStr props_json,
-        void* user_data) noexcept;
-
     etch::Context* ctx_ = nullptr;
     InlayDoc* narrative_doc_ = nullptr;
-    InlaySurface* telemetry_surface_ = nullptr;
+    InlaySurface* quality_surface_ = nullptr;
     InlayImageLoader* thumb_loader_ = nullptr;
 
     std::string last_narrative_md_;
-    std::string last_telemetry_json_;
-    GpuSlotSnapshot slot_snapshot_ = {};
+    std::string last_quality_json_;
 };
 
 }
