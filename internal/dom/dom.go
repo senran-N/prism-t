@@ -46,6 +46,7 @@ type StyleSpec struct {
 	InkDensityOrig        float64 `json:"ink_density_orig"`
 	HollowMode            string  `json:"hollow_mode"`
 	WeightScale           float64 `json:"weight_scale"`
+	FontWeight            int     `json:"font_weight,omitempty"`
 	SourceFontSizePx      float64 `json:"source_font_size_px"`
 }
 
@@ -165,6 +166,7 @@ type TextNode struct {
 	SourceText              string          `json:"source_text"`
 	OCRText                 string          `json:"ocr_text,omitempty"`
 	RecognitionPending      bool            `json:"recognition_pending"`
+	KeepOriginal            bool            `json:"keep_original,omitempty"`
 	RubyPairs               []RubyPair      `json:"ruby_pairs,omitempty"`
 	TargetText              string          `json:"target_text"`
 	TargetSegments          []string        `json:"target_segments"`

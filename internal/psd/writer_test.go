@@ -167,3 +167,78 @@ func TestBuildAndEncodeLayeredPSD(t *testing.T) {
 		t.Fatalf("Encode explicit zero opacity: %v", eErr)
 	}
 }
+
+func TestBuildFromComicDOMSkipsKeepOriginalNodes(t *testing.T) {
+	rawPNG := encodeTestPNG(64, 48, color.NRGBA{R: 230, G: 225, B: 220, A: 255})
+	compPNG := encodeTestPNG(64, 48, color.NRGBA{R: 230, G: 225, B: 220, A: 255})
+	patchClean := base64.StdEncoding.EncodeToString(encodeTestPNG(16, 12, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
+	patchAlpha := base64.StdEncoding.EncodeToString(encodeTestPNG(16, 12, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
+	patchZ1 := base64.StdEncoding.EncodeToString(encodeTestPNG(16, 12, color.NRGBA{R: 10, G: 10, B: 10, A: 240}))
+	patchZ2 := base64.StdEncoding.EncodeToString(encodeTestPNG(16, 12, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
+
+	pdom := dom.PageDOM{
+		SchemaVersion: 1,
+		Width:         64,
+		Height:        48,
+		Nodes: []dom.TextNode{
+			{
+				// Excluded from restoration: empty ROI and patches must not fail PSD build.
+				ID:           "node_keep_empty",
+				SourceText:   "第13話",
+				KeepOriginal: true,
+			},
+			{
+				// Even if cached patches exist from an earlier pass, KeepOriginal must never erase Z0 or emit Z1/Z2.
+				ID:           "node_keep_patched",
+				SourceText:   "最終回",
+				TargetText:   "最终回",
+				KeepOriginal: true,
+				Patches: dom.PatchLayers{
+					ROI:               []int{2, 2, 16, 12},
+					CleanZ0PNGB64:     patchClean,
+					StrokeAlphaPNGB64: patchAlpha,
+					RenderedZ1PNGB64:  patchZ1,
+					Z2OccluderMaskB64: patchZ2,
+				},
+			},
+			{
+				ID:         "node_active",
+				TargetText: "早上好",
+				Patches: dom.PatchLayers{
+					ROI:               []int{32, 20, 16, 12},
+					CleanZ0PNGB64:     patchClean,
+					StrokeAlphaPNGB64: patchAlpha,
+					RenderedZ1PNGB64:  patchZ1,
+				},
+			},
+		},
+	}
+
+	doc, err := BuildFromComicDOM(rawPNG, compPNG, pdom)
+	if err != nil {
+		t.Fatalf("BuildFromComicDOM with KeepOriginal nodes: %v", err)
+	}
+	// Expect exactly 4 layers: Raw, Z0 Clean, Z1 for node_active only, Z2 Occluders.
+	if len(doc.Layers) != 4 {
+		t.Fatalf("expected 4 PSD layers (no Z1 for KeepOriginal), got %d", len(doc.Layers))
+	}
+	if doc.Layers[2].Name != "02_Node_Z1_node_active_早上好" {
+		t.Fatalf("unexpected Z1 layer name: %q", doc.Layers[2].Name)
+	}
+	// Pixels inside node_keep_patched ROI (2,2) must have alpha 0 on both Clean_Z0 and Z2 layers.
+	keepPix := (2*64 + 2) * 4
+	if doc.Layers[1].RGBA[keepPix+3] != 0 {
+		t.Fatalf("KeepOriginal node wrote to 01_Restored_Clean_Z0 (alpha=%d)", doc.Layers[1].RGBA[keepPix+3])
+	}
+	if doc.Layers[3].RGBA[keepPix+3] != 0 {
+		t.Fatalf("KeepOriginal node wrote to 99_Foreground_Occluders_Z2 (alpha=%d)", doc.Layers[3].RGBA[keepPix+3])
+	}
+	// Active node ROI (32,20) still gets Z0 clean plate as expected.
+	activePix := (20*64 + 32) * 4
+	if doc.Layers[1].RGBA[activePix+3] != 255 {
+		t.Fatalf("active node missing Clean_Z0 support (alpha=%d)", doc.Layers[1].RGBA[activePix+3])
+	}
+	if psdBytes, err := Encode(doc); err != nil || string(psdBytes[:4]) != "8BPS" {
+		t.Fatalf("Encode PSD with KeepOriginal failed: err=%v", err)
+	}
+}

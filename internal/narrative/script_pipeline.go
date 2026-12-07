@@ -29,6 +29,7 @@ type ScriptPipelineBackend = Backend
 type PerceivedNode struct {
 	ID             string `json:"id"`
 	IsText         bool   `json:"is_text"`
+	KeepOriginal   bool   `json:"keep_original,omitempty"`
 	Role           string `json:"role"` // dialogue | thought | narration | sfx | sign | non_text
 	SourceText     string `json:"source_text"`
 	Speaker        string `json:"speaker"`
@@ -155,11 +156,13 @@ type ScriptTurnResult struct {
 type PageCompileOptions struct {
 	AlreadyPerceived  bool
 	SkipChapterPlan   bool
+	TargetLang        string
 	PrecedingDialogue []store.DialogueTurn
 	NextPagePreview   []NextPagePreviewLine
 }
 
 type compileOptionsKey struct{}
+type targetLangOverrideKey struct{}
 
 // WithPageCompileOptions attaches chapter-window pipeline options to ctx.
 func WithPageCompileOptions(ctx context.Context, opts PageCompileOptions) context.Context {
@@ -185,6 +188,9 @@ func BuildWindowPrecedingDialogue(pageDOM *dom.PageDOM, maxTurns int) []store.Di
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].ReadingOrder < ordered[j].ReadingOrder })
 	turns := make([]store.DialogueTurn, 0, len(ordered))
 	for _, n := range ordered {
+		if n.KeepOriginal {
+			continue
+		}
 		src := strings.TrimSpace(n.SourceText)
 		if src == "" {
 			continue
@@ -222,6 +228,9 @@ func BuildNextPagePreview(pageDOM *dom.PageDOM, maxLines int) []NextPagePreviewL
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].ReadingOrder < ordered[j].ReadingOrder })
 	out := make([]NextPagePreviewLine, 0, min(maxLines, len(ordered)))
 	for _, n := range ordered {
+		if n.KeepOriginal {
+			continue
+		}
 		src := strings.TrimSpace(n.SourceText)
 		if src == "" {
 			continue
@@ -294,6 +303,17 @@ func (c *Compiler) PerceivePageDOM(
 		return nil
 	}
 
+	targetLang := strings.TrimSpace(pageCompileOptionsFromContext(ctx).TargetLang)
+	if targetLang == "" {
+		targetLang = strings.TrimSpace(pageDOM.TargetLang)
+	}
+	if targetLang == "" {
+		targetLang = strings.TrimSpace(c.cfg.TargetLang)
+	}
+	if targetLang != "" {
+		ctx = context.WithValue(ctx, targetLangOverrideKey{}, targetLang)
+	}
+
 	ctx = context.WithValue(ctx, pageImageKey{}, rawPNG)
 	if decoded, _, decErr := image.Decode(bytes.NewReader(rawPNG)); decErr == nil {
 		ctx = context.WithValue(ctx, parsedPageImageKey{}, decoded)
@@ -304,6 +324,9 @@ func (c *Compiler) PerceivePageDOM(
 		return pageDOM.Nodes[i].ReadingOrder < pageDOM.Nodes[j].ReadingOrder
 	})
 	for i := range pageDOM.Nodes {
+		if pageDOM.Nodes[i].KeepOriginal {
+			continue
+		}
 		if strings.TrimSpace(pageDOM.Nodes[i].SourceText) == "" {
 			pageDOM.Nodes[i].RecognitionPending = true
 		}
@@ -327,7 +350,7 @@ func (c *Compiler) PerceivePageDOM(
 	}
 
 	// Check Stage-1 perception checkpoint in RecognitionProgress.
-	perceptHash, err := perceptionContextHash(c.cfg, pageDOM.FormatProfile, requests, rawPNG)
+	perceptHash, err := perceptionContextHash(c.cfg, targetLang, pageDOM.FormatProfile, requests, rawPNG)
 	if err != nil {
 		return err
 	}
@@ -437,23 +460,26 @@ func perceiveCompleteWithBatchFallback(
 	}, nil
 }
 
-func perceptionContextHash(cfg config.Config, profile string, requests []NodeTranslationRequest, rawPNG []byte) (string, error) {
+func perceptionContextHash(cfg config.Config, targetLang, profile string, requests []NodeTranslationRequest, rawPNG []byte) (string, error) {
 	payload, err := json.Marshal(struct {
 		Profile         string
+		TargetLang      string
 		Requests        []NodeTranslationRequest
 		Endpoint, Model string
 		ReasoningEffort string
 		PreserveArtText bool
 		Image           [32]byte
-		Implementation  [4][32]byte
+		Implementation  [6][32]byte
 	}{
-		profile, requests, cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMReasoningEffort, cfg.PreserveArtText,
+		profile, targetLang, requests, cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMReasoningEffort, cfg.PreserveArtText,
 		sha256.Sum256(rawPNG),
-		[4][32]byte{
+		[6][32]byte{
 			sha256.Sum256(scriptPipelineImplementation),
 			sha256.Sum256(compilerImplementation),
 			sha256.Sum256(transcriptionImplementation),
 			sha256.Sum256(visionImplementation),
+			sha256.Sum256(hanziEquivImplementation),
+			sha256.Sum256([]byte(hanziVariantsData)),
 		},
 	})
 	if err != nil {
@@ -475,6 +501,10 @@ func applyPerceptionToPageDOM(pageDOM *dom.PageDOM, requests []NodeTranslationRe
 	surviving := make([]dom.TextNode, 0, len(pageDOM.Nodes))
 	for i := range pageDOM.Nodes {
 		n := pageDOM.Nodes[i]
+		if n.KeepOriginal {
+			surviving = append(surviving, n)
+			continue
+		}
 		p, ok := perByID[n.ID]
 		if !ok {
 			surviving = append(surviving, n)
@@ -491,6 +521,25 @@ func applyPerceptionToPageDOM(pageDOM *dom.PageDOM, requests []NodeTranslationRe
 			reason := strings.TrimSpace(p.Reason)
 			if reason == "" {
 				reason = "non_text_artwork"
+			}
+			pageDOM.RejectedRegions = append(pageDOM.RejectedRegions, dom.RejectedRegion{
+				ID:                   n.ID,
+				BBox:                 n.BBox,
+				Reason:               reason,
+				SourceLines:          n.SourceLines,
+				SourceQuadrilaterals: n.SourceQuadrilaterals,
+				SourceReadings:       n.SourceReadings,
+			})
+			continue
+		}
+		if p.KeepOriginal {
+			reason := "keep_original"
+			if r := strings.TrimSpace(p.Reason); r != "" {
+				if r == "keep_original" || strings.HasPrefix(r, "keep_original:") {
+					reason = r
+				} else {
+					reason = "keep_original:" + r
+				}
 			}
 			pageDOM.RejectedRegions = append(pageDOM.RejectedRegions, dom.RejectedRegion{
 				ID:                   n.ID,
@@ -521,7 +570,7 @@ func applyPerceptionToPageDOM(pageDOM *dom.PageDOM, requests []NodeTranslationRe
 	}
 
 	// Apply VLM visual reading_order correction if it forms a valid permutation
-	// covering every surviving node ID.
+	// covering every perceived surviving node ID.
 	if len(perception.ReadingOrder) > 0 && len(surviving) > 1 {
 		rankByID := make(map[string]int, len(perception.ReadingOrder))
 		valid := true
@@ -534,16 +583,28 @@ func applyPerceptionToPageDOM(pageDOM *dom.PageDOM, requests []NodeTranslationRe
 		}
 		if valid {
 			allCovered := true
-			for _, n := range surviving {
+			var perceivedSlots []int
+			for idx, n := range surviving {
+				if n.KeepOriginal {
+					continue
+				}
 				if _, ok := rankByID[n.ID]; !ok {
 					allCovered = false
 					break
 				}
+				perceivedSlots = append(perceivedSlots, idx)
 			}
-			if allCovered {
-				sort.SliceStable(surviving, func(i, j int) bool {
-					return rankByID[surviving[i].ID] < rankByID[surviving[j].ID]
+			if allCovered && len(perceivedSlots) > 1 {
+				reordered := make([]dom.TextNode, len(perceivedSlots))
+				for i, slot := range perceivedSlots {
+					reordered[i] = surviving[slot]
+				}
+				sort.SliceStable(reordered, func(i, j int) bool {
+					return rankByID[reordered[i].ID] < rankByID[reordered[j].ID]
 				})
+				for i, slot := range perceivedSlots {
+					surviving[slot] = reordered[i]
+				}
 				for rank := range surviving {
 					surviving[rank].ReadingOrder = rank
 				}
@@ -771,6 +832,9 @@ func BuildPageScriptSnapshot(pageIndex int, filename string, pageDOM *dom.PageDO
 	ordered := slices.Clone(pageDOM.Nodes)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].ReadingOrder < ordered[j].ReadingOrder })
 	for _, n := range ordered {
+		if n.KeepOriginal {
+			continue
+		}
 		src := strings.TrimSpace(n.SourceText)
 		if src == "" {
 			continue
@@ -803,7 +867,11 @@ func (c *Compiler) compilePageScriptPipeline(
 
 	// Stage 1: Visual Perception & Transcription (unless already executed in chapter window).
 	if c.cfg.LLMVision && len(rawPNG) > 0 && !opts.AlreadyPerceived {
-		if err := c.PerceivePageDOM(ctx, st, workID, chapterTitle, pageIndex, pageDOM, rawPNG); err != nil {
+		pOpts := opts
+		if pOpts.TargetLang == "" {
+			pOpts.TargetLang = targetLang
+		}
+		if err := c.PerceivePageDOM(WithPageCompileOptions(ctx, pOpts), st, workID, chapterTitle, pageIndex, pageDOM, rawPNG); err != nil {
 			return err
 		}
 	}
@@ -851,6 +919,9 @@ func (c *Compiler) compilePageScriptPipeline(
 		}
 		for i := range pageDOM.Nodes {
 			n := &pageDOM.Nodes[i]
+			if n.KeepOriginal {
+				continue
+			}
 			if n.SpeakerAppearanceB64 != "" {
 				if cached, ok := clusterToChar[n.SpeakerClusterID]; ok {
 					n.SpeakerClusterID = cached.ClusterKey
@@ -903,6 +974,8 @@ func (c *Compiler) compilePageScriptPipeline(
 	relMap := buildRelationMap(relations)
 	requests := buildNodeTranslationRequests(pageDOM.Nodes, charByClusterKey, relMap, true, false)
 	if len(requests) == 0 {
+		pageDOM.TargetLang = targetLang
+		pageDOM.TranslationProgress = nil
 		return nil
 	}
 	annotateDiscourseTopology(requests)
@@ -991,16 +1064,18 @@ func (c *Compiler) compilePageScriptPipeline(
 		ReasoningEffort string
 		Vision          bool
 		Image           [32]byte
-		Implementation  [3][32]byte
+		Implementation  [5][32]byte
 	}{
 		pageDOM.FormatProfile, targetLang, chapterSummary, castBriefs, relBriefs, glossBriefs,
 		priorTurns, opts.NextPagePreview, scriptNodes,
 		c.cfg.LLMBaseURL, c.cfg.LLMModel, c.cfg.LLMReasoningEffort, c.cfg.LLMVision,
 		sha256.Sum256(rawPNG),
-		[3][32]byte{
+		[5][32]byte{
 			sha256.Sum256(scriptPipelineImplementation),
 			sha256.Sum256(compilerImplementation),
 			sha256.Sum256(fidelityImplementation),
+			sha256.Sum256(hanziEquivImplementation),
+			sha256.Sum256([]byte(hanziVariantsData)),
 		},
 	})
 	if err != nil {
@@ -1094,7 +1169,7 @@ func (c *Compiler) compilePageScriptPipeline(
 			if res.CaptionOrdinal != "" {
 				n.CaptionOrdinal = res.CaptionOrdinal
 			}
-			if isUnchangedSurfaceText(n.BubbleKind, n.SourceText, n.TargetText) ||
+			if isUnchangedSurfaceText(n.BubbleKind, n.VisualRole, n.SourceText, n.TargetText, targetLang) ||
 				(n.SourceExclamationCount > 0 && isExactExclamationGroup(n.SourceText, n.SourceExclamationCount) && isExactExclamationGroup(n.TargetText, n.SourceExclamationCount)) {
 				pageDOM.RejectedRegions = append(pageDOM.RejectedRegions, dom.RejectedRegion{
 					ID:                   n.ID,
@@ -1231,7 +1306,7 @@ func deriveGroundedPageNameBindings(nodes []dom.TextNode, glossary []store.Gloss
 		tgt := canonical[src]
 		var ownerIDs []string
 		for _, n := range nodes {
-			if effectiveVisualRole(n.BubbleKind, n.VisualRole) == "sfx" {
+			if n.KeepOriginal || effectiveVisualRole(n.BubbleKind, n.VisualRole) == "sfx" {
 				continue
 			}
 			if dom.ContainsName(n.SourceText, src) {
@@ -1523,8 +1598,13 @@ func (b *OpenAICompatibleBackend) PerceivePage(
 		wireNodes[i] = wn
 	}
 
+	targetLang := b.targetLang
+	if override, ok := ctx.Value(targetLangOverrideKey{}).(string); ok && strings.TrimSpace(override) != "" {
+		targetLang = strings.TrimSpace(override)
+	}
 	payloadJSON, err := json.Marshal(map[string]any{
 		"format_profile":    formatProfile,
+		"target_lang":       targetLang,
 		"preserve_art_text": b.preserveArtText,
 		"nodes":             wireNodes,
 	})
@@ -1534,15 +1614,16 @@ func (b *OpenAICompatibleBackend) PerceivePage(
 
 	text := map[string]string{"type": "string"}
 	nodeProps := map[string]any{
-		"id":          map[string]any{"type": "string", "enum": ids},
-		"is_text":     map[string]string{"type": "boolean"},
-		"role":        map[string]any{"type": "string", "enum": []string{"dialogue", "thought", "narration", "sfx", "sign", "non_text"}},
-		"source_text": text,
-		"speaker":     text,
-		"scene_cue":   text,
-		"reason":      text,
+		"id":            map[string]any{"type": "string", "enum": ids},
+		"is_text":       map[string]string{"type": "boolean"},
+		"keep_original": map[string]string{"type": "boolean"},
+		"role":          map[string]any{"type": "string", "enum": []string{"dialogue", "thought", "narration", "sfx", "sign", "non_text"}},
+		"source_text":   text,
+		"speaker":       text,
+		"scene_cue":     text,
+		"reason":        text,
 	}
-	nodeReq := []string{"id", "is_text", "role", "source_text", "speaker", "scene_cue", "reason"}
+	nodeReq := []string{"id", "is_text", "keep_original", "role", "source_text", "speaker", "scene_cue", "reason"}
 	if hasProtectedOrdinal {
 		nodeProps["caption_ordinal"] = text
 		nodeReq = append(nodeReq, "caption_ordinal")
@@ -1586,14 +1667,15 @@ func (b *OpenAICompatibleBackend) PerceivePage(
 	sb.WriteString("输入包含两张图：(1) 标注 #1..#N 外置标号的整页原图，用于判断分格边界、阅读顺序、说话人与人物动作表情；(2) 高清字形联系表（小框带 1px 红框标定精确区域），用于逐字辨认笔画。\n")
 	sb.WriteString("规则：\n")
 	sb.WriteString("1. nodes 数组必须按输入顺序逐一返回每个节点，id 与输入完全一致。\n")
-	sb.WriteString("2. 严格区分真实文字与画面误检：若红框内只是人物头发线条、眼睛嘴巴、衣褶纽扣、网点纹理、边框线条或纯装饰图案，即使 source_readings 有本地 OCR 误读，也必须判 is_text:false、role:\"non_text\"、source_text:\"\"，并在 reason 说明看到的非文字图案；绝不借用相邻气泡的文字。\n")
+	sb.WriteString("2. 严格区分真实文字与画面误检：若红框内只是人物头发线条、眼睛嘴巴、衣褶纽扣、网点纹理、边框线条、纯装饰图案，或漫画分格之外的页面边缘浏览器状态栏/网址悬浮提示/阅读器 UI 控件/网站水印，即使 source_readings 有本地 OCR 误读，也必须判 is_text:false、keep_original:false、role:\"non_text\"、source_text:\"\"，并在 reason 说明看到的非文字图案或界面元素；绝不借用相邻气泡的文字。\n")
 	if b.preserveArtText {
-		sb.WriteString("   此外 preserve_art_text 已开启：角色皮肤纹身、衣服印花、装备编号、贴在身体上的装饰印章若非对白/旁白/音效，判 is_text:false、reason:\"decorative_body_art\"。\n")
+		sb.WriteString("   此外 preserve_art_text 已开启：角色皮肤纹身、衣服印花、装备编号、贴在身体上的装饰印章若非对白/旁白/音效，判 is_text:false、keep_original:false、reason:\"decorative_body_art\"。\n")
 	}
-	sb.WriteString("3. 精确转录原文（source_text）：日漫竖排多列必须严格按从右到左、列内从上到下拼读；忠实保留小假名、长音、促音、否定词尾、标点、数字和匿名伏字（如 ××）。若 source_text_locked:true，必须逐字节原样复制已锁定的 source_text。若 protected_caption_ordinal:true，将装饰性大序号记入 caption_ordinal，不混入正文。source_readings 仅供参考，以图像真实字形为准。\n")
-	sb.WriteString("4. 视觉校正 role（不要盲信 detected_kind）：带指向尾尖的对白气泡、或角色开口说的话（哪怕气泡贴边呈方形或无边框）一律标 dialogue，绝不把有说话尾尖的气泡误标为 thought；无尾尖/云朵状内心独白才标 thought；叙述/时间地点说明框标 narration；拟声词/拟态手写效果字标 sfx；画面内招牌/标语/屏幕字标 sign。\n")
-	sb.WriteString("5. speaker 与 scene_cue（均用简短中文）：根据气泡尾尖指向严格区分同一格内不同说话人（如“右侧方头男子”与“左侧方头男子”不可混写成同一人），音效留空；scene_cue 用一句话点明影响理解该句的关键画面动作、手势或表情（如“摆手示意拒绝”“指着台上人物”“起身离席”），无特殊动作可简写或留空。\n")
-	sb.WriteString("6. reading_order：返回包含全部节点 id 各一次的数组，严格按漫画真实分格阅读顺序排列（manga_rtl 为格间从右到左、从上到下；comic_ltr/webtoon_vertical 为从左到右、从上到下）。特别注意并排的多列竖分格：先读完右格内上下全部气泡，再进入左格！\n")
+	sb.WriteString("3. 判定 keep_original（是否保留原图字形不擦除重排）：常规需要翻译的对白、独白、旁白、拟声词一律设 keep_original:false。仅当画面上的真实文字对照 target_lang 无需擦除重排时——如面向中文目标（zh-*）的纯可读汉字/数字话数栏标或角落章节题字（如“第13話”“序章”“最終回”）、纯数字/符号/印章、或装饰性商标/徽标——设 is_text:true、keep_original:true，并在 reason 简述保留原因。\n")
+	sb.WriteString("4. 精确转录原文（source_text）：日漫竖排多列必须严格按从右到左、列内从上到下拼读；忠实保留小假名、长音、促音、否定词尾、标点、数字和匿名伏字（如 ××）。若 source_text_locked:true，必须逐字节原样复制已锁定的 source_text。若 protected_caption_ordinal:true，将装饰性大序号记入 caption_ordinal，不混入正文。source_readings 仅供参考，以图像真实字形为准。\n")
+	sb.WriteString("5. 视觉校正 role（不要盲信 detected_kind）：带指向尾尖的对白气泡、或角色开口说的话（哪怕气泡贴边呈方形或无边框）一律标 dialogue，绝不把有说话尾尖的气泡误标为 thought；无尾尖/云朵状内心独白才标 thought；叙述/时间地点说明框标 narration；拟声词/拟态手写效果字标 sfx；画面内招牌/标语/屏幕字标 sign。\n")
+	sb.WriteString("6. speaker 与 scene_cue（均用简短中文）：根据气泡尾尖指向严格区分同一格内不同说话人（如“右侧方头男子”与“左侧方头男子”不可混写成同一人），音效留空；scene_cue 用一句话点明影响理解该句的关键画面动作、手势或表情（如“摆手示意拒绝”“指着台上人物”“起身离席”），无特殊动作可简写或留空。\n")
+	sb.WriteString("7. reading_order：返回包含全部节点 id 各一次的数组，严格按漫画真实分格阅读顺序排列（manga_rtl 为格间从右到左、从上到下；comic_ltr/webtoon_vertical 为从左到右、从上到下）。特别注意并排的多列竖分格：先读完右格内上下全部气泡，再进入左格！\n")
 
 	userContent := []map[string]any{
 		{"type": "text", "text": string(payloadJSON)},

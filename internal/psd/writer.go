@@ -383,6 +383,9 @@ func BuildFromComicDOM(rawImgBytes, compositeImgBytes []byte, pageDOM dom.PageDO
 		{Name: "01_Restored_Clean_Z0", Width: W, Height: H, RGBA: clean, Opacity: 255, BlendMode: "norm"},
 	}
 	for _, node := range pageDOM.Nodes {
+		if node.KeepOriginal {
+			continue
+		}
 		if len(node.Patches.ROI) != 4 {
 			return nil, fmt.Errorf("node %s: invalid ROI", node.ID)
 		}

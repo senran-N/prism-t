@@ -301,7 +301,7 @@ func (o *Orchestrator) TranslatePages(
 				state.layoutDOM = layoutDOM
 				close(state.layoutReady)
 
-				resResp, rErr := o.client.RestorePage(workerCtx, detResp.LayoutToken, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText, nil)
+				resResp, rErr := o.client.RestorePage(workerCtx, detResp.LayoutToken, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText, collectExcludedNodeIDs(layoutDOM))
 				if rErr != nil {
 					state.restoreErr = fmt.Errorf("restore page %s: %w", u.Name, rErr)
 				} else {
@@ -512,20 +512,15 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 		Filename:       unit.Name,
 		Message:        fmt.Sprintf("正在视觉识字与场景解析 (1/1): %s", unit.Name),
 	})
-	if pErr := o.compiler.PerceivePageDOM(ctx, o.store, work.ID, opts.ChapterTitle, 0, &layoutDOM, unit.PNGBytes); pErr != nil {
+	perceiveCtx := narrative.WithPageCompileOptions(ctx, narrative.PageCompileOptions{TargetLang: opts.TargetLang})
+	if pErr := o.compiler.PerceivePageDOM(perceiveCtx, o.store, work.ID, opts.ChapterTitle, 0, &layoutDOM, unit.PNGBytes); pErr != nil {
 		if usedFallback {
 			return TranslatedUnitResult{}, o.recordFailedCompilation(ctx, unit.Name, pageID, layoutDOM, anaResp, pErr, nil, true)
 		}
 		return TranslatedUnitResult{}, fmt.Errorf("compile narrative %s: %w", unit.Name, pErr)
 	}
 
-	excludeIDs := make([]string, 0, len(layoutDOM.RejectedRegions))
-	for _, rej := range layoutDOM.RejectedRegions {
-		if rej.ID != "" {
-			excludeIDs = append(excludeIDs, rej.ID)
-		}
-	}
-	sort.Strings(excludeIDs)
+	excludeIDs := collectExcludedNodeIDs(layoutDOM)
 
 	snap := narrative.BuildPageScriptSnapshot(0, unit.Name, &layoutDOM)
 	isManualProbe := len(layoutDOM.Nodes) == 1 && layoutDOM.Nodes[0].ID == "manual_probe"
@@ -903,7 +898,8 @@ func (o *Orchestrator) translatePagesWindowed(
 						Filename:       u.Name,
 						Message:        fmt.Sprintf("正在视觉识字与场景解析 (%d/%d): %s", idx+1, len(units), u.Name),
 					})
-					if pErr := o.compiler.PerceivePageDOM(winCtx, o.store, work.ID, opts.ChapterTitle, idx, &st.layoutDOM, u.PNGBytes); pErr != nil {
+					perceiveCtx := narrative.WithPageCompileOptions(winCtx, narrative.PageCompileOptions{TargetLang: opts.TargetLang})
+					if pErr := o.compiler.PerceivePageDOM(perceiveCtx, o.store, work.ID, opts.ChapterTitle, idx, &st.layoutDOM, u.PNGBytes); pErr != nil {
 						st.perceiveErr = pErr
 						if !st.usedFallback {
 							close(st.restoreDone)
@@ -912,14 +908,7 @@ func (o *Orchestrator) translatePagesWindowed(
 						continue
 					}
 					if !st.usedFallback {
-						excluded := make([]string, 0, len(st.layoutDOM.RejectedRegions))
-						for _, rej := range st.layoutDOM.RejectedRegions {
-							if rej.ID != "" {
-								excluded = append(excluded, rej.ID)
-							}
-						}
-						sort.Strings(excluded)
-						restoreCh <- restoreJob{localIdx: li, excludeIDs: excluded}
+						restoreCh <- restoreJob{localIdx: li, excludeIDs: collectExcludedNodeIDs(st.layoutDOM)}
 					}
 				}
 			}()
@@ -1474,7 +1463,7 @@ func (o *Orchestrator) TranslatePageStream(
 					readyClosed = true
 					close(s.layoutReady)
 
-					resResp, rErr := o.client.RestorePage(streamCtx, detResp.LayoutToken, u.PNGBytes, nil, opts.FormatProfile, u.SeamSlices, recognizeText, nil)
+					resResp, rErr := o.client.RestorePage(streamCtx, detResp.LayoutToken, u.PNGBytes, nil, opts.FormatProfile, u.SeamSlices, recognizeText, collectExcludedNodeIDs(layoutDOM))
 					if rErr != nil {
 						s.restoreErr = fmt.Errorf("restore page %s: %w", u.Name, rErr)
 					} else {
@@ -1719,14 +1708,19 @@ func (o *Orchestrator) RerenderStoredPage(
 	}
 	updatedDOM.NameBindings = dom.PrintedNames(updatedDOM.Nodes, updatedDOM.NameBindings)
 	if existing.Summary.Status == "layout_detected" && len(updatedDOM.Nodes) > 0 {
+		needsRestore := false
 		anyRestored := false
 		for _, n := range updatedDOM.Nodes {
+			if n.KeepOriginal {
+				continue
+			}
+			needsRestore = true
 			if strings.TrimSpace(n.Patches.CleanZ0PNGB64) != "" {
 				anyRestored = true
 				break
 			}
 		}
-		if !anyRestored {
+		if needsRestore && !anyRestored {
 			profile := existing.Summary.FormatProfile
 			if strings.TrimSpace(profile) == "" {
 				profile = "auto"
@@ -1787,6 +1781,9 @@ func pageNeedsVisualRestoration(status string, pageDOM dom.PageDOM) bool {
 		return false
 	}
 	for _, n := range pageDOM.Nodes {
+		if n.KeepOriginal {
+			continue
+		}
 		if len(n.BBox) == 4 && n.BBox[2] > 0 && n.BBox[3] > 0 && strings.TrimSpace(n.Patches.CleanZ0PNGB64) == "" {
 			return true
 		}
@@ -1940,27 +1937,60 @@ func boxesOverlap(a, b []int) bool {
 	return a[0] < b[0]+b[2] && a[0]+a[2] > b[0] && a[1] < b[1]+b[3] && a[1]+a[3] > b[1]
 }
 
-// overlappingRejectedNodeIDs returns sorted IDs of nodes that were already restored onto clean Z0
-// and subsequently rejected by narrative verification, when at least one rejected region spatially
-// intersects a surviving node's restoration ROI.
-func overlappingRejectedNodeIDs(restored dom.PageDOM, rejected []dom.RejectedRegion) []string {
-	if len(restored.Nodes) == 0 || len(rejected) == 0 {
-		return nil
-	}
-	rejectedIDs := make(map[string]bool, len(rejected))
-	for _, r := range rejected {
-		if r.ID != "" {
-			rejectedIDs[r.ID] = true
+// collectExcludedNodeIDs returns sorted unique node IDs that must be excluded
+// from visual Z0 restoration (both rejected regions and KeepOriginal nodes).
+func collectExcludedNodeIDs(pageDOM dom.PageDOM) []string {
+	seen := make(map[string]bool, len(pageDOM.RejectedRegions))
+	var out []string
+	for _, rej := range pageDOM.RejectedRegions {
+		if rej.ID != "" && !seen[rej.ID] {
+			seen[rej.ID] = true
+			out = append(out, rej.ID)
 		}
 	}
-	if len(rejectedIDs) == 0 {
+	for _, n := range pageDOM.Nodes {
+		if n.KeepOriginal && n.ID != "" && !seen[n.ID] {
+			seen[n.ID] = true
+			out = append(out, n.ID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// overlappingExcludedNodeIDs returns sorted excluded node IDs when a node already
+// restored onto clean Z0 was subsequently rejected or marked KeepOriginal and
+// spatially intersects a surviving active node's restoration ROI.
+func overlappingExcludedNodeIDs(restored dom.PageDOM, translated dom.PageDOM) []string {
+	if len(restored.Nodes) == 0 {
+		return nil
+	}
+	type excludedBox struct {
+		id   string
+		bbox []int
+	}
+	excludedIDs := make(map[string]bool, len(translated.RejectedRegions))
+	var excludedBoxes []excludedBox
+	for _, r := range translated.RejectedRegions {
+		if r.ID != "" && !excludedIDs[r.ID] {
+			excludedIDs[r.ID] = true
+			excludedBoxes = append(excludedBoxes, excludedBox{id: r.ID, bbox: r.BBox})
+		}
+	}
+	for _, n := range translated.Nodes {
+		if n.KeepOriginal && n.ID != "" && !excludedIDs[n.ID] {
+			excludedIDs[n.ID] = true
+			excludedBoxes = append(excludedBoxes, excludedBox{id: n.ID, bbox: n.BBox})
+		}
+	}
+	if len(excludedIDs) == 0 {
 		return nil
 	}
 	wasRestored := make(map[string]bool, len(restored.Nodes))
 	var survivingBoxes [][]int
 	for _, rn := range restored.Nodes {
 		wasRestored[rn.ID] = true
-		if !rejectedIDs[rn.ID] {
+		if !excludedIDs[rn.ID] {
 			box := rn.BBox
 			if len(rn.Patches.ROI) == 4 {
 				box = rn.Patches.ROI
@@ -1974,12 +2004,12 @@ func overlappingRejectedNodeIDs(restored dom.PageDOM, rejected []dom.RejectedReg
 		return nil
 	}
 	hasOverlap := false
-	for _, r := range rejected {
-		if !wasRestored[r.ID] || len(r.BBox) != 4 {
+	for _, ex := range excludedBoxes {
+		if !wasRestored[ex.id] || len(ex.bbox) != 4 {
 			continue
 		}
 		for _, sb := range survivingBoxes {
-			if boxesOverlap(r.BBox, sb) {
+			if boxesOverlap(ex.bbox, sb) {
 				hasOverlap = true
 				break
 			}
@@ -1991,14 +2021,7 @@ func overlappingRejectedNodeIDs(restored dom.PageDOM, rejected []dom.RejectedReg
 	if !hasOverlap {
 		return nil
 	}
-	var out []string
-	for id := range rejectedIDs {
-		if wasRestored[id] {
-			out = append(out, id)
-		}
-	}
-	sort.Strings(out)
-	return out
+	return collectExcludedNodeIDs(translated)
 }
 
 func clearBudgetOverflow(n *dom.TextNode) {
@@ -2021,6 +2044,9 @@ func (o *Orchestrator) applyRenderFeedbackCompression(
 	initial.DOM.Metrics.NeedsReviewNodes = 0
 	for i := range initial.DOM.Nodes {
 		n := &initial.DOM.Nodes[i]
+		if n.KeepOriginal {
+			continue
+		}
 		if len(n.Layout.Glyphs) > 0 && n.RenderedScaleRatio() >= dom.MinEditorialTypeScale && slices.Contains(n.Uncertainty.Reasons, "budget_overflow") {
 			text := strings.Join(strings.Fields(n.TargetText), "")
 			rendered := strings.Join(strings.Fields(strings.Join(n.Layout.Lines, "")), "")
@@ -2048,6 +2074,9 @@ func (o *Orchestrator) applyRenderFeedbackCompression(
 	needsReview := 0
 	for i := range trialDOM.Nodes {
 		n := &trialDOM.Nodes[i]
+		if n.KeepOriginal {
+			continue
+		}
 		if res, ok := compressed[n.ID]; ok && (res.IsText == nil || *res.IsText) {
 			newTxt := strings.TrimSpace(res.TargetText)
 			oldTxt := strings.TrimSpace(n.TargetText)
@@ -2102,7 +2131,7 @@ func (o *Orchestrator) applyRenderFeedbackCompression(
 }
 
 func (o *Orchestrator) finishRestoration(ctx context.Context, unit archive.VirtualUnit, refPNG []byte, opts TranslateBatchOptions, layoutToken string, recognizeText bool, restored, translated dom.PageDOM) (dom.PageDOM, error) {
-	if excluded := overlappingRejectedNodeIDs(restored, translated.RejectedRegions); len(excluded) > 0 {
+	if excluded := overlappingExcludedNodeIDs(restored, translated); len(excluded) > 0 {
 		resp, err := o.client.RestorePage(ctx, layoutToken, unit.PNGBytes, refPNG, opts.FormatProfile, unit.SeamSlices, recognizeText, excluded)
 		if err != nil {
 			return dom.PageDOM{}, fmt.Errorf("restore %s after excluding rejected regions: %w", unit.Name, err)
@@ -2113,6 +2142,9 @@ func (o *Orchestrator) finishRestoration(ctx context.Context, unit archive.Virtu
 		return dom.PageDOM{}, fmt.Errorf("reconcile restored layout %s: %w", unit.Name, err)
 	}
 	for _, n := range restored.Nodes {
+		if n.KeepOriginal {
+			continue
+		}
 		if strings.TrimSpace(n.TargetText) == "" || n.Patches.CleanZ0PNGB64 == "" {
 			return dom.PageDOM{}, fmt.Errorf("page %s: node %q is missing its translation or clean plate", unit.Name, n.ID)
 		}
@@ -2221,6 +2253,7 @@ func mergeTranslatedLayout(restored *dom.PageDOM, translated dom.PageDOM, target
 			rn.SpeakerCue = tn.SpeakerCue
 			rn.VisualContext = tn.VisualContext
 			rn.VisualRole = tn.VisualRole
+			rn.KeepOriginal = tn.KeepOriginal
 			if tn.Uncertainty.NeedsReview {
 				rn.Uncertainty.NeedsReview = true
 			}
@@ -2249,6 +2282,13 @@ func mergeTranslatedLayout(restored *dom.PageDOM, translated dom.PageDOM, target
 	}
 	for _, n := range translated.Nodes {
 		if _, missing := transByID[n.ID]; missing {
+			if n.KeepOriginal {
+				if n.Uncertainty.NeedsReview {
+					needsReview++
+				}
+				mergedNodes = append(mergedNodes, n)
+				continue
+			}
 			return fmt.Errorf("restoration omitted node %q", n.ID)
 		}
 	}
@@ -2269,6 +2309,9 @@ func adaptTargetTypography(pageDOM *dom.PageDOM, targetLang string) {
 	isLatinTarget := strings.HasPrefix(lang, "en") || strings.HasPrefix(lang, "es") || strings.HasPrefix(lang, "fr") || strings.HasPrefix(lang, "de")
 	for i := range pageDOM.Nodes {
 		n := &pageDOM.Nodes[i]
+		if n.KeepOriginal {
+			continue
+		}
 		if isLatinTarget {
 			n.Style.Orientation = "horizontal"
 			if n.Style.FontCategory == "gothic" {

@@ -61,6 +61,9 @@ var transcriptionImplementation []byte
 //go:embed vision.go
 var visionImplementation []byte
 
+//go:embed hanzi_equiv.go
+var hanziEquivImplementation []byte
+
 type translationCheckpoint struct {
 	progress *dom.TranslationProgress
 	save     func() error
@@ -291,6 +294,9 @@ func (c *Compiler) CompilePageTranslations(
 	}
 	for i := range pageDOM.Nodes {
 		n := &pageDOM.Nodes[i]
+		if n.KeepOriginal {
+			continue
+		}
 		if strings.TrimSpace(n.SourceText) != "" {
 			continue
 		}
@@ -344,6 +350,9 @@ func (c *Compiler) CompressShrunkNodes(
 	}
 	panelEchoes := make(map[panelSound]int)
 	for _, n := range pageDOM.Nodes {
+		if n.KeepOriginal {
+			continue
+		}
 		source, target := strings.TrimSpace(n.SourceText), strings.TrimSpace(n.TargetText)
 		if n.BubbleKind == "floating_sfx" && n.PanelIndex != nil {
 			panelEchoes[panelSound{*n.PanelIndex, soundEcho{source, target}}]++
@@ -359,6 +368,9 @@ func (c *Compiler) CompressShrunkNodes(
 	}
 	shrunk := make(map[string]bool)
 	for _, n := range pageDOM.Nodes {
+		if n.KeepOriginal {
+			continue
+		}
 		srcTrim := strings.TrimSpace(n.SourceText)
 		tgtTrim := strings.TrimSpace(n.TargetText)
 		sound := soundEcho{srcTrim, tgtTrim}
@@ -651,6 +663,9 @@ func filterGlossaryForPage(allGlossary []store.GlossaryTerm, nodes []dom.TextNod
 	var pageCorpus strings.Builder
 	pendingRecognition := false
 	for _, n := range nodes {
+		if n.KeepOriginal {
+			continue
+		}
 		pendingRecognition = pendingRecognition || n.RecognitionPending
 		pageCorpus.WriteString(n.SourceText)
 		pageCorpus.WriteByte('\n')
@@ -678,6 +693,9 @@ func buildNodeTranslationRequests(
 ) []NodeTranslationRequest {
 	var requests []NodeTranslationRequest
 	for i, n := range nodes {
+		if n.KeepOriginal {
+			continue
+		}
 		if strings.TrimSpace(n.SourceText) == "" && !n.RecognitionPending {
 			continue
 		}
@@ -960,6 +978,7 @@ type OpenAICompatibleBackend struct {
 	baseURL              string
 	apiKey               string
 	model                string
+	targetLang           string
 	reasoningEffort      string
 	preserveArtText      bool
 	reasoningUnsupported atomic.Bool
@@ -972,6 +991,7 @@ func NewOpenAICompatibleBackend(cfg config.Config) *OpenAICompatibleBackend {
 		baseURL:         strings.TrimRight(strings.TrimSpace(cfg.LLMBaseURL), "/"),
 		apiKey:          strings.TrimSpace(cfg.LLMAPIKey),
 		model:           strings.TrimSpace(cfg.LLMModel),
+		targetLang:      strings.TrimSpace(cfg.TargetLang),
 		reasoningEffort: config.NormalizeReasoningEffort(cfg.LLMReasoningEffort),
 		preserveArtText: cfg.PreserveArtText,
 		httpClient: &http.Client{
@@ -1476,18 +1496,23 @@ func compactTextNoSpace(s string) string {
 	return b.String()
 }
 
-// isUnchangedSurfaceText reports whether a borderless/diegetic marking (e.g. a
-// curved garment print or serial label like "UNIT 01") remained verbatim identical after
-// translation (ignoring whitespace/newlines and ASCII letter case). Erasing and
-// re-rendering identical text destroys the original curved artwork for zero gain.
-func isUnchangedSurfaceText(bubbleKind, sourceText, targetText string) bool {
-	if bubbleKind != "floating_sfx" && bubbleKind != "diegetic_surface" {
+// isUnchangedSurfaceText reports whether a borderless/diegetic marking or sign
+// (e.g. a garment print, serial label like "UNIT 01", or Hanzi-equivalent chapter
+// header like "第13話" -> "第13话") remained semantically unchanged after
+// localization. Erasing and re-rendering identical surface text destroys original
+// artwork for zero gain.
+func isUnchangedSurfaceText(bubbleKind, visualRole, sourceText, targetText, targetLang string) bool {
+	if bubbleKind != "floating_sfx" && bubbleKind != "diegetic_surface" &&
+		!strings.EqualFold(strings.TrimSpace(visualRole), "sign") {
 		return false
 	}
-	src := compactTextNoSpace(sourceText)
-	tgt := compactTextNoSpace(targetText)
+	src := foldCompactNFKC(sourceText)
+	tgt := foldCompactNFKC(targetText)
 	if src == "" || tgt == "" {
 		return false
 	}
-	return strings.EqualFold(src, tgt)
+	if strings.EqualFold(src, tgt) {
+		return true
+	}
+	return isHanziScriptEquivalent(sourceText, targetText, targetLang)
 }
