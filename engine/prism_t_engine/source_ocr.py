@@ -17,7 +17,7 @@ from typing import Sequence
 import numpy as np
 from PIL import Image
 
-from .models import ROOT, ASSET_DIGESTS, create_ort_session, resolve_ort_providers, run_ort_on_pinned_thread
+from .models import ASSET_DIGESTS, create_ort_session, models_root, resolve_ort_providers, run_ort_on_pinned_thread
 
 
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
@@ -25,7 +25,10 @@ _CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
 
 
 def source_ocr_directory() -> Path:
-    return Path(os.environ.get("PRISM_T_SOURCE_OCR_DIR", str(ROOT / "manga_ocr_nar_small")))
+    override = os.environ.get("PRISM_T_SOURCE_OCR_DIR", "").strip()
+    if override:
+        return Path(override)
+    return models_root() / "manga_ocr_nar_small"
 
 
 def prepare_source_patches(rgb: np.ndarray, budget: int, patch: int) -> dict[str, np.ndarray]:

@@ -975,7 +975,8 @@ func NewOpenAICompatibleBackend(cfg config.Config) *OpenAICompatibleBackend {
 		reasoningEffort: config.NormalizeReasoningEffort(cfg.LLMReasoningEffort),
 		preserveArtText: cfg.PreserveArtText,
 		httpClient: &http.Client{
-			Timeout: cfg.LLMRequestTimeout,
+			Transport: config.NewHTTPTransport(cfg.ProxyURL),
+			Timeout:   cfg.LLMRequestTimeout,
 		},
 	}
 }

@@ -1,11 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -24,6 +31,7 @@ import (
 	"prism-t/internal/psd"
 	"prism-t/internal/source"
 	"prism-t/internal/store"
+	"prism-t/internal/version"
 )
 
 type Server struct {
@@ -36,6 +44,7 @@ type Server struct {
 	compiler  *narrative.Compiler
 	jobs      *jobManager
 	srcClient *source.Client
+	setup     *setupManager
 }
 
 func New(cfg config.Config, st *store.Store, client *engine.Client, orch *engine.Orchestrator, comp *narrative.Compiler) *Server {
@@ -46,7 +55,8 @@ func New(cfg config.Config, st *store.Store, client *engine.Client, orch *engine
 		orch:      orch,
 		compiler:  comp,
 		jobs:      newJobManager(),
-		srcClient: source.NewClient(),
+		srcClient: source.NewClientWithProxy(cfg.ProxyURL),
+		setup:     newSetupManager(),
 	}
 }
 
@@ -79,11 +89,14 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
+	mux.HandleFunc("GET /api/v1/update/check", s.handleUpdateCheck)
 	mux.HandleFunc("GET /api/v1/stats", s.handleStats)
 	mux.HandleFunc("GET /api/v1/works", s.handleListWorks)
 	mux.HandleFunc("GET /api/v1/pages", s.handleListPages)
 	mux.HandleFunc("GET /api/v1/pages/{id}/dom", s.handleGetPageDOM)
 	mux.HandleFunc("GET /api/v1/pages/{id}/raw", s.handleGetPageRaw)
+	mux.HandleFunc("GET /api/v1/pages/{id}/clean", s.handleGetPageClean)
 	mux.HandleFunc("GET /api/v1/pages/{id}/composite", s.handleGetPageComposite)
 	mux.HandleFunc("GET /api/v1/pages/{id}/export/psd", s.handleExportPagePSD)
 	mux.HandleFunc("GET /api/v1/works/{id}/export/cbz", s.handleExportWorkCBZ)
@@ -96,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Protected write / studio mutation & settings routes (require admin token)
 	mux.HandleFunc("GET /api/v1/admin/auth", s.requireAuth(s.handleAuthCheck))
+	mux.HandleFunc("POST /api/v1/setup/install", s.requireAuth(s.handleSetupInstall))
 	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("POST /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
 	mux.HandleFunc("POST /api/v1/settings/test-llm", s.requireAuth(s.handleTestLLM))
@@ -110,8 +124,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/works/{id}", s.requireAuth(s.handleRenameWork))
 	mux.HandleFunc("DELETE /api/v1/works/{id}", s.requireAuth(s.handleDeleteWork))
 	mux.HandleFunc("POST /api/v1/works/{id}/glossary", s.requireAuth(s.handleUpsertGlossary))
+	mux.HandleFunc("DELETE /api/v1/works/{id}/glossary/{termId}", s.requireAuth(s.handleDeleteGlossary))
 	mux.HandleFunc("POST /api/v1/works/{id}/characters", s.requireAuth(s.handleUpsertCharacter))
+	mux.HandleFunc("DELETE /api/v1/works/{id}/characters/{charId}", s.requireAuth(s.handleDeleteCharacter))
 	mux.HandleFunc("POST /api/v1/works/{id}/relations", s.requireAuth(s.handleUpsertRelation))
+	mux.HandleFunc("DELETE /api/v1/works/{id}/relations", s.requireAuth(s.handleDeleteRelation))
 	mux.HandleFunc("POST /api/v1/sources", s.requireAuth(s.handleCreateSource))
 	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.requireAuth(s.handleDeleteSource))
 	mux.HandleFunc("POST /api/v1/sources/probe", s.requireAuth(s.handleProbeSource))
@@ -130,8 +147,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if llmReady {
 		llmModel = compCfg.LLMModel
 	}
+	setupStatus := s.setup.Status(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":               "ok",
+		"version":              version.Version,
+		"repo_url":             version.RepoURL,
+		"releases_url":         version.ReleasesURL,
+		"setup_required":       !setupStatus.Ready,
+		"proxy_url":            cfg.ProxyURL,
 		"engine_connected":     engOK,
 		"engine":               engHealth,
 		"device":               cfg.Device,
@@ -216,6 +239,128 @@ func (s *Server) handleGetPageRaw(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(rec.RawPNG)
 }
 
+func (s *Server) handleGetPageClean(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid page id")
+		return
+	}
+	rec, err := s.store.GetPage(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "page not found")
+		return
+	}
+	cleanPNG, err := buildCleanPlatePNG(rec.RawPNG, rec.DOM)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(cleanPNG)
+}
+
+func decodeNRGBABytes(imgBytes []byte) (*image.NRGBA, error) {
+	im, _, err := image.Decode(bytes.NewReader(imgBytes))
+	if err != nil {
+		return nil, err
+	}
+	b := im.Bounds()
+	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(out, out.Bounds(), im, b.Min, draw.Src)
+	return out, nil
+}
+
+func decodeBase64PatchPNG(b64 string) (*image.NRGBA, error) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, err
+	}
+	im, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	b := im.Bounds()
+	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(out, out.Bounds(), im, b.Min, draw.Src)
+	return out, nil
+}
+
+// buildCleanPlatePNG reconstructs the pure Z0 clean plate by compositing each node's
+// CleanZ0 patch strictly where StrokeAlpha > 0 and Z2Occluder == 0, preserving L_inf == 0
+// against RawPNG everywhere else and omitting all Z1 rendered text.
+func buildCleanPlatePNG(rawPNG []byte, pageDOM dom.PageDOM) ([]byte, error) {
+	if len(rawPNG) == 0 || len(pageDOM.Nodes) == 0 {
+		return rawPNG, nil
+	}
+	hasAnyPatch := false
+	for _, node := range pageDOM.Nodes {
+		if len(node.Patches.ROI) == 4 && node.Patches.CleanZ0PNGB64 != "" && node.Patches.StrokeAlphaPNGB64 != "" {
+			hasAnyPatch = true
+			break
+		}
+	}
+	if !hasAnyPatch {
+		return rawPNG, nil
+	}
+
+	canvas, err := decodeNRGBABytes(rawPNG)
+	if err != nil {
+		return nil, fmt.Errorf("decode raw image: %w", err)
+	}
+	W, H := canvas.Bounds().Dx(), canvas.Bounds().Dy()
+	modified := false
+
+	for _, node := range pageDOM.Nodes {
+		if len(node.Patches.ROI) != 4 || node.Patches.CleanZ0PNGB64 == "" || node.Patches.StrokeAlphaPNGB64 == "" {
+			continue
+		}
+		rx, ry, rw, rh := node.Patches.ROI[0], node.Patches.ROI[1], node.Patches.ROI[2], node.Patches.ROI[3]
+		if rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx+rw > W || ry+rh > H {
+			continue
+		}
+		z0, err := decodeBase64PatchPNG(node.Patches.CleanZ0PNGB64)
+		if err != nil || z0.Bounds().Dx() != rw || z0.Bounds().Dy() != rh {
+			continue
+		}
+		alpha, err := decodeBase64PatchPNG(node.Patches.StrokeAlphaPNGB64)
+		if err != nil || alpha.Bounds().Dx() != rw || alpha.Bounds().Dy() != rh {
+			continue
+		}
+		var z2 *image.NRGBA
+		if node.Patches.Z2OccluderMaskB64 != "" {
+			if decoded, zErr := decodeBase64PatchPNG(node.Patches.Z2OccluderMaskB64); zErr == nil &&
+				decoded.Bounds().Dx() == rw && decoded.Bounds().Dy() == rh {
+				z2 = decoded
+			}
+		}
+		for y := 0; y < rh; y++ {
+			for x := 0; x < rw; x++ {
+				si := (y*rw + x) * 4
+				if alpha.Pix[si] == 0 {
+					continue
+				}
+				if z2 != nil && z2.Pix[si] > 0 {
+					continue
+				}
+				di := ((ry+y)*W + (rx + x)) * 4
+				copy(canvas.Pix[di:di+3], z0.Pix[si:si+3])
+				canvas.Pix[di+3] = 255
+				modified = true
+			}
+		}
+	}
+
+	if !modified {
+		return rawPNG, nil
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, canvas); err != nil {
+		return nil, fmt.Errorf("encode clean plate PNG: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 func (s *Server) handleGetPageComposite(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -298,6 +443,8 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 	_ = tmpFile.Close()
 	defer os.Remove(tmpPath)
 
+	skipIncomplete := r.URL.Query().Get("skip_incomplete") == "1" || strings.EqualFold(r.URL.Query().Get("skip_incomplete"), "true")
+	skippedPages := 0
 	entries := make([]archive.OutputEntry, 0, len(summaries))
 	for ordinal, sm := range summaries {
 		rec, gErr := s.store.GetPage(r.Context(), sm.ID)
@@ -306,6 +453,10 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !rec.HasExportableComposite() {
+			if skipIncomplete {
+				skippedPages++
+				continue
+			}
 			writeErr(w, http.StatusConflict, fmt.Sprintf("page %d (%s) has no completed composite", sm.ID, sm.Filename))
 			return
 		}
@@ -326,6 +477,10 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
+	if len(entries) == 0 {
+		writeErr(w, http.StatusConflict, "no completed pages available to export")
+		return
+	}
 	if err := archive.WriteCBZ(tmpPath, entries); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -334,6 +489,9 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if skipIncomplete || skippedPages > 0 {
+		w.Header().Set("X-Prism-Skipped-Pages", strconv.Itoa(skippedPages))
 	}
 	w.Header().Set("Content-Type", "application/vnd.comicbook+zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"work_%d_localized.cbz\"", workID))
@@ -662,9 +820,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if needsEngineRestart {
 		if sup := s.supervisor(); sup != nil {
 			if rErr := sup.Restart(r.Context(), nextCfg); rErr != nil {
-				if errors.Is(rErr, engine.ErrExternalEngineNotManaged) {
+				switch {
+				case errors.Is(rErr, engine.ErrExternalEngineNotManaged):
 					warning = "计算引擎由外部进程托管，配置已保存，但需手动重启外部引擎后设备切换才生效。"
-				} else {
+				case errors.Is(rErr, engine.ErrRuntimeNotInstalled):
+					warning = "配置已保存；本地 Python 计算环境尚未安装，完成初始化后将自动按新配置启动。"
+				default:
 					writeErr(w, http.StatusInternalServerError, "重启本地计算引擎失败: "+rErr.Error())
 					return
 				}
@@ -679,6 +840,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	s.setConfig(nextCfg)
 	s.compiler.UpdateConfig(nextCfg)
 	s.orch.UpdateConfig(nextCfg)
+	if nextCfg.ProxyURL != curCfg.ProxyURL {
+		s.sourceClient().SetProxy(nextCfg.ProxyURL)
+	}
 
 	engHealth, engErr := s.client.Health(r.Context())
 	payload := s.buildSettingsPayload(nextCfg, warning)
@@ -836,6 +1000,28 @@ func (s *Server) handleUpsertGlossary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleDeleteGlossary(w http.ResponseWriter, r *http.Request) {
+	workID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || workID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid work id")
+		return
+	}
+	termID, err := strconv.ParseInt(r.PathValue("termId"), 10, 64)
+	if err != nil || termID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid term id")
+		return
+	}
+	if err := s.store.DeleteGlossaryTerm(r.Context(), workID, termID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "glossary term not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "term_id": termID})
+}
+
 func (s *Server) handleUpsertCharacter(w http.ResponseWriter, r *http.Request) {
 	workID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || workID <= 0 {
@@ -856,6 +1042,28 @@ func (s *Server) handleUpsertCharacter(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
 
+func (s *Server) handleDeleteCharacter(w http.ResponseWriter, r *http.Request) {
+	workID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || workID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid work id")
+		return
+	}
+	charID, err := strconv.ParseInt(r.PathValue("charId"), 10, 64)
+	if err != nil || charID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid character id")
+		return
+	}
+	if err := s.store.DeleteCharacter(r.Context(), workID, charID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "character not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "character_id": charID})
+}
+
 func (s *Server) handleUpsertRelation(w http.ResponseWriter, r *http.Request) {
 	workID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || workID <= 0 {
@@ -873,6 +1081,42 @@ func (s *Server) handleUpsertRelation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteRelation(w http.ResponseWriter, r *http.Request) {
+	workID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || workID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid work id")
+		return
+	}
+	q := r.URL.Query()
+	fromRaw := strings.TrimSpace(q.Get("from"))
+	if fromRaw == "" {
+		fromRaw = strings.TrimSpace(q.Get("from_char_id"))
+	}
+	toRaw := strings.TrimSpace(q.Get("to"))
+	if toRaw == "" {
+		toRaw = strings.TrimSpace(q.Get("to_char_id"))
+	}
+	fromID, err := strconv.ParseInt(fromRaw, 10, 64)
+	if err != nil || fromID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid from character id")
+		return
+	}
+	toID, err := strconv.ParseInt(toRaw, 10, 64)
+	if err != nil || toID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid to character id")
+		return
+	}
+	if err := s.store.DeleteRelation(r.Context(), workID, fromID, toID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "relation not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "from_char_id": fromID, "to_char_id": toID})
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {

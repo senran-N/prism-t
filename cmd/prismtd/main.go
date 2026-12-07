@@ -23,6 +23,7 @@ import (
 	"prism-t/internal/psd"
 	"prism-t/internal/server"
 	"prism-t/internal/store"
+	"prism-t/internal/version"
 )
 
 func main() {
@@ -49,6 +50,9 @@ func main() {
 		err = runGlossary(args)
 	case "stats":
 		err = runStats(args)
+	case "version", "--version", "-v":
+		fmt.Printf("%s %s\n", version.ProductName, version.Version)
+		return
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -75,7 +79,8 @@ Commands:
   retry      Translate a stored analysis and render its cached restoration layers
   export     Export stored Comic DOM pages to native layered .psd or .cbz
   glossary   Import or inspect work-level terminology & Gikun Ruby glossary
-  stats      Display catalog, persona state machine, and review queue metrics`)
+  stats      Display catalog, persona state machine, and review queue metrics
+  version    Display Prism-T version information`)
 }
 
 func runServe(args []string) error {
@@ -137,9 +142,9 @@ func runServe(args []string) error {
 	defer stop()
 
 	engClient := engine.NewClient(cfg.EngineURL)
-	sup, err := engine.EnsureRunning(ctx, cfg, engClient)
-	if err != nil {
-		return err
+	sup, engErr := engine.EnsureOrDefer(ctx, cfg, engClient)
+	if engErr != nil {
+		log.Printf("[prismtd] warning: local prism-t-engine deferred (first-run setup may be required): %v", engErr)
 	}
 	defer sup.Stop()
 

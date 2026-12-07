@@ -1,11 +1,18 @@
 package engine
 
 import (
+	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"prism-t/internal/config"
 )
 
 func TestSupervisorWatchLoopRetriesWithoutDeadlock(t *testing.T) {
@@ -41,5 +48,94 @@ func TestSupervisorWatchLoopRetriesWithoutDeadlock(t *testing.T) {
 		t.Fatalf("watchLoop timed out after transient spawn failure (attempts=%d)", atomic.LoadInt32(&attempts))
 	}
 
+	sup.Stop()
+}
+
+func TestResolveEnginePythonPriorityAndIncompleteMarker(t *testing.T) {
+	pyRel := filepath.Join("bin", "python")
+	if runtime.GOOS == "windows" {
+		pyRel = filepath.Join("Scripts", "python.exe")
+	}
+
+	dataDir := t.TempDir()
+	engineDir := t.TempDir()
+
+	// Nothing installed yet -> not ok
+	if _, _, ok := ResolveEnginePython(dataDir, engineDir); ok {
+		t.Fatalf("expected ok=false when no venv exists")
+	}
+
+	// Dev venv only -> resolves with "dev" profile
+	devPy := filepath.Join(engineDir, ".venv", pyRel)
+	if err := os.MkdirAll(filepath.Dir(devPy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(devPy, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotPy, gotProf, ok := ResolveEnginePython(dataDir, engineDir)
+	if !ok || gotPy != devPy || gotProf != "dev" {
+		t.Fatalf("expected dev venv (%q, dev), got (%q, %q, %v)", devPy, gotPy, gotProf, ok)
+	}
+
+	// Installed venv takes priority over dev venv and reads profile.txt
+	instPy := filepath.Join(dataDir, "runtime", "venv", pyRel)
+	if err := os.MkdirAll(filepath.Dir(instPy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(instPy, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "runtime", "profile.txt"), []byte("cuda\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotPy, gotProf, ok = ResolveEnginePython(dataDir, engineDir)
+	if !ok || gotPy != instPy || gotProf != "cuda" {
+		t.Fatalf("expected installed venv (%q, cuda), got (%q, %q, %v)", instPy, gotPy, gotProf, ok)
+	}
+
+	// Presence of .installing marker invalidates incomplete installed venv (falls back to dev venv)
+	if err := os.WriteFile(filepath.Join(dataDir, "runtime", ".installing"), []byte("cuda\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotPy, gotProf, ok = ResolveEnginePython(dataDir, engineDir)
+	if !ok || gotPy != devPy || gotProf != "dev" {
+		t.Fatalf("expected fallback to dev venv when .installing marker present, got (%q, %q, %v)", gotPy, gotProf, ok)
+	}
+}
+
+func TestWithEngineEnvAndEnsureOrDefer(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.ModelsDir = filepath.Join(cfg.DataDir, "models-custom")
+	cfg.EngineDir = filepath.Join(t.TempDir(), "engine")
+	cfg.ProxyURL = "http://127.0.0.1:7890"
+	cfg.EngineURL = "http://127.0.0.1:1"
+
+	env := withEngineEnv([]string{
+		"PATH=/usr/bin",
+		"PRISM_T_DATA_DIR=/old",
+		"PRISM_T_MODELS_DIR=/old-models",
+		"PRISM_T_PROXY_URL=http://old:1",
+	}, cfg, "cpu")
+	found := make(map[string]string)
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			found[k] = v
+		}
+	}
+	if found["PRISM_DEVICE"] != "cpu" || found["PRISM_T_DATA_DIR"] != cfg.DataDir ||
+		found["PRISM_T_MODELS_DIR"] != cfg.ModelsDir || found["PRISM_T_PROXY_URL"] != cfg.ProxyURL {
+		t.Fatalf("unexpected engine env: %+v", found)
+	}
+
+	client := NewClient(cfg.EngineURL)
+	sup, err := EnsureOrDefer(context.Background(), cfg, client)
+	if err == nil {
+		t.Fatalf("expected deferred warning error when runtime is absent")
+	}
+	if sup == nil || !sup.IsDeferred() || sup.IsManaged() {
+		t.Fatalf("expected non-nil deferred supervisor, got sup=%+v", sup)
+	}
 	sup.Stop()
 }

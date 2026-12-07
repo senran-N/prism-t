@@ -13,7 +13,17 @@ import threading
 from typing import Callable, Sequence, TypeVar
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2] / "data" / "models"
+def models_root() -> Path:
+    models_dir = os.environ.get("PRISM_T_MODELS_DIR", "").strip()
+    if models_dir:
+        return Path(models_dir)
+    data_dir = os.environ.get("PRISM_T_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir) / "models"
+    return Path(__file__).resolve().parents[2] / "data" / "models"
+
+
+ROOT = models_root()
 ASSETS = {
     "comic_text": ("comictextdetector.onnx", "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.2.1/comictextdetector.pt.onnx"),
     "lama": ("anime-manga-big-lama.pt", "https://github.com/Sanster/models/releases/download/AnimeMangaInpainting/anime-manga-big-lama.pt"),
@@ -38,7 +48,10 @@ def inference_threads() -> int:
 
 
 def model_path(name: str) -> Path:
-    return Path(os.environ.get("PRISM_T_" + name.upper() + "_MODEL", str(ROOT / ASSETS[name][0])))
+    override = os.environ.get("PRISM_T_" + name.upper() + "_MODEL", "").strip()
+    if override:
+        return Path(override)
+    return models_root() / ASSETS[name][0]
 
 
 _DLL_DIR_LOCK = threading.Lock()
@@ -336,22 +349,44 @@ def warmup_models(blocking: bool = False) -> None:
         t.start()
 
 
+def _build_url_opener() -> urllib.request.OpenerDirector:
+    proxy_url = os.environ.get("PRISM_T_PROXY_URL", "").strip()
+    if proxy_url:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+    return urllib.request.build_opener()
+
+
 def download(name: str) -> dict:
     target = model_path(name)
     target.parent.mkdir(parents=True, exist_ok=True)
     url = ASSETS[name][1]
     if not target.is_file():
-        partial = target.with_suffix(".download")
-        with urllib.request.urlopen(url, timeout=120) as source, partial.open("wb") as dest:
-            while chunk := source.read(1024 * 1024):
-                dest.write(chunk)
-        partial.replace(target)
-    with target.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-    if name in ASSET_DIGESTS and digest != ASSET_DIGESTS[name]:
-        raise ValueError(f"{name}: installed model differs from the pinned publisher digest")
+        partial = target.with_name(target.name + ".download")
+        opener = _build_url_opener()
+        try:
+            with opener.open(url, timeout=120) as source, partial.open("wb") as dest:
+                while chunk := source.read(1024 * 1024):
+                    dest.write(chunk)
+            with partial.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if name in ASSET_DIGESTS and digest != ASSET_DIGESTS[name]:
+                raise ValueError(f"{name}: downloaded model differs from the pinned publisher digest")
+            partial.replace(target)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
+    else:
+        with target.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if name in ASSET_DIGESTS and digest != ASSET_DIGESTS[name]:
+            raise ValueError(f"{name}: installed model differs from the pinned publisher digest")
     provenance = {"name": name, "source": url, "sha256": digest, "bytes": target.stat().st_size}
-    target.with_name(target.name + ".provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+    prov_target = target.with_name(target.name + ".provenance.json")
+    prov_tmp = target.with_name(target.name + ".provenance.json.tmp")
+    prov_tmp.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+    prov_tmp.replace(prov_target)
     return provenance
 
 

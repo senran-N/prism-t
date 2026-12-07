@@ -4,8 +4,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +19,9 @@ type Config struct {
 	EngineURL              string
 	EngineDir              string
 	DataDir                string
+	ModelsDir              string
 	DBPath                 string
+	ProxyURL               string
 	AdminToken             string
 	AllowedOrigins         []string
 	AutoEngine             bool
@@ -36,14 +41,134 @@ type Config struct {
 	MaxConcurrency         int
 }
 
+// ResolveDefaultDirs determines default data and engine directories for either
+// a development repository checkout (go.mod present near cwd or exePath) or a
+// standalone installed layout (e.g. C:\Program Files\Prism-T\prismtd.exe next to engine/).
+func ResolveDefaultDirs(exePath, cwd string) (dataDir, engineDir string) {
+	if hasGoModNear(cwd, 4) || hasGoModNear(filepath.Dir(strings.TrimSpace(exePath)), 2) {
+		return "data", "engine"
+	}
+
+	dataDir = resolveInstalledDataDir()
+	engineDir = "engine"
+	if trimmedExe := strings.TrimSpace(exePath); trimmedExe != "" {
+		cand := filepath.Join(filepath.Dir(trimmedExe), "engine")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			engineDir = cand
+		}
+	}
+	return dataDir, engineDir
+}
+
+func hasGoModNear(dir string, maxDepth int) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return false
+	}
+	cur := filepath.Clean(dir)
+	for i := 0; i <= maxDepth; i++ {
+		if info, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil && !info.IsDir() {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false
+}
+
+func resolveInstalledDataDir() string {
+	if runtime.GOOS == "windows" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			return filepath.Join(localAppData, "Prism-T")
+		}
+		if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+			return filepath.Join(cacheDir, "Prism-T")
+		}
+		if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+			return filepath.Join(cfgDir, "Prism-T")
+		}
+		return "data"
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+		return filepath.Join(cfgDir, "Prism-T")
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		return filepath.Join(cacheDir, "Prism-T")
+	}
+	return "data"
+}
+
+// ResolveModelsDir returns the effective model storage directory for cfg.
+func ResolveModelsDir(cfg Config) string {
+	if dir := strings.TrimSpace(cfg.ModelsDir); dir != "" {
+		return dir
+	}
+	dataDir := strings.TrimSpace(cfg.DataDir)
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	return filepath.Join(dataDir, "models")
+}
+
+// ValidateProxyURL validates an optional outbound proxy URL (http/https/socks5/socks5h).
+func ValidateProxyURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid proxy_url %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return "", fmt.Errorf("unsupported proxy_url scheme %q (valid: http, https, socks5, socks5h)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return "", fmt.Errorf("proxy_url %q is missing host", raw)
+	}
+	u.Scheme = scheme
+	return u.String(), nil
+}
+
+// NewHTTPTransport clones http.DefaultTransport and configures proxy routing from proxyURL
+// when set, or falls back to standard HTTP(S)_PROXY environment variables.
+func NewHTTPTransport(proxyURL string) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if normalized, err := ValidateProxyURL(proxyURL); err == nil && normalized != "" {
+		if u, pErr := url.Parse(normalized); pErr == nil {
+			tr.Proxy = http.ProxyURL(u)
+			return tr
+		}
+	}
+	tr.Proxy = http.ProxyFromEnvironment
+	return tr
+}
+
 func Default() Config {
-	dataDir := envOr("PRISM_T_DATA_DIR", "data")
+	exePath, _ := os.Executable()
+	cwd, _ := os.Getwd()
+	defDataDir, defEngineDir := ResolveDefaultDirs(exePath, cwd)
+	dataDir := envOr("PRISM_T_DATA_DIR", defDataDir)
+	engineDir := envOr("PRISM_T_ENGINE_DIR", defEngineDir)
+	modelsDir := envOr("PRISM_T_MODELS_DIR", filepath.Join(dataDir, "models"))
+	proxyURL := strings.TrimSpace(os.Getenv("PRISM_T_PROXY_URL"))
+	if normProxy, err := ValidateProxyURL(proxyURL); err == nil {
+		proxyURL = normProxy
+	}
 	return Config{
 		ListenAddr:             envOr("PRISM_T_LISTEN", "127.0.0.1:3090"),
 		EngineURL:              envOr("PRISM_T_ENGINE_URL", "http://127.0.0.1:18775"),
-		EngineDir:              envOr("PRISM_T_ENGINE_DIR", "engine"),
+		EngineDir:              engineDir,
 		DataDir:                dataDir,
+		ModelsDir:              modelsDir,
 		DBPath:                 envOr("PRISM_T_DB_PATH", filepath.Join(dataDir, "prism_t.db")),
+		ProxyURL:               proxyURL,
 		AdminToken:             strings.TrimSpace(os.Getenv("PRISM_T_ADMIN_TOKEN")),
 		AllowedOrigins:         splitCSV(os.Getenv("PRISM_T_CORS_ORIGINS")),
 		AutoEngine:             envBool("PRISM_T_AUTO_ENGINE", true),

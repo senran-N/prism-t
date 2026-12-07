@@ -283,13 +283,14 @@ def _font_variations(path: str, bold: bool) -> tuple[float, ...]:
 
 
 def resolve_font_path(category: str, needs_cjk: bool = False, bold: bool = False, required_text: str = "") -> str | None:
+    norm_cat = "comic_sans" if category == "comic" else category
     required = frozenset(ord(ch) for ch in required_text if not ch.isspace())
-    cache_key = (category, needs_cjk, bold, required)
+    cache_key = (norm_cat, needs_cjk, bold, required)
     with _FONT_RESOLVE_LOCK:
         if cache_key in _font_path_cache:
             return _font_path_cache[cache_key]
 
-    eff_cat = "gothic_bold" if (category == "gothic" and bold) else category
+    eff_cat = "gothic_bold" if (norm_cat == "gothic" and bold) else norm_cat
     search_dirs = [
         Path.cwd() / "fonts",
         Path(__file__).resolve().parent.parent / "fonts",

@@ -15,6 +15,7 @@ type RuntimeSettings struct {
 	Device             string `json:"device"`
 	MaxConcurrency     int    `json:"max_concurrency"`
 	TargetLang         string `json:"target_lang"`
+	ProxyURL           string `json:"proxy_url"`
 	LLMBaseURL         string `json:"llm_base_url"`
 	LLMAPIKey          string `json:"llm_api_key,omitempty"`
 	LLMModel           string `json:"llm_model"`
@@ -97,6 +98,7 @@ func SettingsFromConfig(cfg Config) RuntimeSettings {
 		Device:             dev,
 		MaxConcurrency:     maxConc,
 		TargetLang:         targetLang,
+		ProxyURL:           strings.TrimSpace(cfg.ProxyURL),
 		LLMBaseURL:         strings.TrimRight(strings.TrimSpace(cfg.LLMBaseURL), "/"),
 		LLMAPIKey:          strings.TrimSpace(cfg.LLMAPIKey),
 		LLMModel:           strings.TrimSpace(cfg.LLMModel),
@@ -115,11 +117,16 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 	if err != nil {
 		return err
 	}
+	proxyURL, err := ValidateProxyURL(rs.ProxyURL)
+	if err != nil {
+		return err
+	}
 	cfg.Device = dev
 	cfg.MaxConcurrency = clampRange(rs.MaxConcurrency, 1, 8, cfg.MaxConcurrency, 1)
 	if lang := strings.TrimSpace(rs.TargetLang); lang != "" {
 		cfg.TargetLang = lang
 	}
+	cfg.ProxyURL = proxyURL
 	cfg.LLMBaseURL = strings.TrimRight(strings.TrimSpace(rs.LLMBaseURL), "/")
 	cfg.LLMAPIKey = strings.TrimSpace(rs.LLMAPIKey)
 	if model := strings.TrimSpace(rs.LLMModel); model != "" {
@@ -220,23 +227,107 @@ func piModelsPath() string {
 	return filepath.Join(home, ".pi", "agent", "models.json")
 }
 
-// DiscoverLocalModelPresets returns safe model presets parsed from ~/.pi/agent/models.json.
-func DiscoverLocalModelPresets() []ModelPreset {
-	p := piModelsPath()
-	if p == "" {
-		return nil
+// BuiltinModelPresets returns universal public OpenAI-compatible provider presets
+// available out of the box without any local credential file.
+func BuiltinModelPresets() []ModelPreset {
+	return []ModelPreset{
+		{
+			Provider:       "openai",
+			ModelID:        "gpt-4.1-mini",
+			DisplayName:    "OpenAI (gpt-4.1-mini)",
+			BaseURL:        "https://api.openai.com/v1",
+			SupportsVision: true,
+			HasAPIKey:      false,
+		},
+		{
+			Provider:       "deepseek",
+			ModelID:        "deepseek-chat",
+			DisplayName:    "DeepSeek (deepseek-chat)",
+			BaseURL:        "https://api.deepseek.com/v1",
+			SupportsVision: false,
+			HasAPIKey:      false,
+		},
+		{
+			Provider:       "google-gemini",
+			ModelID:        "gemini-2.5-flash",
+			DisplayName:    "Google Gemini (gemini-2.5-flash)",
+			BaseURL:        "https://generativelanguage.googleapis.com/v1beta/openai",
+			SupportsVision: true,
+			HasAPIKey:      false,
+		},
+		{
+			Provider:       "openrouter",
+			ModelID:        "google/gemini-2.5-flash",
+			DisplayName:    "OpenRouter (google/gemini-2.5-flash)",
+			BaseURL:        "https://openrouter.ai/api/v1",
+			SupportsVision: true,
+			HasAPIKey:      false,
+		},
+		{
+			Provider:       "siliconflow",
+			ModelID:        "Qwen/Qwen2.5-VL-72B-Instruct",
+			DisplayName:    "SiliconFlow (Qwen2.5-VL-72B-Instruct)",
+			BaseURL:        "https://api.siliconflow.cn/v1",
+			SupportsVision: true,
+			HasAPIKey:      false,
+		},
+		{
+			Provider:       "ollama",
+			ModelID:        "qwen2.5vl:7b",
+			DisplayName:    "Ollama Local (qwen2.5vl:7b)",
+			BaseURL:        "http://127.0.0.1:11434/v1",
+			SupportsVision: true,
+			HasAPIKey:      false,
+		},
 	}
-	return discoverLocalModelPresetsFromPath(p)
+}
+
+func mergeModelPresets(localPresets, builtinPresets []ModelPreset) []ModelPreset {
+	seen := make(map[string]struct{}, len(localPresets)+len(builtinPresets))
+	out := make([]ModelPreset, 0, len(localPresets)+len(builtinPresets))
+	add := func(p ModelPreset) {
+		key := strings.ToLower(strings.TrimSpace(p.Provider)) + "\x00" + strings.ToLower(strings.TrimSpace(p.ModelID))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range localPresets {
+		add(p)
+	}
+	for _, p := range builtinPresets {
+		add(p)
+	}
+	return out
+}
+
+// DiscoverLocalModelPresets returns safe model presets parsed from ~/.pi/agent/models.json
+// merged ahead of built-in universal public presets (deduped by provider+model_id).
+func DiscoverLocalModelPresets() []ModelPreset {
+	var local []ModelPreset
+	if p := piModelsPath(); p != "" {
+		local = discoverLocalModelPresetsFromPath(p)
+	}
+	return mergeModelPresets(local, BuiltinModelPresets())
 }
 
 // ResolveLocalPresetCredentials resolves endpoint URL, API key (checking env var names first),
-// model ID, and vision capability for a preset discovered in ~/.pi/agent/models.json.
+// model ID, and vision capability for a preset discovered in ~/.pi/agent/models.json or built-in presets.
 func ResolveLocalPresetCredentials(provider, modelID string) (string, string, string, bool, error) {
-	p := piModelsPath()
-	if p == "" {
-		return "", "", "", false, fmt.Errorf("cannot locate user home directory for local model presets")
+	if p := piModelsPath(); p != "" {
+		if baseURL, key, model, vision, err := resolveLocalPresetCredentialsFromPath(p, provider, modelID); err == nil {
+			return baseURL, key, model, vision, nil
+		}
 	}
-	return resolveLocalPresetCredentialsFromPath(p, provider, modelID)
+	pNorm := strings.TrimSpace(provider)
+	mNorm := strings.TrimSpace(modelID)
+	for _, b := range BuiltinModelPresets() {
+		if strings.EqualFold(b.Provider, pNorm) && strings.EqualFold(b.ModelID, mNorm) {
+			return b.BaseURL, "", b.ModelID, b.SupportsVision, nil
+		}
+	}
+	return "", "", "", false, fmt.Errorf("model preset %s/%s not found", provider, modelID)
 }
 
 func discoverLocalModelPresetsFromPath(path string) []ModelPreset {

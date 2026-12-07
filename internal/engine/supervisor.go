@@ -19,17 +19,91 @@ import (
 	"prism-t/internal/config"
 )
 
-var ErrExternalEngineNotManaged = errors.New("prism-t-engine is externally managed; restart it manually to switch compute devices")
+var (
+	ErrExternalEngineNotManaged = errors.New("prism-t-engine is externally managed; restart it manually to switch compute devices")
+	ErrRuntimeNotInstalled      = errors.New("prism-t-engine python runtime is not installed")
+)
 
 type Supervisor struct {
 	mu        sync.Mutex
 	restartMu sync.Mutex
 	managed   bool
+	deferred  bool
 	cmd       *exec.Cmd
 	client    *Client
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 	stopped   bool
+}
+
+// NewDeferredSupervisor returns a Supervisor in deferred/stopped-engine state
+// so prismtd serve can stay online while first-run setup installs Python/models.
+func NewDeferredSupervisor(client *Client) *Supervisor {
+	return &Supervisor{
+		client:   client,
+		managed:  false,
+		deferred: true,
+	}
+}
+
+// ResolveEnginePython locates the Python executable for prism-t-engine in priority order:
+// 1. Installed user runtime venv under <dataDir>/runtime/venv
+// 2. Development repository venv under <engineDir>/.venv
+func ResolveEnginePython(dataDir, engineDir string) (pythonPath, profile string, ok bool) {
+	pyRel := filepath.Join("bin", "python")
+	if runtime.GOOS == "windows" {
+		pyRel = filepath.Join("Scripts", "python.exe")
+	}
+
+	if d := strings.TrimSpace(dataDir); d != "" {
+		installingMarker := filepath.Join(d, "runtime", ".installing")
+		if _, mErr := os.Stat(installingMarker); mErr != nil {
+			cand := filepath.Join(d, "runtime", "venv", pyRel)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				prof := "installed"
+				if raw, rErr := os.ReadFile(filepath.Join(d, "runtime", "profile.txt")); rErr == nil {
+					if trimmed := strings.ToLower(strings.TrimSpace(string(raw))); trimmed != "" {
+						prof = trimmed
+					}
+				}
+				return cand, prof, true
+			}
+		}
+	}
+
+	if e := strings.TrimSpace(engineDir); e != "" {
+		cand := filepath.Join(e, ".venv", pyRel)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, "dev", true
+		}
+	}
+	return "", "", false
+}
+
+// LocateUV finds a bundled uv binary next to exePath or on PATH.
+func LocateUV(exePath string) (string, bool) {
+	if strings.TrimSpace(exePath) == "" {
+		exePath, _ = os.Executable()
+	}
+	uvName := "uv"
+	if runtime.GOOS == "windows" {
+		uvName = "uv.exe"
+	}
+	if trimmedExe := strings.TrimSpace(exePath); trimmedExe != "" {
+		exeDir := filepath.Dir(trimmedExe)
+		for _, cand := range []string{
+			filepath.Join(exeDir, "runtime", uvName),
+			filepath.Join(exeDir, uvName),
+		} {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand, true
+			}
+		}
+	}
+	if p, err := exec.LookPath("uv"); err == nil {
+		return p, true
+	}
+	return "", false
 }
 
 func EnsureRunning(ctx context.Context, cfg config.Config, client *Client) (*Supervisor, error) {
@@ -61,6 +135,17 @@ func EnsureRunning(ctx context.Context, cfg config.Config, client *Client) (*Sup
 	return sup, nil
 }
 
+// EnsureOrDefer starts or attaches to prism-t-engine when ready, or falls back to
+// a deferred Supervisor when the local Python runtime is not yet installed so HTTP
+// startup succeeds cleanly for first-run setup.
+func EnsureOrDefer(ctx context.Context, cfg config.Config, client *Client) (*Supervisor, error) {
+	sup, err := EnsureRunning(ctx, cfg, client)
+	if err != nil {
+		return NewDeferredSupervisor(client), err
+	}
+	return sup, nil
+}
+
 // IsManaged reports whether prismtd spawned and supervises the local engine child process.
 func (s *Supervisor) IsManaged() bool {
 	if s == nil {
@@ -71,8 +156,30 @@ func (s *Supervisor) IsManaged() bool {
 	return s.managed
 }
 
+// IsDeferred reports whether the supervisor is awaiting first-run runtime setup.
+func (s *Supervisor) IsDeferred() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deferred
+}
+
 // Restart terminates the managed prism-t-engine child (if any) and relaunches it under updated device/concurrency config.
 func (s *Supervisor) Restart(ctx context.Context, cfg config.Config) error {
+	if s == nil {
+		return ErrExternalEngineNotManaged
+	}
+	if s.IsDeferred() {
+		return ErrRuntimeNotInstalled
+	}
+	return s.StartOrRestart(ctx, cfg)
+}
+
+// StartOrRestart launches the managed engine if deferred (or if a previously external engine disappeared),
+// or cleanly restarts the currently managed engine child under cfg.
+func (s *Supervisor) StartOrRestart(ctx context.Context, cfg config.Config) error {
 	if s == nil {
 		return ErrExternalEngineNotManaged
 	}
@@ -83,12 +190,38 @@ func (s *Supervisor) Restart(ctx context.Context, cfg config.Config) error {
 	s.restartMu.Lock()
 	defer s.restartMu.Unlock()
 
-	if !s.IsManaged() {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return errors.New("engine supervisor already stopped")
+	}
+	wasManaged := s.managed
+	wasDeferred := s.deferred
+	s.mu.Unlock()
+
+	if !wasManaged && !wasDeferred {
 		hs, hErr := s.client.Health(ctx)
-		if hErr == nil && hs.Hardware != nil && strings.EqualFold(hs.Hardware.ConfiguredDevice, devSpec) {
+		if hErr == nil {
+			if hs.Hardware != nil && strings.EqualFold(hs.Hardware.ConfiguredDevice, devSpec) {
+				return nil
+			}
+			return ErrExternalEngineNotManaged
+		}
+		// Previously external engine is no longer reachable; allow managed takeover.
+		wasDeferred = true
+	}
+
+	if wasDeferred && !wasManaged {
+		hCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		_, hErr := s.client.Health(hCtx)
+		cancel()
+		if hErr == nil {
+			s.mu.Lock()
+			s.deferred = false
+			s.managed = false
+			s.mu.Unlock()
 			return nil
 		}
-		return ErrExternalEngineNotManaged
 	}
 
 	s.mu.Lock()
@@ -132,6 +265,8 @@ func (s *Supervisor) Restart(ctx context.Context, cfg config.Config) error {
 		killEngineProcess(newCmd)
 		return errors.New("engine supervisor stopped during restart")
 	}
+	s.managed = true
+	s.deferred = false
 	s.cmd = newCmd
 	stopCh = make(chan struct{})
 	doneCh = make(chan struct{})
@@ -164,14 +299,15 @@ func startManagedEngine(ctx context.Context, cfg config.Config, client *Client) 
 	}
 
 	spawn := func() (*exec.Cmd, <-chan error, error) {
-		cmd, bErr := buildEngineCmd(absEngineDir, host, port)
+		cmd, bErr := buildEngineCmd(cfg, absEngineDir, host, port)
 		if bErr != nil {
 			return nil, nil, bErr
 		}
 		cmd.Dir = absEngineDir
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		cmd.Env = withEngineEnv(os.Environ(), devSpec, cfg.MaxConcurrency)
+		cmd.Env = withEngineEnv(os.Environ(), cfg, devSpec)
+		HideCommandWindow(cmd)
 		if sErr := cmd.Start(); sErr != nil {
 			return nil, nil, sErr
 		}
@@ -209,19 +345,39 @@ func startManagedEngine(ctx context.Context, cfg config.Config, client *Client) 
 	return nil, nil, nil, fmt.Errorf("timed out waiting for prism-t-engine health at %s", cfg.EngineURL)
 }
 
-func withEngineEnv(base []string, devSpec string, maxConc int) []string {
+func withEngineEnv(base []string, cfg config.Config, devSpec string) []string {
+	maxConc := cfg.MaxConcurrency
 	if maxConc < 1 {
 		maxConc = 1
 	}
-	out := make([]string, 0, len(base)+2)
+	out := make([]string, 0, len(base)+5)
 	for _, kv := range base {
 		upper := strings.ToUpper(kv)
-		if strings.HasPrefix(upper, "PRISM_DEVICE=") || strings.HasPrefix(upper, "PRISM_T_CONCURRENCY=") {
+		if strings.HasPrefix(upper, "PRISM_DEVICE=") ||
+			strings.HasPrefix(upper, "PRISM_T_CONCURRENCY=") ||
+			strings.HasPrefix(upper, "PRISM_T_DATA_DIR=") ||
+			strings.HasPrefix(upper, "PRISM_T_MODELS_DIR=") ||
+			strings.HasPrefix(upper, "PRISM_T_PROXY_URL=") {
 			continue
 		}
 		out = append(out, kv)
 	}
 	out = append(out, "PRISM_DEVICE="+devSpec, "PRISM_T_CONCURRENCY="+strconv.Itoa(maxConc))
+	if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+		if absData, err := filepath.Abs(dataDir); err == nil {
+			dataDir = absData
+		}
+		out = append(out, "PRISM_T_DATA_DIR="+dataDir)
+	}
+	if modelsDir := strings.TrimSpace(config.ResolveModelsDir(cfg)); modelsDir != "" {
+		if absModels, err := filepath.Abs(modelsDir); err == nil {
+			modelsDir = absModels
+		}
+		out = append(out, "PRISM_T_MODELS_DIR="+modelsDir)
+	}
+	if proxyURL := strings.TrimSpace(cfg.ProxyURL); proxyURL != "" {
+		out = append(out, "PRISM_T_PROXY_URL="+proxyURL)
+	}
 	return out
 }
 
@@ -322,30 +478,36 @@ func (s *Supervisor) Stop() {
 func killEngineProcess(cmd *exec.Cmd) {
 	if runtime.GOOS == "windows" {
 		// Windows venv python is a launcher; terminate its interpreter child too.
-		_ = exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Run()
+		killCmd := exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F")
+		HideCommandWindow(killCmd)
+		_ = killCmd.Run()
 		return
 	}
 	_ = cmd.Process.Kill()
 }
 
-func buildEngineCmd(engineDir, host, port string) (*exec.Cmd, error) {
-	var venvPy string
-	if runtime.GOOS == "windows" {
-		venvPy = filepath.Join(engineDir, ".venv", "Scripts", "python.exe")
-	} else {
-		venvPy = filepath.Join(engineDir, ".venv", "bin", "python")
-	}
-	if _, err := os.Stat(venvPy); err == nil {
+func buildEngineCmd(cfg config.Config, absEngineDir, host, port string) (*exec.Cmd, error) {
+	if pyPath, _, ok := ResolveEnginePython(cfg.DataDir, absEngineDir); ok {
 		return exec.Command(
-			venvPy, "-m", "uvicorn", "prism_t_engine.app:app",
+			pyPath, "-m", "uvicorn", "prism_t_engine.app:app",
 			"--host", host, "--port", port, "--log-level", "info",
 		), nil
 	}
-	if uvBin, err := exec.LookPath("uv"); err == nil {
-		return exec.Command(
-			uvBin, "run", "uvicorn", "prism_t_engine.app:app",
-			"--host", host, "--port", port, "--log-level", "info",
-		), nil
+	// Only fall back to `uv run` inside a development repo checkout (go.mod + uv.lock present),
+	// never inside a read-only installed directory like C:\Program Files\Prism-T\engine.
+	isDevRepo := false
+	if _, err := os.Stat(filepath.Join(absEngineDir, "uv.lock")); err == nil {
+		if _, gErr := os.Stat(filepath.Join(filepath.Dir(absEngineDir), "go.mod")); gErr == nil {
+			isDevRepo = true
+		}
 	}
-	return nil, fmt.Errorf("neither %s nor `uv` found in PATH", venvPy)
+	if isDevRepo {
+		if uvBin, ok := LocateUV(""); ok {
+			return exec.Command(
+				uvBin, "run", "uvicorn", "prism_t_engine.app:app",
+				"--host", host, "--port", port, "--log-level", "info",
+			), nil
+		}
+	}
+	return nil, fmt.Errorf("%w (checked %s/runtime/venv and %s/.venv)", ErrRuntimeNotInstalled, cfg.DataDir, absEngineDir)
 }

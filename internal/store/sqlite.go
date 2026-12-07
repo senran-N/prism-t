@@ -1222,6 +1222,18 @@ func (s *Store) UpsertCharacter(ctx context.Context, c Character) (int64, error)
 	return res.LastInsertId()
 }
 
+func (s *Store) DeleteCharacter(ctx context.Context, workID, charID int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM characters WHERE id = ? AND work_id = ?`, charID, workID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
 func (s *Store) UpsertGlossaryTerm(ctx context.Context, t GlossaryTerm) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO glossary_terms(work_id, source_term, target_term, ruby_override, notes)
@@ -1232,6 +1244,18 @@ func (s *Store) UpsertGlossaryTerm(ctx context.Context, t GlossaryTerm) error {
 			notes = excluded.notes
 	`, t.WorkID, t.SourceTerm, t.TargetTerm, t.RubyOverride, t.Notes)
 	return err
+}
+
+func (s *Store) DeleteGlossaryTerm(ctx context.Context, workID, termID int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM glossary_terms WHERE id = ? AND work_id = ?`, termID, workID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // InsertAutoGlossaryTermIfAbsent records an automatically discovered term only
@@ -1276,6 +1300,21 @@ func (s *Store) UpsertRelation(ctx context.Context, r CharacterRelation) error {
 			register_note = excluded.register_note
 	`, r.WorkID, r.FromCharID, r.ToCharID, r.HonorificTarget, r.RegisterNote)
 	return err
+}
+
+func (s *Store) DeleteRelation(ctx context.Context, workID, fromCharID, toCharID int64) error {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM character_relations
+		WHERE work_id = ? AND from_char_id = ? AND to_char_id = ?
+	`, workID, fromCharID, toCharID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // UpsertRelationIfAbsent records an automatically inferred character relation without

@@ -23,6 +23,7 @@ import (
 	"golang.org/x/net/html/atom"
 
 	"prism-t/internal/archive"
+	"prism-t/internal/config"
 )
 
 const (
@@ -90,26 +91,56 @@ type StreamedPage struct {
 
 // Client handles remote comic source discovery and streaming page downloads.
 type Client struct {
+	mu           sync.RWMutex
 	HTTP         *http.Client
 	MangaDexBase string
+	proxyURL     string
 }
 
 // NewClient creates a comic source client honoring standard HTTP(S)_PROXY settings.
 func NewClient() *Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = http.ProxyFromEnvironment
+	return NewClientWithProxy("")
+}
+
+// NewClientWithProxy creates a comic source client routed through proxyURL when non-empty.
+func NewClientWithProxy(proxyURL string) *Client {
 	return &Client{
 		HTTP: &http.Client{
-			Transport: tr,
+			Transport: config.NewHTTPTransport(proxyURL),
 			Timeout:   45 * time.Second,
 		},
 		MangaDexBase: DefaultMangaDexBase,
+		proxyURL:     strings.TrimSpace(proxyURL),
+	}
+}
+
+// SetProxy updates the outbound proxy URL used by this client's HTTP transport.
+func (c *Client) SetProxy(proxyURL string) {
+	if c == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(proxyURL)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.proxyURL = trimmed
+	timeout := 45 * time.Second
+	if c.HTTP != nil && c.HTTP.Timeout > 0 {
+		timeout = c.HTTP.Timeout
+	}
+	c.HTTP = &http.Client{
+		Transport: config.NewHTTPTransport(trimmed),
+		Timeout:   timeout,
 	}
 }
 
 func (c *Client) httpClient() *http.Client {
-	if c != nil && c.HTTP != nil {
-		return c.HTTP
+	if c != nil {
+		c.mu.RLock()
+		cl := c.HTTP
+		c.mu.RUnlock()
+		if cl != nil {
+			return cl
+		}
 	}
 	return NewClient().HTTP
 }
