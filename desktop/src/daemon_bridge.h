@@ -86,6 +86,7 @@ struct PageRerenderedPayload {
     int64_t work_id = 0;
     PageDomModel dom_model;
     std::vector<uint8_t> composite_png;
+    bool review_only = false;
 };
 
 struct PageRetranslatedPayload {
@@ -228,6 +229,7 @@ public:
     uint32_t start_source_translate_job(const JsonValue& payload_json);
     uint32_t cancel_job(std::string job_id);
     uint32_t rerender_page(int64_t page_id, const JsonValue& payload_json);
+    uint32_t mark_page_reviewed(int64_t page_id);
     uint32_t retranslate_page(int64_t page_id, std::string target_lang);
     uint32_t translate_box(
         int64_t page_id,

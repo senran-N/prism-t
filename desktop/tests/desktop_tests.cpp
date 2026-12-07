@@ -525,6 +525,7 @@ void test_domain_fixtures() {
             "settings": {
                 "device": "cuda",
                 "max_concurrency": 2,
+                "llm_max_concurrency": 12,
                 "target_lang": "zh-CN",
                 "proxy_url": "http://127.0.0.1:7890",
                 "llm_base_url": "https://api.example.com/v1",
@@ -534,6 +535,7 @@ void test_domain_fixtures() {
                 "llm_vision": true,
                 "llm_source_prepass": true,
                 "llm_vision_audit": false,
+                "preserve_art_text": true,
                 "llm_batch_size": 24
             },
             "llm_api_key_set": true,
@@ -552,6 +554,10 @@ void test_domain_fixtures() {
         CHECK(pset.ok);
         const SettingsBundle sb = parse_settings_bundle(pset.value);
         CHECK(sb.settings.device == "cuda");
+        CHECK(sb.settings.max_concurrency == 2);
+        CHECK(sb.settings.llm_max_concurrency == 12);
+        CHECK(sb.settings.preserve_art_text == true);
+        CHECK(sb.settings.llm_timeout_seconds == 240);
         CHECK(sb.settings.proxy_url == "http://127.0.0.1:7890");
         CHECK(sb.settings.llm_batch_size == 24);
         CHECK(sb.llm_api_key_set && sb.llm_api_key_masked == "****9f2a");
@@ -560,8 +566,26 @@ void test_domain_fixtures() {
 
         SettingsDraft sd;
         sd.sync_from_bundle(sb);
+        CHECK(sd.llm_max_concurrency == 12);
+        CHECK(sd.preserve_art_text == true);
+        CHECK(sd.timeout_s == 240);
         const JsonValue spayload = sd.build_payload();
         CHECK(spayload.get_string("proxy_url") == "http://127.0.0.1:7890");
+        CHECK(spayload.get_int("llm_max_concurrency") == 12);
+        CHECK(spayload.get_bool("preserve_art_text") == true);
+        CHECK(spayload.get_int("llm_timeout_seconds") == 240);
+
+        // Clamping checks on SettingsDraft
+        SettingsBundle legacy_sb = sb;
+        legacy_sb.settings.llm_max_concurrency = 0;
+        legacy_sb.settings.preserve_art_text = false;
+        sd.sync_from_bundle(legacy_sb);
+        CHECK(sd.llm_max_concurrency == 8);
+        CHECK(sd.preserve_art_text == false);
+        sd.llm_max_concurrency = 99;
+        CHECK(sd.build_payload().get_int("llm_max_concurrency") == 16);
+        sd.llm_max_concurrency = -3;
+        CHECK(sd.build_payload().get_int("llm_max_concurrency") == 1);
 
         const auto ptest = parse_json(R"({"ok":true,"latency_ms":642,"model":"gpt-4o","reasoning_effort":"none"})");
         CHECK(ptest.ok);
@@ -2259,6 +2283,870 @@ void test_import_preview_and_completion_flow() {
     etch::set_current_context(nullptr);
 }
 
+void test_studio_state_catalog_sync_units() {
+    using namespace prismt;
+
+    // 1. sync_page_summary_into_catalog: found in pages, idempotent, and round-trip back to needs_review
+    {
+        StudioState st;
+        st.stats = StoreStats{.works = 2, .pages = 10, .needs_review = 3, .characters = 4, .glossary_size = 5};
+        st.works = {
+            Work{.id = 7, .title = "Work Seven", .page_count = 6, .review_count = 2, .reviewed_count = 4},
+            Work{.id = 8, .title = "Work Eight", .page_count = 4, .review_count = 1, .reviewed_count = 3},
+        };
+        st.pages = {
+            PageSummary{.id = 41, .work_id = 7, .filename = "001.png", .status = "translated", .needs_review = true, .total_nodes = 3, .bit_exact_unmasked_ratio = 0.99},
+            PageSummary{.id = 42, .work_id = 7, .filename = "002.png", .status = "translated", .needs_review = true, .total_nodes = 5, .bit_exact_unmasked_ratio = 1.0},
+        };
+        PageDomModel dom;
+        dom.summary = st.pages[1];
+        st.active_dom = dom;
+        st.selected_work_id = 7;
+        st.selected_page_id = 42;
+
+        PageSummary reviewed = st.pages[1];
+        reviewed.status = "reviewed";
+        reviewed.needs_review = false;
+        reviewed.total_nodes = 6;
+        reviewed.bit_exact_unmasked_ratio = 1.0;
+        reviewed.updated_at = "2026-12-07T09:15:00Z";
+
+        st.sync_page_summary_into_catalog(reviewed);
+        CHECK(st.pages[1].status == "reviewed");
+        CHECK(!st.pages[1].needs_review);
+        CHECK(st.pages[1].total_nodes == 6);
+        CHECK(st.pages[1].updated_at == "2026-12-07T09:15:00Z");
+        CHECK(st.works[0].review_count == 1);
+        CHECK(st.works[0].reviewed_count == 5);
+        CHECK(st.stats.needs_review == 2);
+        CHECK(st.active_dom->summary.status == "reviewed");
+        CHECK(!st.active_dom->summary.needs_review);
+
+        // Idempotent second call must NOT double-decrement or double-increment
+        st.sync_page_summary_into_catalog(reviewed);
+        CHECK(st.works[0].review_count == 1);
+        CHECK(st.works[0].reviewed_count == 5);
+        CHECK(st.stats.needs_review == 2);
+
+        // Transitioning back to needs_review=true reconciles counts in reverse
+        PageSummary retranslated = reviewed;
+        retranslated.status = "translated";
+        retranslated.needs_review = true;
+        st.sync_page_summary_into_catalog(retranslated);
+        CHECK(st.pages[1].status == "translated");
+        CHECK(st.pages[1].needs_review);
+        CHECK(st.works[0].review_count == 2);
+        CHECK(st.works[0].reviewed_count == 4);
+        CHECK(st.stats.needs_review == 3);
+        CHECK(st.active_dom->summary.needs_review);
+    }
+
+    // 2. sync_page_summary_into_catalog when page is NOT in state.pages (e.g. hidden by pages_review_only)
+    {
+        StudioState st;
+        st.stats = StoreStats{.works = 1, .pages = 5, .needs_review = 1};
+        st.works = {Work{.id = 7, .title = "Filtered Work", .page_count = 5, .review_count = 1, .reviewed_count = 4}};
+        st.pages.clear();
+        PageDomModel dom;
+        dom.summary = PageSummary{.id = 99, .work_id = 7, .filename = "009.png", .status = "translated", .needs_review = true};
+        st.active_dom = dom;
+
+        PageSummary reviewed = dom.summary;
+        reviewed.status = "reviewed";
+        reviewed.needs_review = false;
+        st.sync_page_summary_into_catalog(reviewed);
+
+        CHECK(st.works[0].review_count == 0);
+        CHECK(st.works[0].reviewed_count == 5);
+        CHECK(st.stats.needs_review == 0);
+        CHECK(st.active_dom->summary.status == "reviewed");
+        CHECK(!st.active_dom->summary.needs_review);
+    }
+
+    // 3. mark_active_page_reviewed_optimistic clears ALL nodes + raw_dom + metrics + summary + catalog
+    {
+        const auto parsed = parse_json(R"({
+            "summary": {
+                "id": 55, "work_id": 12, "filename": "055.png",
+                "status": "translated", "needs_review": true, "total_nodes": 2
+            },
+            "dom": {
+                "width": 800, "height": 1200,
+                "nodes": [
+                    {"id": "n1", "bbox": [10, 10, 50, 50], "uncertainty": {"score": 0.7, "needs_review": true}},
+                    {"id": "n2", "bbox": [70, 70, 50, 50], "uncertainty": {"score": 0.6, "needs_review": true}}
+                ],
+                "metrics": {"total_nodes": 2, "needs_review_nodes": 2, "unmasked_linf": 0}
+            }
+        })");
+        CHECK(parsed.ok);
+
+        StudioState st;
+        st.stats = StoreStats{.works = 1, .pages = 3, .needs_review = 2};
+        st.works = {Work{.id = 12, .title = "Optimistic", .page_count = 3, .review_count = 2, .reviewed_count = 1}};
+        st.active_dom = PageDomModel::parse_from_page_dom_response(parsed.value);
+        st.pages = {st.active_dom->summary};
+        st.selected_work_id = 12;
+        st.selected_page_id = 55;
+
+        st.mark_active_page_reviewed_optimistic();
+        CHECK(st.active_dom->nodes[0].uncertainty.needs_review == false);
+        CHECK(st.active_dom->nodes[1].uncertainty.needs_review == false);
+        CHECK(st.active_dom->raw_dom.at("nodes").at(0).at("uncertainty").get_bool("needs_review") == false);
+        CHECK(st.active_dom->raw_dom.at("nodes").at(1).at("uncertainty").get_bool("needs_review") == false);
+        CHECK(st.active_dom->metrics.needs_review_nodes == 0);
+        CHECK(st.active_dom->raw_dom.at("metrics").get_int("needs_review_nodes", -1) == 0);
+        CHECK(st.active_dom->summary.status == "reviewed");
+        CHECK(!st.active_dom->summary.needs_review);
+        CHECK(st.pages[0].status == "reviewed");
+        CHECK(!st.pages[0].needs_review);
+        CHECK(st.works[0].review_count == 1);
+        CHECK(st.works[0].reviewed_count == 2);
+        CHECK(st.stats.needs_review == 1);
+
+        // Idempotent second call must not double-decrement
+        st.mark_active_page_reviewed_optimistic();
+        CHECK(st.works[0].review_count == 1);
+        CHECK(st.works[0].reviewed_count == 2);
+        CHECK(st.stats.needs_review == 1);
+    }
+
+    // 4. remove_page_from_catalog and remove_work_from_catalog clamp >= 0 and stay idempotent
+    {
+        StudioState st;
+        st.stats = StoreStats{.works = 1, .pages = 1, .needs_review = 0};
+        st.works = {Work{.id = 20, .title = "Zero Clamp", .page_count = 1, .review_count = 0, .reviewed_count = 0}};
+        st.pages = {
+            PageSummary{.id = 201, .work_id = 20, .filename = "a.png", .status = "reviewed", .needs_review = true},
+            PageSummary{.id = 202, .work_id = 20, .filename = "b.png", .status = "reviewed", .needs_review = false},
+        };
+        st.selected_work_id = 20;
+        st.selected_page_id = 201;
+
+        st.remove_page_from_catalog(201);
+        CHECK(st.pages.size() == 1u && st.pages[0].id == 202);
+        CHECK(st.selected_page_id == 0);
+        CHECK(st.works[0].page_count == 0);
+        CHECK(st.works[0].review_count == 0);
+        CHECK(st.works[0].reviewed_count == 0);
+        CHECK(st.stats.pages == 0);
+        CHECK(st.stats.needs_review == 0);
+
+        // Removing again or removing second page must never underflow below 0
+        st.remove_page_from_catalog(201);
+        st.remove_page_from_catalog(202);
+        CHECK(st.pages.empty());
+        CHECK(st.works[0].page_count == 0);
+        CHECK(st.works[0].reviewed_count == 0);
+        CHECK(st.stats.pages == 0);
+
+        // Work removal clamps stats cleanly and clears selected work
+        st.works = {
+            Work{.id = 30, .title = "W30", .page_count = 10, .review_count = 4},
+            Work{.id = 31, .title = "W31", .page_count = 2, .review_count = 1},
+        };
+        st.stats = StoreStats{.works = 1, .pages = 3, .needs_review = 2};
+        st.selected_work_id = 30;
+        st.remove_work_from_catalog(30);
+        CHECK(st.works.size() == 1u && st.works[0].id == 31);
+        CHECK(st.selected_work_id == 0);
+        CHECK(st.stats.works == 0);
+        CHECK(st.stats.pages == 0);
+        CHECK(st.stats.needs_review == 0);
+        st.remove_work_from_catalog(30);
+        CHECK(st.works.size() == 1u);
+    }
+}
+
+#ifdef _WIN32
+void test_daemon_bridge_mark_page_reviewed() {
+    using namespace prismt;
+
+    WSADATA wsa = {};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listen_sock != INVALID_SOCKET);
+    if (listen_sock == INVALID_SOCKET) {
+        WSACleanup();
+        return;
+    }
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(listen(listen_sock, 4) == 0);
+    sockaddr_in bound = {};
+    int bound_len = sizeof(bound);
+    CHECK(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    std::mutex req_mu;
+    std::vector<std::string> captured_reqs;
+
+    std::thread mock_http([listen_sock, &req_mu, &captured_reqs]() {
+        for (int req_i = 0; req_i < 2; ++req_i) {
+            SOCKET client = accept(listen_sock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) break;
+            std::string req;
+            char buf[4096];
+            size_t content_len = 0u;
+            size_t hdr_end = std::string::npos;
+            for (;;) {
+                const int n = recv(client, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (hdr_end == std::string::npos) {
+                    hdr_end = req.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        const size_t cl_pos = req.find("Content-Length:");
+                        if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                            content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl_pos + 15, nullptr, 10));
+                        }
+                    }
+                }
+                if (hdr_end != std::string::npos && req.size() >= hdr_end + 4u + content_len) {
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(req_mu);
+                captured_reqs.push_back(req);
+            }
+            std::string resp;
+            if (req.find("POST /api/v1/pages/42/review ") == 0u) {
+                const std::string body = R"({
+                    "summary": {
+                        "id": 42, "work_id": 7, "chapter_title": "Ch.02",
+                        "page_index": 3, "filename": "004.png",
+                        "width": 800, "height": 1200, "format_profile": "manga_rtl",
+                        "status": "reviewed", "needs_review": false, "total_nodes": 2,
+                        "bit_exact_unmasked_ratio": 1.0, "updated_at": "2026-12-07T09:10:00Z"
+                    },
+                    "dom": {
+                        "width": 800, "height": 1200, "format_profile": "manga_rtl", "target_lang": "zh-CN",
+                        "nodes": [
+                            {"id": "n1", "bbox": [10, 10, 80, 80], "uncertainty": {"needs_review": false}},
+                            {"id": "n2", "bbox": [100, 100, 80, 80], "uncertainty": {"needs_review": false}}
+                        ],
+                        "metrics": {"unmasked_linf": 0, "total_nodes": 2, "needs_review_nodes": 0, "bit_exact_unmasked_ratio": 1.0}
+                    }
+                })";
+                resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            } else {
+                const std::string body = R"({"error":"db locked"})";
+                resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            }
+            send(client, resp.data(), static_cast<int>(resp.size()), 0);
+            closesocket(client);
+        }
+        closesocket(listen_sock);
+    });
+
+    DaemonBridge bridge("http://127.0.0.1:" + std::to_string(port), "rev_tok_123");
+    bridge.start(nullptr, false);
+
+    bridge.mark_page_reviewed(42);
+    bridge.mark_page_reviewed(43);
+
+    std::vector<DaemonEvent> got;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (got.size() < 2u && std::chrono::steady_clock::now() < deadline) {
+        auto batch = bridge.poll_events(8u);
+        for (auto& e : batch) got.push_back(std::move(e));
+        if (got.size() < 2u) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    bridge.stop();
+    mock_http.join();
+    WSACleanup();
+
+    CHECK(captured_reqs.size() == 2u);
+    if (captured_reqs.size() == 2u) {
+        CHECK(captured_reqs[0].find("POST /api/v1/pages/42/review ") == 0u);
+        CHECK(captured_reqs[0].find("rev_tok_123") != std::string::npos);
+        CHECK(captured_reqs[0].find(R"({"reviewed":true})") != std::string::npos);
+        CHECK(captured_reqs[1].find("POST /api/v1/pages/43/review ") == 0u);
+    }
+
+    CHECK(got.size() == 2u);
+    if (got.size() == 2u) {
+        const auto* p0 = std::get_if<PageRerenderedPayload>(&got[0].payload);
+        CHECK(got[0].ok && p0 != nullptr);
+        if (p0) {
+            CHECK(p0->review_only);
+            CHECK(p0->page_id == 42);
+            CHECK(p0->work_id == 7);
+            CHECK(p0->composite_png.empty());
+            CHECK(p0->dom_model.summary.status == "reviewed");
+            CHECK(!p0->dom_model.summary.needs_review);
+            CHECK(p0->dom_model.metrics.needs_review_nodes == 0);
+        }
+        const auto* p1 = std::get_if<PageRerenderedPayload>(&got[1].payload);
+        CHECK(!got[1].ok && p1 != nullptr);
+        if (p1) {
+            CHECK(p1->review_only);
+            CHECK(p1->page_id == 43);
+            CHECK(got[1].error == "db locked");
+        }
+    }
+}
+#endif
+
+void test_studio_app_catalog_sync_behavior() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = false,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    LaunchOptions opts;
+    opts.demo_mode = true;
+    opts.width = 1280u;
+    opts.height = 800u;
+
+    StudioApp app;
+    app.init(ctx, nullptr, opts);
+
+    const etch::Vec2 vp{1280.0f, 800.0f};
+    auto step_frame = [&]() {
+        etch::begin_frame(ctx, {.viewport_w = 1280u, .viewport_h = 800u, .dt_seconds = 1.0f / 60.0f});
+        app.tick_and_render(1.0f / 60.0f, vp);
+        etch::end_frame(ctx);
+    };
+    step_frame();
+
+    // Baseline demo state: work #1 has review_count=1, reviewed_count=17; page #101 needs_review=true; stats.needs_review=2
+    CHECK(app.state().works[0].id == 1);
+    CHECK(app.state().works[0].review_count == 1);
+    CHECK(app.state().works[0].reviewed_count == 17);
+    CHECK(app.state().pages[0].id == 101 && app.state().pages[0].needs_review);
+    CHECK(app.state().stats.needs_review == 2);
+
+    // 1. PageRerenderedPayload (review_only) marking page #101 reviewed must sync pages, works, stats, toast, and active_dom immediately
+    {
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<PageRerenderedPayload>();
+        p.page_id = 101;
+        p.work_id = 1;
+        p.review_only = true;
+        p.dom_model = *app.state().active_dom;
+        p.dom_model.summary.status = "reviewed";
+        p.dom_model.summary.needs_review = false;
+        p.dom_model.summary.updated_at = "2026-12-07T09:00:00Z";
+        p.dom_model.metrics.needs_review_nodes = 0;
+        for (auto& n : p.dom_model.nodes) n.uncertainty.needs_review = false;
+        app.bridge().post_event(std::move(ev));
+    }
+    step_frame();
+    CHECK(app.state().pages[0].status == "reviewed");
+    CHECK(!app.state().pages[0].needs_review);
+    CHECK(app.state().works[0].review_count == 0);
+    CHECK(app.state().works[0].reviewed_count == 18);
+    CHECK(app.state().stats.needs_review == 1);
+    CHECK(app.state().active_dom->summary.status == "reviewed");
+    CHECK(!app.state().toasts.empty() && app.state().toasts.back().title == "已标记已审");
+
+    // Exercise reviewed UI states in Left Dock Pages (all + review_only) and Right Dock Bubble tab
+    app.state().left_tab = LeftDockTab::Pages;
+    app.state().right_tab = RightDockTab::Bubble;
+    app.state().pages_review_only = false;
+    step_frame();
+    app.state().pages_review_only = true;
+    step_frame();
+    app.state().pages_review_only = false;
+
+    // 2. PageRetranslatedPayload flipping page #101 back to needs_review=true must sync catalog back
+    {
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<PageRetranslatedPayload>();
+        p.page_id = 101;
+        p.work_id = 1;
+        p.dom_model = *app.state().active_dom;
+        p.dom_model.summary.status = "translated";
+        p.dom_model.summary.needs_review = true;
+        p.dom_model.metrics.needs_review_nodes = 2;
+        app.bridge().post_event(std::move(ev));
+    }
+    step_frame();
+    CHECK(app.state().pages[0].status == "translated");
+    CHECK(app.state().pages[0].needs_review);
+    CHECK(app.state().works[0].review_count == 1);
+    CHECK(app.state().works[0].reviewed_count == 17);
+    CHECK(app.state().stats.needs_review == 2);
+
+    // 3. PageFullLoadedPayload with reviewed summary must sync catalog too
+    {
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<PageFullLoadedPayload>();
+        p.page_id = 101;
+        p.work_id = 1;
+        p.dom_model = *app.state().active_dom;
+        p.dom_model.summary.status = "reviewed";
+        p.dom_model.summary.needs_review = false;
+        p.dom_model.metrics.needs_review_nodes = 0;
+        app.bridge().post_event(std::move(ev));
+    }
+    step_frame();
+    CHECK(app.state().pages[0].status == "reviewed");
+    CHECK(!app.state().pages[0].needs_review);
+    CHECK(app.state().works[0].review_count == 0);
+    CHECK(app.state().works[0].reviewed_count == 18);
+    CHECK(app.state().stats.needs_review == 1);
+
+    // 4. WorkRenamedPayload updates title and refreshes narrative dossier immediately
+    {
+        const uint32_t rev_before = app.inlay_panels().narrative_revision();
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<WorkRenamedPayload>();
+        p.work_id = 1;
+        p.work.id = 1;
+        p.work.title = "棱镜战线 · 重制版";
+        app.bridge().post_event(std::move(ev));
+        step_frame();
+        CHECK(app.state().works[0].title == "棱镜战线 · 重制版");
+        CHECK(app.inlay_panels().narrative_revision() != rev_before);
+    }
+
+    // 5. PersonasUpdatedPayload immediately reconciles stats.characters & stats.glossary_size
+    {
+        const int before_chars = app.state().stats.characters;
+        const int before_gloss = app.state().stats.glossary_size;
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<PersonasUpdatedPayload>();
+        p.work_id = 1;
+        p.label = "glossary";
+        p.personas = app.state().personas;
+        p.personas.characters.push_back(Character{.id = 99, .work_id = 1, .name_raw = "シン", .name_target = "真"});
+        p.personas.glossary.push_back(GlossaryTerm{.id = 99, .work_id = 1, .source_term = "光輪", .target_term = "光轮"});
+        app.bridge().post_event(std::move(ev));
+        step_frame();
+        CHECK(app.state().stats.characters == before_chars + 1);
+        CHECK(app.state().stats.glossary_size == before_gloss + 1);
+    }
+
+    // 6. PageDeletedPayload immediately updates pages, work counts, and stats without waiting for refetch
+    {
+        const size_t before_pages = app.state().pages.size();
+        const int before_work_pages = app.state().works[0].page_count;
+        const int before_stats_pages = app.state().stats.pages;
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<PageDeletedPayload>();
+        p.page_id = 104;
+        p.work_id = 1;
+        app.bridge().post_event(std::move(ev));
+        step_frame();
+        CHECK(app.state().pages.size() == before_pages - 1u);
+        CHECK(app.state().works[0].page_count == before_work_pages - 1);
+        CHECK(app.state().stats.pages == before_stats_pages - 1);
+    }
+
+    // 7. WorkDeletedPayload immediately removes work and decrements stats without waiting for bootstrap
+    {
+        const size_t before_works = app.state().works.size();
+        const int before_stats_works = app.state().stats.works;
+        const int before_stats_pages = app.state().stats.pages;
+        const int before_stats_rev = app.state().stats.needs_review;
+        DaemonEvent ev;
+        ev.ok = true;
+        auto& p = ev.payload.emplace<WorkDeletedPayload>();
+        p.work_id = 2; // page_count=16, review_count=1
+        app.bridge().post_event(std::move(ev));
+        step_frame();
+        CHECK(app.state().works.size() == before_works - 1u);
+        CHECK(app.state().stats.works == before_stats_works - 1);
+        CHECK(app.state().stats.pages == before_stats_pages - 16);
+        CHECK(app.state().stats.needs_review == before_stats_rev - 1);
+    }
+
+    app.shutdown();
+
+#ifdef _WIN32
+    // 8. Live-mode end-to-end: fast /review click, dirty /rerender click, no-selection /review click,
+    //    HTTP 500 optimistic revert, and running-job completed_units catalog refresh
+    {
+        WSADATA wsa = {};
+        CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listen_sock != INVALID_SOCKET);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(listen(listen_sock, 16) == 0);
+        sockaddr_in bound = {};
+        int bound_len = sizeof(bound);
+        CHECK(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+        const uint16_t port = ntohs(bound.sin_port);
+
+        std::atomic<bool> stop_srv{false};
+        std::atomic<bool> fail_review{false};
+        std::atomic<int> pages_hits{0};
+        std::atomic<int> health_hits{0};
+        std::atomic<int> dom_hits{0};
+        std::atomic<int> review_hits{0};
+        std::atomic<int> rerender_hits{0};
+        std::thread srv([listen_sock, &stop_srv, &fail_review, &pages_hits, &health_hits, &dom_hits, &review_hits, &rerender_hits]() {
+            u_long nonblock = 1;
+            ioctlsocket(listen_sock, FIONBIO, &nonblock);
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                SOCKET client = accept(listen_sock, nullptr, nullptr);
+                if (client == INVALID_SOCKET) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                u_long blocking = 0;
+                ioctlsocket(client, FIONBIO, &blocking);
+                std::string req;
+                char buf[4096];
+                size_t content_len = 0u;
+                size_t hdr_end = std::string::npos;
+                for (;;) {
+                    const int n = recv(client, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                    if (hdr_end == std::string::npos) {
+                        hdr_end = req.find("\r\n\r\n");
+                        if (hdr_end != std::string::npos) {
+                            const size_t cl_pos = req.find("Content-Length:");
+                            if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                                content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl_pos + 15, nullptr, 10));
+                            }
+                        }
+                    }
+                    if (hdr_end != std::string::npos && req.size() >= hdr_end + 4u + content_len) {
+                        break;
+                    }
+                }
+                std::string status_line = "HTTP/1.1 200 OK";
+                std::string body = "{}";
+                if (req.find("GET /api/v1/health") == 0u) {
+                    health_hits.fetch_add(1, std::memory_order_relaxed);
+                    body = R"({"status":"ok","engine_connected":true})";
+                } else if (req.find("GET /api/v1/pages?work_id=22") == 0u) {
+                    pages_hits.fetch_add(1, std::memory_order_relaxed);
+                    body = R"({"pages":[{"id":701,"work_id":22,"filename":"001.png","status":"translated","needs_review":true,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},{"id":702,"work_id":22,"filename":"002.png","status":"reviewed","needs_review":false,"total_nodes":1,"bit_exact_unmasked_ratio":1.0}]})";
+                } else if (req.find("GET /api/v1/pages/701/dom") == 0u) {
+                    dom_hits.fetch_add(1, std::memory_order_relaxed);
+                    body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"translated","needs_review":true,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"原文1","uncertainty":{"needs_review":true}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"target_text":"原文2","uncertainty":{"needs_review":true}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":2,"bit_exact_unmasked_ratio":1.0}}})";
+                } else if (req.find("POST /api/v1/pages/701/review") == 0u) {
+                    review_hits.fetch_add(1, std::memory_order_relaxed);
+                    if (fail_review.load(std::memory_order_acquire)) {
+                        status_line = "HTTP/1.1 500 Internal Server Error";
+                        body = R"({"error":"simulated review write failure"})";
+                    } else {
+                        body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"reviewed","needs_review":false,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"原文1","uncertainty":{"needs_review":false}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"target_text":"原文2","uncertainty":{"needs_review":false}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":0,"bit_exact_unmasked_ratio":1.0}}})";
+                    }
+                } else if (req.find("POST /api/v1/pages/701/rerender") == 0u) {
+                    rerender_hits.fetch_add(1, std::memory_order_relaxed);
+                    body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"reviewed","needs_review":false,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"改稿后","uncertainty":{"needs_review":false}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"target_text":"原文2","uncertainty":{"needs_review":false}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":0,"render_ms":12.4,"bit_exact_unmasked_ratio":1.0}}})";
+                } else if (req.find("GET /api/v1/works/22/personas") == 0u) {
+                    body = R"({"characters":[],"relations":[],"glossary":[]})";
+                } else if (req.find("GET /api/v1/works") == 0u) {
+                    body = R"({"works":[{"id":22,"title":"Live Job Work","page_count":2,"review_count":1,"reviewed_count":1}]})";
+                } else if (req.find("GET /api/v1/stats") == 0u) {
+                    body = R"({"works":1,"pages":2,"needs_review":1})";
+                } else if (req.find("GET /api/v1/jobs") == 0u) {
+                    body = R"({"version":1,"jobs":[]})";
+                } else if (req.find("GET /api/v1/sources") == 0u) {
+                    body = R"({"sources":[],"builtin":[]})";
+                } else if (req.find("GET /api/v1/setup/status") == 0u) {
+                    body = R"({"ready":true,"runtime_ready":true,"models_ready":true})";
+                }
+                const std::string resp =
+                    status_line + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                send(client, resp.data(), static_cast<int>(resp.size()), 0);
+                closesocket(client);
+            }
+            closesocket(listen_sock);
+        });
+
+        constexpr uint32_t kLiveW = 1440u;
+        constexpr uint32_t kLiveH = 1100u;
+        const etch::Vec2 live_vp{static_cast<float>(kLiveW), static_cast<float>(kLiveH)};
+
+        LaunchOptions live_opts;
+        live_opts.demo_mode = false;
+        live_opts.server_url = "http://127.0.0.1:" + std::to_string(port);
+        live_opts.width = kLiveW;
+        live_opts.height = kLiveH;
+
+        StudioApp live_app;
+        live_app.init(ctx, nullptr, live_opts);
+        auto step_live = [&](etch::Vec2 ptr = {NAN, NAN}, bool down = false) {
+            etch::begin_frame(ctx, {
+                .viewport_w = kLiveW,
+                .viewport_h = kLiveH,
+                .dt_seconds = 1.0f / 60.0f,
+                .pointer_pos = ptr,
+                .pointer_down = down,
+            });
+            live_app.tick_and_render(1.0f / 60.0f, live_vp);
+            etch::end_frame(ctx);
+        };
+        auto click_element = [&](uint32_t elem_id) {
+            step_live();
+            const etch::Rect b = etch::element_bounds(elem_id);
+            CHECK(b.w > 10.0f && b.h > 10.0f);
+            const etch::Vec2 center{b.x + b.w * 0.5f, b.y + b.h * 0.5f};
+            step_live(center, false);
+            step_live(center, true);
+            step_live(center, false);
+        };
+
+        // Drain initial startup bootstrap -> auto-selects work 22 -> fetches pages -> loads page 701
+        const auto boot_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while ((!live_app.state().active_dom.has_value() || live_app.state().pages.empty()) &&
+               std::chrono::steady_clock::now() < boot_deadline) {
+            step_live();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        step_live();
+        CHECK(live_app.state().active_dom.has_value());
+        CHECK(live_app.state().selected_page_id == 701);
+        CHECK(live_app.state().pages[0].needs_review);
+        CHECK(live_app.state().works[0].review_count == 1);
+        CHECK(live_app.state().stats.needs_review == 1);
+        CHECK(etch::automation_assert_node(ctx, {.label_contains = etch::str_lit("标记已审")}));
+
+        // 8a. Click "标记已审" with clean draft -> fast /review path (zero /rerender), immediate optimistic sync, UI flips to "已审核"
+        click_element(etch::id("prismt_btn_mark_rev"));
+        CHECK(live_app.state().active_dom->summary.status == "reviewed");
+        CHECK(!live_app.state().active_dom->summary.needs_review);
+        CHECK(live_app.state().active_dom->metrics.needs_review_nodes == 0);
+        CHECK(live_app.state().pages[0].status == "reviewed");
+        CHECK(!live_app.state().pages[0].needs_review);
+        CHECK(live_app.state().works[0].review_count == 0);
+        CHECK(live_app.state().works[0].reviewed_count == 2);
+        CHECK(live_app.state().stats.needs_review == 0);
+
+        const auto rev_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((review_hits.load() < 1 || live_app.state().busy_rerender) &&
+               std::chrono::steady_clock::now() < rev_deadline) {
+            step_live();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        step_live();
+        CHECK(review_hits.load() == 1);
+        CHECK(rerender_hits.load() == 0);
+        CHECK(etch::automation_assert_node(ctx, {.label_contains = etch::str_lit("已审核")}));
+
+        // 8b. Reset page 701 to needs_review=true with NO selected node (selected_node_idx = -1) -> clicking "标记已审" STILL uses fast /review!
+        live_app.state().selected_node_idx = -1;
+        {
+            PageSummary unrev = live_app.state().active_dom->summary;
+            unrev.status = "translated";
+            unrev.needs_review = true;
+            live_app.state().sync_page_summary_into_catalog(unrev);
+            live_app.state().active_dom->metrics.needs_review_nodes = 1;
+            live_app.state().node_draft.dirty = false;
+        }
+        click_element(etch::id("prismt_btn_mark_rev"));
+        const auto rev2_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((review_hits.load() < 2 || live_app.state().busy_rerender) &&
+               std::chrono::steady_clock::now() < rev2_deadline) {
+            step_live();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(review_hits.load() == 2);
+        CHECK(rerender_hits.load() == 0);
+
+        // 8c. Dirty draft + click "标记已审" -> takes full /rerender path (NOT /review)
+        live_app.state().selected_node_idx = 0;
+        step_live();
+        copy_str_to_buf("改稿后", live_app.state().node_draft.target_text, sizeof(live_app.state().node_draft.target_text));
+        live_app.state().node_draft.dirty = true;
+        click_element(etch::id("prismt_btn_mark_rev"));
+        const auto rerender_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((rerender_hits.load() < 1 || live_app.state().busy_rerender) &&
+               std::chrono::steady_clock::now() < rerender_deadline) {
+            step_live();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(rerender_hits.load() == 1);
+        CHECK(review_hits.load() == 2);
+
+        // 8d. HTTP 500 on /review triggers fetch_page_full + fetch_pages + refresh_bootstrap to revert optimistic state
+        {
+            PageSummary unrev = live_app.state().active_dom->summary;
+            unrev.status = "translated";
+            unrev.needs_review = true;
+            live_app.state().sync_page_summary_into_catalog(unrev);
+            live_app.state().active_dom->metrics.needs_review_nodes = 2;
+            live_app.state().node_draft.dirty = false;
+        }
+        const int dom_before_err = dom_hits.load();
+        const int pages_before_err = pages_hits.load();
+        const int health_before_err = health_hits.load();
+        fail_review.store(true, std::memory_order_release);
+        click_element(etch::id("prismt_btn_mark_rev"));
+        const auto revert_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((dom_hits.load() <= dom_before_err ||
+                pages_hits.load() <= pages_before_err ||
+                health_hits.load() <= health_before_err ||
+                !live_app.state().pages[0].needs_review) &&
+               std::chrono::steady_clock::now() < revert_deadline) {
+            step_live();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        step_live();
+        fail_review.store(false, std::memory_order_release);
+        CHECK(dom_hits.load() > dom_before_err);
+        CHECK(pages_hits.load() > pages_before_err);
+        CHECK(health_hits.load() > health_before_err);
+        CHECK(live_app.state().pages[0].needs_review);
+        CHECK(live_app.state().works[0].review_count == 1);
+
+        // 8e. Running job completed_units advancement triggers fetch_pages + refresh_bootstrap
+        const int baseline_health = health_hits.load();
+        const int baseline_pages = pages_hits.load();
+
+        live_app.state().selected_work_id = 22;
+        live_app.state().clear_preview();
+        live_app.state().last_active_job_id = "job_multi_22";
+        live_app.state().last_active_job_status = "running";
+        live_app.state().last_active_job_completed_units = 1;
+
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            auto& p = ev.payload.emplace<JobsUpdatedPayload>();
+            JobSnapshot running;
+            running.id = "job_multi_22";
+            running.status = "running";
+            running.work_id = 22;
+            running.total_units = 4;
+            running.completed_units = 2;
+            p.active_job = running;
+            p.jobs = {running};
+            live_app.bridge().post_event(std::move(ev));
+        }
+
+        const auto sync_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((health_hits.load() <= baseline_health || pages_hits.load() <= baseline_pages) &&
+               std::chrono::steady_clock::now() < sync_deadline) {
+            step_live();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(live_app.state().last_active_job_completed_units == 2);
+        CHECK(health_hits.load() > baseline_health);
+        CHECK(pages_hits.load() > baseline_pages);
+
+        live_app.shutdown();
+        stop_srv.store(true, std::memory_order_release);
+        srv.join();
+        WSACleanup();
+    }
+#endif
+
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
+void test_settings_modal_tabs_and_controls() {
+    using namespace prismt;
+
+    etch::Context* ctx = etch::create_context({
+        .max_prims_per_frame = 4096u,
+        .headless = true,
+        .respect_reduced_motion = true,
+    });
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+
+    constexpr uint32_t kW = 1440u;
+    constexpr uint32_t kH = 900u;
+    const etch::Vec2 vp{static_cast<float>(kW), static_cast<float>(kH)};
+
+    LaunchOptions opts;
+    opts.demo_mode = true;
+    opts.initial_modal = ActiveModal::Settings;
+    opts.width = kW;
+    opts.height = kH;
+
+    StudioApp app;
+    app.init(ctx, nullptr, opts);
+
+    auto step = [&](etch::Vec2 ptr = {NAN, NAN}, bool down = false) {
+        etch::begin_frame(ctx, {
+            .viewport_w = kW,
+            .viewport_h = kH,
+            .dt_seconds = 1.0f / 60.0f,
+            .pointer_pos = ptr,
+            .pointer_down = down,
+        });
+        app.tick_and_render(1.0f / 60.0f, vp);
+        etch::end_frame(ctx);
+    };
+    auto click_id = [&](uint32_t elem_id) {
+        step();
+        const etch::Rect b = etch::element_bounds(elem_id);
+        CHECK(b.w > 8.0f && b.h > 8.0f);
+        const etch::Vec2 center{b.x + b.w * 0.5f, b.y + b.h * 0.5f};
+        step(center, false);
+        step(center, true);
+        step(center, false);
+        step();
+    };
+
+    for (int i = 0; i < 16; ++i) step();
+    CHECK(app.state().active_modal == ActiveModal::Settings);
+    CHECK(app.state().settings_draft.active_tab == SettingsTab::Model);
+    CHECK(etch::element_bounds(etch::id("prismt_set_llm_url")).w > 100.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_set_preserve_art")).h > 10.0f);
+
+    // Tab 1: Performance & Concurrency
+    click_id(etch::id("prismt_set_nav_perf"));
+    CHECK(app.state().settings_draft.active_tab == SettingsTab::Performance);
+    CHECK(etch::element_bounds(etch::id("prismt_conc_inc")).w > 10.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_llm_conc_inc")).w > 10.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_set_batch")).w > 100.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_set_timeout")).w > 100.0f);
+    const int before_llm_conc = app.state().settings_draft.llm_max_concurrency;
+    click_id(etch::id("prismt_llm_conc_inc"));
+    CHECK(app.state().settings_draft.llm_max_concurrency == before_llm_conc + 1);
+    click_id(etch::id_index(etch::id("prismt_set_timeout_pre"), 2u)); // 300s
+    CHECK(app.state().settings_draft.timeout_s == 300);
+
+    // Tab 2: Appearance & General
+    click_id(etch::id("prismt_set_nav_general"));
+    CHECK(app.state().settings_draft.active_tab == SettingsTab::General);
+    CHECK(etch::element_bounds(etch::id("prismt_set_lang_zh")).w > 30.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_set_lang")).w > 100.0f);
+    click_id(etch::id_index(etch::id("prismt_set_tlang_pre"), 1u)); // en
+    CHECK(std::string_view(app.state().settings_draft.target_lang) == "en");
+
+    // Tab 3: Network & Service (proxy + service URL always visible)
+    click_id(etch::id("prismt_set_nav_network"));
+    CHECK(app.state().settings_draft.active_tab == SettingsTab::Network);
+    CHECK(etch::element_bounds(etch::id("prismt_set_proxy")).w > 100.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_set_url")).w > 100.0f);
+    CHECK(etch::element_bounds(etch::id("prismt_set_reconn")).w > 60.0f);
+
+    // Back to Tab 0: Model
+    click_id(etch::id("prismt_set_nav_model"));
+    CHECK(app.state().settings_draft.active_tab == SettingsTab::Model);
+
+    app.shutdown();
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
 }
 
 int main() {
@@ -2275,6 +3163,12 @@ int main() {
 #endif
     test_canvas_busy_scope_for_active_job();
     test_import_preview_and_completion_flow();
+    test_studio_state_catalog_sync_units();
+#ifdef _WIN32
+    test_daemon_bridge_mark_page_reviewed();
+#endif
+    test_studio_app_catalog_sync_behavior();
+    test_settings_modal_tabs_and_controls();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);

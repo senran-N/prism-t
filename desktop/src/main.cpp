@@ -63,6 +63,7 @@ void print_usage() {
         "  --tab <name>          Right inspector tab: bubble | narrative | quality\n"
         "  --left-tab <name>     Left dock tab: works | pages | sources\n"
         "  --modal <name>        Open modal on launch: about | settings | import\n"
+        "  --settings-tab <name> Initial settings tab: model | performance | general | network\n"
         "  --palette             Open Command Palette on launch\n"
         "  --jobs                Open Jobs & Activity drawer on launch\n"
         "  --burst               Trigger CommitImpact burst (ideal for --headless)\n"
@@ -219,6 +220,19 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             else {
                 attach_parent_console_if_needed();
                 std::fprintf(stderr, "Unknown --modal '%s' (expected about|settings|import)\n", v);
+                return false;
+            }
+        } else if (arg == "--settings-tab") {
+            const char* v = next_val("--settings-tab");
+            if (!v) return false;
+            const std::string_view sv(v);
+            if (sv == "model") opts.initial_settings_tab = prismt::SettingsTab::Model;
+            else if (sv == "performance" || sv == "perf") opts.initial_settings_tab = prismt::SettingsTab::Performance;
+            else if (sv == "general" || sv == "appearance") opts.initial_settings_tab = prismt::SettingsTab::General;
+            else if (sv == "network" || sv == "net") opts.initial_settings_tab = prismt::SettingsTab::Network;
+            else {
+                attach_parent_console_if_needed();
+                std::fprintf(stderr, "Unknown --settings-tab '%s' (expected model|performance|general|network)\n", v);
                 return false;
             }
         } else if (arg == "--palette") {

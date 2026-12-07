@@ -825,6 +825,125 @@ void StudioApp::render_settings_modal_(float opacity) {
     const uint32_t kBackdropId = etch::id("prismt_set_backdrop");
     const uint32_t kCardId = etch::id("prismt_set_card");
 
+    const bool eng_ok = state_.setup_status.runtime_ready || state_.health.engine_connected;
+    auto format_gpu_summary = [&]() -> std::string {
+        const std::string& gname = state_.health.gpu_name;
+        if (!gname.empty()) {
+            const bool has_unit = (gname.find("GB") != std::string::npos) || (gname.find("MB") != std::string::npos);
+            if (!has_unit && state_.health.vram_total_mb > 0) {
+                char buf[96] = {};
+                std::snprintf(buf, sizeof(buf), "%s · %.1f GB",
+                              gname.c_str(), static_cast<double>(state_.health.vram_total_mb) / 1024.0);
+                return std::string(buf);
+            }
+            return gname;
+        }
+        if (!state_.health.active_device.empty()) {
+            return state_.health.active_device;
+        }
+        return std::string(tr_device_option(lang, state_.health.device));
+    };
+    const std::string gpu_summary = format_gpu_summary();
+
+    auto begin_settings_card = [&](etch::Str title, etch::Str meta, etch::Color accent, etch::Color border_override = {}) {
+        etch::begin_box({
+            .axis = etch::Axis::Col,
+            .width = etch::Sizing::grow(),
+            .padding = etch::Padding::xy(14.0f, 11.0f),
+            .gap = 8.0f,
+            .background = palette_.canvas,
+            .border_color = (border_override.a > 0u) ? border_override : palette_.border,
+            .border_width = 1.0f,
+            .radius = etch::Corners::all(10.0f),
+            .continuous_corners = true,
+        });
+        etch::begin_box({
+            .axis = etch::Axis::Row,
+            .width = etch::Sizing::grow(),
+            .gap = 7.0f,
+            .align_y = etch::AlignY::Center,
+        });
+        etch::box({
+            .width = etch::Sizing::fixed(3.0f),
+            .height = etch::Sizing::fixed(13.0f),
+            .background = accent,
+            .radius = etch::Corners::all(1.5f),
+        });
+        etch::text(title, {
+            .color = palette_.ink,
+            .font_size_px = 12.0f,
+            .font_id = fonts_.bold,
+            .letter_spacing = 0.25f,
+            .wrap = false,
+        });
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        if (meta.chars && meta.length > 0u) {
+            etch::text(meta, {
+                .color = palette_.ink_muted,
+                .font_size_px = 10.5f,
+                .font_id = fonts_.mono,
+                .wrap = false,
+                .ellipsis = true,
+                .opentype_flags = etch::OpenTypeFlag_TabularNums,
+            });
+        }
+        etch::end_box();
+    };
+
+    auto card_divider = [&]() {
+        etch::box({
+            .width = etch::Sizing::grow(),
+            .height = etch::Sizing::fixed(1.0f),
+            .background = palette_.border,
+        });
+    };
+
+    const etch::Color switch_off_bg = palette_.dark
+        ? etch::Color::rgb_hex(0x2B2752)
+        : etch::Color::rgb_hex(0xDCD9EE);
+    const etch::Color switch_thumb = palette_.dark
+        ? etch::Color::rgb_hex(0xF5F4FF)
+        : etch::Color::white();
+
+    auto render_pipeline_option = [&](uint32_t sw_id, etch::Str label, etch::Str hint, bool* value, etch::Color accent) {
+        etch::begin_box({
+            .axis = etch::Axis::Row,
+            .width = etch::Sizing::grow(),
+            .gap = 12.0f,
+            .align_y = etch::AlignY::Center,
+        });
+        etch::begin_box({
+            .axis = etch::Axis::Col,
+            .width = etch::Sizing::grow(),
+            .gap = 2.0f,
+        });
+        etch::text(label, {
+            .color = palette_.ink,
+            .font_size_px = 12.0f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        etch::text(hint, {
+            .color = palette_.ink_muted,
+            .font_size_px = 10.8f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+        etch::toggle_switch({
+            .id = sw_id,
+            .value = value,
+            .track_width_px = 36.0f,
+            .track_height_px = 20.0f,
+            .on_color = accent,
+            .off_color = switch_off_bg,
+            .thumb_color = switch_thumb,
+            .border_color = palette_.border_strong,
+            .border_width = 1.0f,
+        });
+        etch::end_box();
+    };
+
     etch::push_layer({.opacity = opacity});
     etch::begin_box({
         .id = kBackdropId,
@@ -846,8 +965,8 @@ void StudioApp::render_settings_modal_(float opacity) {
     etch::BoxDesc card = {};
     card.id = kCardId;
     card.axis = etch::Axis::Col;
-    card.width = etch::Sizing::fixed(std::min(650.0f, state_.viewport.x - 40.0f));
-    card.height = etch::Sizing::fixed(std::min(680.0f, state_.viewport.y - 56.0f));
+    card.width = etch::Sizing::fixed(std::min(760.0f, std::max(540.0f, state_.viewport.x - 40.0f)));
+    card.height = etch::Sizing::fixed(std::min(580.0f, std::max(420.0f, state_.viewport.y - 56.0f)));
     card.background = palette_.surface;
     card.border_color = palette_.dark ? palette_.primary : palette_.ink;
     card.border_width = 1.5f;
@@ -867,6 +986,7 @@ void StudioApp::render_settings_modal_(float opacity) {
         .has_label = true,
     });
 
+    // Header bar (44 px)
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
@@ -879,451 +999,891 @@ void StudioApp::render_settings_modal_(float opacity) {
         .border_sides = {0.0f, 0.0f, 0.0f, 1.0f},
     });
     etch::icon({.icon_id = icons_.settings, .size_px = 16.0f, .color = palette_.primary});
-    etch::text(tr(lang, "工作室与模型设置", "STUDIO, ENGINE & LLM SETTINGS"), {
+    etch::text(tr(lang, "设置", "SETTINGS"), {
         .color = palette_.ink,
-        .font_size_px = 13.0f,
+        .font_size_px = 13.5f,
         .font_id = fonts_.bold,
-        .letter_spacing = 0.6f,
+        .letter_spacing = (lang == UiLang::En) ? 0.8f : 0.4f,
+        .wrap = false,
     });
+    if (lang == UiLang::Zh) {
+        etch::text(etch::str_lit("/ SETTINGS"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 10.5f,
+            .font_id = fonts_.mono,
+            .letter_spacing = 0.6f,
+            .wrap = false,
+        });
+    }
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
     if (comic_button(etch::id("prismt_set_x"), etch::Str{}, icons_.close, ComicBtnStyle::Ghost, palette_, fonts_, nullptr, state_.viewport, false, 26.0f)) {
         close_modal();
     }
     etch::end_box();
 
+    // Main split row: left vertical category rail + spacious right content pane
     etch::begin_box({
-        .id = etch::id("prismt_set_body"),
+        .axis = etch::Axis::Row,
+        .width = etch::Sizing::grow(),
+        .height = etch::Sizing::grow(),
+        .clip_children = true,
+    });
+
+    // Left navigation rail (168 px fixed)
+    etch::begin_box({
+        .id = etch::id("prismt_set_rail"),
+        .axis = etch::Axis::Col,
+        .width = etch::Sizing::fixed(168.0f),
+        .height = etch::Sizing::grow(),
+        .padding = etch::Padding::all(10.0f),
+        .gap = 4.0f,
+        .background = palette_.chrome,
+        .border_color = palette_.border,
+        .border_sides = {0.0f, 1.0f, 0.0f, 0.0f},
+    });
+
+    struct SettingsNavSpec {
+        SettingsTab tab;
+        uint32_t id;
+        uint16_t icon;
+        const char* zh;
+        const char* en;
+    };
+    const std::array<SettingsNavSpec, 4> nav_items = {{
+        {SettingsTab::Model,       etch::id("prismt_set_nav_model"),   icons_.sparkles, "翻译与模型", "Model & AI"},
+        {SettingsTab::Performance, etch::id("prismt_set_nav_perf"),    icons_.zap,      "性能与并发", "Performance"},
+        {SettingsTab::General,     etch::id("prismt_set_nav_general"), icons_.sliders,  "外观与常规", "Appearance"},
+        {SettingsTab::Network,     etch::id("prismt_set_nav_network"), icons_.globe,    "网络与服务", "Network"},
+    }};
+
+    for (const auto& item : nav_items) {
+        const bool active = (sd.active_tab == item.tab);
+        const bool hov = etch::hovered(item.id);
+        if (hov) etch::set_cursor(etch::Cursor::Hand);
+
+        etch::begin_box({
+            .id = item.id,
+            .axis = etch::Axis::Row,
+            .width = etch::Sizing::grow(),
+            .height = etch::Sizing::fixed(38.0f),
+            .padding = etch::Padding::xy(9.0f, 0.0f),
+            .gap = 8.0f,
+            .align_y = etch::AlignY::Center,
+            .background = active ? palette_.surface : etch::Color::transparent(),
+            .border_color = active ? palette_.border_strong : etch::Color::transparent(),
+            .border_width = active ? 1.0f : 0.0f,
+            .radius = etch::Corners::all(8.0f),
+            .focusable = true,
+            .continuous_corners = true,
+            .hover_background = active ? palette_.surface : palette_.subtle_tint,
+        });
+        etch::box({
+            .width = etch::Sizing::fixed(3.0f),
+            .height = etch::Sizing::fixed(18.0f),
+            .background = active ? palette_.impact : etch::Color::transparent(),
+            .radius = etch::Corners::all(1.5f),
+        });
+        etch::icon({
+            .icon_id = item.icon,
+            .size_px = 14.5f,
+            .color = active ? palette_.primary : (hov ? palette_.ink : palette_.ink_muted),
+        });
+        etch::text(etch::str_cstr((lang == UiLang::Zh) ? item.zh : item.en), {
+            .color = active ? palette_.ink : palette_.ink_secondary,
+            .font_size_px = 12.5f,
+            .font_id = active ? fonts_.bold : fonts_.sans,
+            .wrap = false,
+            .ellipsis = true,
+        });
+        etch::end_box();
+
+        if (etch::clicked(item.id)) {
+            sd.active_tab = item.tab;
+        }
+    }
+
+    etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::grow()});
+
+    // Subtle bottom connection & hardware status card on left rail
+    etch::begin_box({
+        .axis = etch::Axis::Col,
+        .width = etch::Sizing::grow(),
+        .padding = etch::Padding::xy(10.0f, 9.0f),
+        .gap = 5.0f,
+        .background = palette_.surface,
+        .border_color = palette_.border,
+        .border_width = 1.0f,
+        .radius = etch::Corners::all(8.0f),
+        .continuous_corners = true,
+    });
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
+    etch::box({
+        .width = etch::Sizing::fixed(7.0f),
+        .height = etch::Sizing::fixed(7.0f),
+        .background = eng_ok ? palette_.emerald : palette_.amber,
+        .radius = etch::Corners::all(999.0f),
+    });
+    etch::text(eng_ok ? tr(lang, "本地引擎已就绪", "Engine Ready")
+                      : tr(lang, "本地引擎未连接", "Engine Offline"), {
+        .color = palette_.ink,
+        .font_size_px = 11.0f,
+        .font_id = fonts_.bold,
+        .wrap = false,
+        .ellipsis = true,
+    });
+    etch::end_box();
+    if (!gpu_summary.empty()) {
+        etch::text(to_etch_str(gpu_summary), {
+            .color = palette_.ink_muted,
+            .font_size_px = 10.0f,
+            .font_id = fonts_.mono,
+            .wrap = false,
+            .ellipsis = true,
+            .opentype_flags = etch::OpenTypeFlag_TabularNums,
+        });
+    }
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .align_y = etch::AlignY::Center});
+    const bool llm_ok = state_.health.llm_configured || sd.bundle.llm_configured || (sd.llm_base_url[0] != '\0');
+    etch::box({
+        .width = etch::Sizing::fixed(6.0f),
+        .height = etch::Sizing::fixed(6.0f),
+        .background = llm_ok ? palette_.primary : palette_.ink_muted,
+        .radius = etch::Corners::all(999.0f),
+    });
+    etch::text(llm_ok ? tr(lang, "LLM 已配置", "LLM Ready")
+                      : tr(lang, "LLM 未配置", "No LLM Set"), {
+        .color = palette_.ink_secondary,
+        .font_size_px = 10.0f,
+        .font_id = fonts_.mono,
+        .wrap = false,
+        .ellipsis = true,
+    });
+    etch::end_box();
+    etch::end_box(); // end status card
+
+    etch::end_box(); // end left rail
+
+    // Right content pane (scrollable, spacious)
+    etch::begin_box({
+        .id = etch::id_index(etch::id("prismt_set_body"), static_cast<uint32_t>(sd.active_tab)),
         .axis = etch::Axis::Col,
         .width = etch::Sizing::grow(),
         .height = etch::Sizing::grow(),
-        .padding = etch::Padding::all(16.0f),
-        .gap = 12.0f,
+        .padding = etch::Padding::xy(18.0f, 14.0f),
+        .gap = 11.0f,
         .background = palette_.surface,
         .clip_children = true,
         .scroll_y = true,
     });
 
-    // 1. Interface Settings
-    zed_section_header(tr(lang, "界面设置", "INTERFACE"),
-                       tr(lang, "即时生效", "INSTANT"),
-                       palette_, fonts_, palette_.primary);
+    if (sd.active_tab == SettingsTab::Model) {
+        // Tab 0: Translation & Model
+        const std::string key_meta = sd.bundle.llm_api_key_set
+            ? (std::string(tr_cstr(lang, "已存密钥: ", "KEY: ")) + sd.bundle.llm_api_key_masked)
+            : std::string(tr_cstr(lang, "未设密钥", "NO KEY"));
+        begin_settings_card(tr(lang, "翻译服务与模型凭证", "MODEL ENDPOINT & CREDENTIALS"),
+                            to_etch_str(key_meta), palette_.impact);
 
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 8.0f});
-    etch::begin_box({.axis = etch::Axis::Row, .gap = 6.0f, .align_y = etch::AlignY::Center});
-    etch::text(tr(lang, "语言", "Language"), {.color = palette_.ink_secondary, .font_size_px = 11.5f, .font_id = fonts_.bold});
-    if (modal_chip(etch::id("prismt_set_lang_zh"), etch::str_lit("简体中文"),
-                   state_.ui_lang == UiLang::Zh, palette_.primary, palette_, fonts_)) {
-        set_language(UiLang::Zh, true);
-    }
-    if (modal_chip(etch::id("prismt_set_lang_en"), etch::str_lit("English"),
-                   state_.ui_lang == UiLang::En, palette_.primary, palette_, fonts_)) {
-        set_language(UiLang::En, true);
-    }
-    etch::end_box();
-
-    etch::begin_box({.axis = etch::Axis::Row, .gap = 6.0f, .align_y = etch::AlignY::Center});
-    etch::text(tr(lang, "主题", "Theme"), {.color = palette_.ink_secondary, .font_size_px = 11.5f, .font_id = fonts_.bold});
-    if (modal_chip(etch::id("prismt_set_th_light"), tr(lang, "浅色", "Light"),
-                   !state_.dark_mode, palette_.primary, palette_, fonts_)) {
-        if (state_.dark_mode) toggle_theme();
-    }
-    if (modal_chip(etch::id("prismt_set_th_dark"), tr(lang, "深色", "Dark"),
-                   state_.dark_mode, palette_.primary, palette_, fonts_)) {
-        if (!state_.dark_mode) toggle_theme();
-    }
-    etch::end_box();
-
-    etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
-    if (etch::checkbox({
-            .id = etch::id("prismt_set_vfx_chk"),
-            .label = tr(lang, "界面动效", "Animations"),
-            .checked = &state_.vfx_enabled,
-            .box_size_px = 15.0f,
-            .font_size_px = 12.0f,
-            .accent = palette_.impact,
-        })) {
-        fx_.set_enabled(state_.vfx_enabled);
-    }
-    etch::end_box();
-
-    // 2. Translation Model (LLM)
-    const std::string key_meta = sd.bundle.llm_api_key_set
-        ? (std::string(tr_cstr(lang, "已存密钥: ", "KEY: ")) + sd.bundle.llm_api_key_masked)
-        : std::string(tr_cstr(lang, "未设密钥", "NO KEY"));
-    zed_section_header(tr(lang, "翻译模型 (LLM)", "TRANSLATION MODEL (LLM)"),
-                       to_etch_str(key_meta), palette_, fonts_, palette_.impact);
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 5.0f});
-    for (size_t i = 0u; i < kLlmProviderPresets.size(); ++i) {
-        const auto& pr = kLlmProviderPresets[i];
-        if (modal_chip(etch::id_index(etch::id("prismt_set_prov"), static_cast<uint32_t>(i)),
-                       etch::str_cstr(pr.name),
-                       sd.builtin_provider_idx == static_cast<int>(i), palette_.impact, palette_, fonts_)) {
-            sd.builtin_provider_idx = static_cast<int>(i);
-            sd.preset_idx = -1;
-            copy_str_to_buf(pr.base_url, sd.llm_base_url, sizeof(sd.llm_base_url));
-            copy_str_to_buf(pr.default_model, sd.llm_model, sizeof(sd.llm_model));
-            sd.llm_vision = pr.supports_vision;
-        }
-    }
-    etch::end_box();
-
-    std::vector<size_t> extra_presets;
-    extra_presets.reserve(sd.bundle.local_presets.size());
-    for (size_t i = 0u; i < sd.bundle.local_presets.size(); ++i) {
-        const auto& pr = sd.bundle.local_presets[i];
-        bool is_builtin_dup = false;
-        for (const auto& bp : kLlmProviderPresets) {
-            if (pr.base_url == bp.base_url && pr.model_id == bp.default_model) {
-                is_builtin_dup = true;
-                break;
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 6.0f});
+        for (size_t i = 0u; i < kLlmProviderPresets.size(); ++i) {
+            const auto& pr = kLlmProviderPresets[i];
+            if (modal_chip(etch::id_index(etch::id("prismt_set_prov"), static_cast<uint32_t>(i)),
+                           etch::str_cstr(pr.name),
+                           sd.builtin_provider_idx == static_cast<int>(i), palette_.impact, palette_, fonts_)) {
+                sd.builtin_provider_idx = static_cast<int>(i);
+                sd.preset_idx = -1;
+                copy_str_to_buf(pr.base_url, sd.llm_base_url, sizeof(sd.llm_base_url));
+                copy_str_to_buf(pr.default_model, sd.llm_model, sizeof(sd.llm_model));
+                sd.llm_vision = pr.supports_vision;
             }
         }
-        if (!is_builtin_dup) {
-            extra_presets.push_back(i);
-        }
-    }
+        etch::end_box();
 
-    if (!extra_presets.empty()) {
-        char extra_lbl[64] = {};
-        if (lang == UiLang::Zh) {
-            std::snprintf(extra_lbl, sizeof(extra_lbl),
-                          sd.show_local_presets ? "收起已发现本地模型 (%zu)" : "展开已发现本地模型 (%zu)",
-                          extra_presets.size());
-        } else {
-            std::snprintf(extra_lbl, sizeof(extra_lbl),
-                          sd.show_local_presets ? "Hide Local Models (%zu)" : "Show Local Models (%zu)",
-                          extra_presets.size());
-        }
-        if (modal_chip(etch::id("prismt_set_local_pre_tog"), etch::str_cstr(extra_lbl),
-                       sd.show_local_presets, palette_.primary, palette_, fonts_)) {
-            sd.show_local_presets = !sd.show_local_presets;
-        }
-        if (sd.show_local_presets) {
-            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 5.0f});
-            for (size_t idx : extra_presets) {
-                const auto& pr = sd.bundle.local_presets[idx];
-                if (modal_chip(etch::id_index(etch::id("prismt_set_pre"), static_cast<uint32_t>(idx)),
-                               to_etch_str(pr.display_name.empty() ? pr.model_id : pr.display_name),
-                               sd.preset_idx == static_cast<int>(idx), palette_.primary, palette_, fonts_)) {
-                    sd.preset_idx = static_cast<int>(idx);
-                    sd.builtin_provider_idx = -1;
-                    copy_str_to_buf(pr.base_url, sd.llm_base_url, sizeof(sd.llm_base_url));
-                    copy_str_to_buf(pr.model_id, sd.llm_model, sizeof(sd.llm_model));
-                    sd.llm_vision = pr.supports_vision;
+        std::vector<size_t> extra_presets;
+        extra_presets.reserve(sd.bundle.local_presets.size());
+        for (size_t i = 0u; i < sd.bundle.local_presets.size(); ++i) {
+            const auto& pr = sd.bundle.local_presets[i];
+            bool is_builtin_dup = false;
+            for (const auto& bp : kLlmProviderPresets) {
+                if (pr.base_url == bp.base_url && pr.model_id == bp.default_model) {
+                    is_builtin_dup = true;
+                    break;
                 }
             }
-            etch::end_box();
+            if (!is_builtin_dup) {
+                extra_presets.push_back(i);
+            }
         }
-    }
 
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f});
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
-    etch::text(tr(lang, "接口地址 (Base URL)", "BASE URL"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    etch::text_input(modal_input_desc(etch::id("prismt_set_llm_url"), sd.llm_base_url, sizeof(sd.llm_base_url),
-                                      etch::str_lit("https://api.openai.com/v1"), palette_, fonts_));
-    etch::end_box();
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::fixed(210.0f), .gap = 4.0f});
-    etch::text(tr(lang, "模型 ID", "MODEL ID"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    etch::text_input(modal_input_desc(etch::id("prismt_set_llm_mod"), sd.llm_model, sizeof(sd.llm_model),
-                                      etch::str_lit("gpt-4.1-mini"), palette_, fonts_));
-    etch::end_box();
-    etch::end_box();
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Bottom});
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
-    etch::text(tr(lang, "API 密钥（留空则保留已存密钥）", "API KEY (LEAVE BLANK TO KEEP STORED)"),
-               {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    const std::string stored_ph = std::string(tr_cstr(lang, "已保存：", "Stored: ")) + sd.bundle.llm_api_key_masked;
-    auto key_d = modal_input_desc(etch::id("prismt_set_llm_key"), sd.llm_api_key, sizeof(sd.llm_api_key),
-                                  sd.bundle.llm_api_key_set ? to_etch_str(stored_ph) : etch::str_lit("sk-..."),
-                                  palette_, fonts_);
-    key_d.password = true;
-    etch::text_input(key_d);
-    etch::end_box();
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::fixed(104.0f), .gap = 4.0f});
-    etch::text(tr(lang, "目标语言", "TARGET LANG"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    etch::text_input(modal_input_desc(etch::id("prismt_set_lang"), sd.target_lang, sizeof(sd.target_lang),
-                                      etch::str_lit("zh-CN"), palette_, fonts_));
-    etch::end_box();
-    etch::checkbox({
-        .id = etch::id("prismt_set_clr_key"),
-        .label = tr(lang, "清除密钥", "Clear Key"),
-        .checked = &sd.clear_api_key,
-        .box_size_px = 15.0f,
-        .font_size_px = 11.5f,
-        .accent = palette_.danger,
-    });
-    etch::end_box();
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 6.0f});
-    etch::text(tr(lang, "推理深度：", "REASONING:"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    for (size_t i = 0u; i < kReasoningEfforts.size(); ++i) {
-        if (modal_chip(etch::id_index(etch::id("prismt_set_eff"), static_cast<uint32_t>(i)),
-                       str_sv(tr_reasoning_effort(lang, kReasoningEfforts[i])), sd.reasoning_effort_idx == static_cast<int>(i),
-                       palette_.primary, palette_, fonts_)) {
-            sd.reasoning_effort_idx = static_cast<int>(i);
-        }
-    }
-    etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
-    float batch_f = static_cast<float>(sd.batch_size);
-    if (etch::slider({
-            .id = etch::id("prismt_set_batch"),
-            .label = tr(lang, "批大小", "Batch"),
-            .value = &batch_f,
-            .min_value = 4.0f,
-            .max_value = 64.0f,
-            .step = 4.0f,
-            .format = "%.0f",
-            .width = etch::Sizing::fixed(160.0f),
-            .height_px = 24.0f,
-            .fill_color = palette_.primary,
-            .text_color = palette_.ink_secondary,
-            .track_color = palette_.chrome,
-            .thumb_color = palette_.impact,
-        })) {
-        sd.batch_size = static_cast<int>(batch_f + 0.5f);
-    }
-    etch::end_box();
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 14.0f, .wrap = true});
-    etch::checkbox({.id = etch::id("prismt_set_vis"), .label = tr(lang, "视觉多模态翻译", "Vision Multimodal"), .checked = &sd.llm_vision, .box_size_px = 15.0f, .font_size_px = 12.0f, .accent = palette_.primary});
-    etch::checkbox({.id = etch::id("prismt_set_pre"), .label = tr(lang, "源文预转录通道", "Source Prepass"), .checked = &sd.llm_prepass, .box_size_px = 15.0f, .font_size_px = 12.0f, .accent = palette_.primary});
-    etch::checkbox({.id = etch::id("prismt_set_aud"), .label = tr(lang, "整页视觉二审", "Vision Audit"), .checked = &sd.llm_audit, .box_size_px = 15.0f, .font_size_px = 12.0f, .accent = palette_.impact});
-    etch::end_box();
-
-    if (sd.test_result.has_value()) {
-        const auto& tres = *sd.test_result;
-        const etch::Color col = tres.ok ? palette_.emerald : palette_.danger;
-        etch::begin_box({
-            .axis = etch::Axis::Row,
-            .width = etch::Sizing::grow(),
-            .padding = etch::Padding::xy(10.0f, 8.0f),
-            .gap = 8.0f,
-            .align_y = etch::AlignY::Center,
-            .background = with_alpha(col, palette_.dark ? 42u : 24u),
-            .border_color = col,
-            .border_width = 1.0f,
-            .radius = etch::Corners::all(7.0f),
-        });
-        etch::icon({.icon_id = tres.ok ? icons_.check_circle : icons_.alert_circle, .size_px = 15.0f, .color = col});
-        char res_buf[192] = {};
-        if (tres.ok) {
+        if (!extra_presets.empty()) {
+            char extra_lbl[64] = {};
             if (lang == UiLang::Zh) {
-                std::snprintf(res_buf, sizeof(res_buf), "已连接 %s · 耗时 %lld ms（推理: %s）",
-                              tres.model.c_str(), static_cast<long long>(tres.latency_ms),
-                              tres.reasoning_effort.empty() ? "omit" : tres.reasoning_effort.c_str());
+                std::snprintf(extra_lbl, sizeof(extra_lbl),
+                              sd.show_local_presets ? "收起已发现本地模型 (%zu)" : "展开已发现本地模型 (%zu)",
+                              extra_presets.size());
             } else {
-                std::snprintf(res_buf, sizeof(res_buf), "Connected to %s in %lld ms (effort: %s)",
-                              tres.model.c_str(), static_cast<long long>(tres.latency_ms),
-                              tres.reasoning_effort.empty() ? "omit" : tres.reasoning_effort.c_str());
+                std::snprintf(extra_lbl, sizeof(extra_lbl),
+                              sd.show_local_presets ? "Hide Discovered Local Models (%zu)" : "Show Discovered Local Models (%zu)",
+                              extra_presets.size());
             }
-        } else {
-            std::snprintf(res_buf, sizeof(res_buf), "%s%s",
-                          tr_cstr(lang, "LLM 连通性测试失败：", "LLM Probe Error: "),
-                          tres.error.c_str());
-        }
-        etch::text(etch::str_cstr(res_buf), {
-            .color = palette_.ink,
-            .font_size_px = 11.5f,
-            .font_id = fonts_.mono,
-            .wrap = true,
-            .opentype_flags = etch::OpenTypeFlag_TabularNums,
-        });
-        etch::end_box();
-    }
-
-    // 3. Network Proxy
-    zed_section_header(tr(lang, "网络代理", "NETWORK PROXY"),
-                       tr(lang, "LLM / 模型下载 / 在线源", "LLM / MODELS / SOURCES"),
-                       palette_, fonts_, palette_.cyan);
-
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
-    etch::text(tr(lang, "HTTP / SOCKS5 代理地址（留空使用系统直连）", "HTTP / SOCKS5 PROXY URL (LEAVE BLANK FOR DIRECT)"),
-               {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    etch::text_input(modal_input_desc(etch::id("prismt_set_proxy"), sd.proxy_url, sizeof(sd.proxy_url),
-                                      etch::str_lit("http://127.0.0.1:7890  /  socks5://127.0.0.1:1080"), palette_, fonts_));
-    etch::end_box();
-
-    // 4. Engine & Visual Models
-    zed_section_header(tr(lang, "引擎与视觉模型", "ENGINE & VISUAL MODELS"),
-                       to_etch_str(state_.health.gpu_name.empty() ? state_.health.active_device : state_.health.gpu_name),
-                       palette_, fonts_, palette_.cyan);
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Bottom});
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
-    etch::text(tr(lang, "计算设备", "COMPUTE DEVICE"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    etch::begin_box({.axis = etch::Axis::Row, .gap = 5.0f});
-    for (size_t i = 0u; i < kDeviceOptions.size(); ++i) {
-        if (modal_chip(etch::id_index(etch::id("prismt_set_dev"), static_cast<uint32_t>(i)),
-                       str_sv(tr_device_option(lang, kDeviceOptions[i])), sd.device_idx == static_cast<int>(i),
-                       palette_.cyan, palette_, fonts_)) {
-            sd.device_idx = static_cast<int>(i);
-        }
-    }
-    etch::end_box();
-    etch::end_box();
-
-    etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::fixed(140.0f), .gap = 5.0f});
-    char conc_lbl[32] = {};
-    if (lang == UiLang::Zh) {
-        std::snprintf(conc_lbl, sizeof(conc_lbl), "并发页数: %d", sd.max_concurrency);
-    } else {
-        std::snprintf(conc_lbl, sizeof(conc_lbl), "CONCURRENCY: %d", sd.max_concurrency);
-    }
-    etch::text(etch::str_cstr(conc_lbl), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-    etch::begin_box({.axis = etch::Axis::Row, .gap = 6.0f});
-    if (comic_button(etch::id("prismt_conc_dec"), etch::str_lit("-"), etch::kInvalidIcon, ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, sd.max_concurrency <= 1, 26.0f)) {
-        sd.max_concurrency = std::max(1, sd.max_concurrency - 1);
-    }
-    if (comic_button(etch::id("prismt_conc_inc"), etch::str_lit("+"), etch::kInvalidIcon, ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, sd.max_concurrency >= 8, 26.0f)) {
-        sd.max_concurrency = std::min(8, sd.max_concurrency + 1);
-    }
-    etch::end_box();
-    etch::end_box();
-    etch::end_box();
-
-    {
-        const auto& ss = state_.setup_status;
-        etch::begin_box({
-            .axis = etch::Axis::Col,
-            .width = etch::Sizing::grow(),
-            .padding = etch::Padding::all(10.0f),
-            .gap = 7.0f,
-            .background = palette_.canvas,
-            .border_color = (state_.setup_loaded && !ss.ready) ? palette_.amber : palette_.border,
-            .border_width = 1.0f,
-            .radius = etch::Corners::all(8.0f),
-        });
-        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true});
-        const bool eng_ok = ss.runtime_ready || state_.health.engine_connected;
-        comic_badge(eng_ok ? tr(lang, "视觉引擎已就绪", "Runtime Ready") : tr(lang, "视觉引擎待安装", "Runtime Missing"),
-                    with_alpha(eng_ok ? palette_.emerald : palette_.amber, 32u),
-                    eng_ok ? palette_.emerald : palette_.amber,
-                    with_alpha(eng_ok ? palette_.emerald : palette_.amber, 140u), fonts_);
-        for (const auto& m : ss.models) {
-            const etch::Color mc = m.ready ? palette_.emerald : palette_.amber;
-            const std::string mlbl = (m.name.empty() ? m.id : m.name) + (m.ready ? " ✓" : "");
-            comic_badge(to_etch_str(mlbl), with_alpha(mc, 26u), mc, with_alpha(mc, 120u), fonts_);
-        }
-        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
-        if (!ss.installing) {
-            if (comic_button(etch::id("prismt_set_setup_go"),
-                             ss.ready ? tr(lang, "检查 / 修复模型", "Verify / Repair") : tr(lang, "一键安装 / 补齐", "Install / Download"),
-                             icons_.download, ss.ready ? ComicBtnStyle::Secondary : ComicBtnStyle::Accent,
-                             palette_, fonts_, &fx_, state_.viewport, false, 26.0f)) {
-                trigger_setup_install_();
+            if (modal_chip(etch::id("prismt_set_local_pre_tog"), etch::str_cstr(extra_lbl),
+                           sd.show_local_presets, palette_.primary, palette_, fonts_)) {
+                sd.show_local_presets = !sd.show_local_presets;
+            }
+            if (sd.show_local_presets) {
+                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 5.0f});
+                for (size_t idx : extra_presets) {
+                    const auto& pr = sd.bundle.local_presets[idx];
+                    if (modal_chip(etch::id_index(etch::id("prismt_set_pre"), static_cast<uint32_t>(idx)),
+                                   to_etch_str(pr.display_name.empty() ? pr.model_id : pr.display_name),
+                                   sd.preset_idx == static_cast<int>(idx), palette_.primary, palette_, fonts_)) {
+                        sd.preset_idx = static_cast<int>(idx);
+                        sd.builtin_provider_idx = -1;
+                        copy_str_to_buf(pr.base_url, sd.llm_base_url, sizeof(sd.llm_base_url));
+                        copy_str_to_buf(pr.model_id, sd.llm_model, sizeof(sd.llm_model));
+                        sd.llm_vision = pr.supports_vision;
+                    }
+                }
+                etch::end_box();
             }
         }
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
+        etch::text(tr(lang, "接口地址 (Base URL)", "BASE URL"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        auto url_d = modal_input_desc(etch::id("prismt_set_llm_url"), sd.llm_base_url, sizeof(sd.llm_base_url),
+                                      etch::str_lit("https://api.openai.com/v1"), palette_, fonts_);
+        url_d.background = palette_.surface;
+        etch::text_input(url_d);
+        etch::end_box();
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::fixed(200.0f), .gap = 4.0f});
+        etch::text(tr(lang, "模型 ID", "MODEL ID"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        auto mod_d = modal_input_desc(etch::id("prismt_set_llm_mod"), sd.llm_model, sizeof(sd.llm_model),
+                                      etch::str_lit("gpt-4.1-mini"), palette_, fonts_);
+        mod_d.background = palette_.surface;
+        etch::text_input(mod_d);
+        etch::end_box();
         etch::end_box();
 
-        if (ss.installing) {
-            etch::text(ss.message.empty() ? tr(lang, "正在安装视觉引擎与模型权重...", "Installing visual runtime and models...") : to_etch_str(ss.message), {
-                .color = palette_.ink_secondary,
-                .font_size_px = 11.0f,
-                .font_id = fonts_.mono,
-                .wrap = true,
-            });
-            etch::progress_bar({
-                .id = etch::id("prismt_set_setup_bar"),
-                .fraction = static_cast<float>(std::clamp(ss.progress, 0.05, 1.0)),
-                .width = etch::Sizing::grow(),
-                .height = etch::Sizing::fixed(6.0f),
-                .radius = etch::Corners::all(3.0f),
-                .track_color = palette_.chrome,
-                .fill_color = palette_.impact,
-            });
-        } else if (!ss.error.empty()) {
-            etch::text(to_etch_str(ss.error), {
-                .color = palette_.danger,
-                .font_size_px = 10.5f,
-                .font_id = fonts_.mono,
-                .wrap = true,
-            });
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 12.0f, .align_y = etch::AlignY::Bottom});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
+        etch::text(tr(lang, "API 密钥（留空则保留已存密钥）", "API KEY (LEAVE BLANK TO KEEP STORED)"),
+                   {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        const std::string stored_ph = std::string(tr_cstr(lang, "已保存：", "Stored: ")) + sd.bundle.llm_api_key_masked;
+        auto key_d = modal_input_desc(etch::id("prismt_set_llm_key"), sd.llm_api_key, sizeof(sd.llm_api_key),
+                                      sd.bundle.llm_api_key_set ? to_etch_str(stored_ph) : etch::str_lit("sk-..."),
+                                      palette_, fonts_);
+        key_d.background = palette_.surface;
+        key_d.password = true;
+        etch::text_input(key_d);
+        etch::end_box();
+        etch::begin_box({.axis = etch::Axis::Row, .height = etch::Sizing::fixed(31.0f), .align_y = etch::AlignY::Center});
+        if (modal_chip(etch::id("prismt_set_clr_key"), tr(lang, "清除密钥", "Clear Key"),
+                       sd.clear_api_key, palette_.danger, palette_, fonts_)) {
+            sd.clear_api_key = !sd.clear_api_key;
         }
         etch::end_box();
-    }
-
-    // 5. Collapsible Advanced Connection Settings (collapsed by default!)
-    {
-        const uint32_t kAdvToggleId = etch::id("prismt_set_adv_toggle");
-        const bool hov = etch::hovered(kAdvToggleId);
-        if (hov) etch::set_cursor(etch::Cursor::Hand);
-        etch::begin_box({
-            .id = kAdvToggleId,
-            .axis = etch::Axis::Row,
-            .width = etch::Sizing::grow(),
-            .height = etch::Sizing::fixed(28.0f),
-            .padding = etch::Padding::xy(8.0f, 0.0f),
-            .gap = 6.0f,
-            .align_y = etch::AlignY::Center,
-            .background = hov ? palette_.subtle_tint : palette_.chrome,
-            .border_color = palette_.border,
-            .border_width = 1.0f,
-            .radius = etch::Corners::all(7.0f),
-            .focusable = true,
-        });
-        etch::icon({.icon_id = sd.show_advanced_connection ? icons_.chevron_down : icons_.chevron_right,
-                    .size_px = 12.0f, .color = palette_.ink_muted});
-        etch::text(tr(lang, "高级连接设置（远程服务与访问令牌）", "Advanced Connection Settings (Remote Service & Token)"), {
-            .color = palette_.ink_secondary,
-            .font_size_px = 11.0f,
-            .font_id = fonts_.bold,
-        });
         etch::end_box();
-        if (etch::clicked(kAdvToggleId)) {
-            sd.show_advanced_connection = !sd.show_advanced_connection;
-        }
+        etch::end_box(); // end Card 1
 
-        if (sd.show_advanced_connection) {
+        // Card 2: Pipeline options
+        begin_settings_card(tr(lang, "翻译管线策略", "PIPELINE OPTIONS"),
+                            tr(lang, "按需启用", "OPT-IN"), palette_.primary);
+        render_pipeline_option(
+            etch::id("prismt_set_vis"),
+            tr(lang, "视觉多模态翻译", "Vision Multimodal"),
+            tr(lang, "将气泡截图与页面画面直接送入多模态模型，提升语境与情绪准确度",
+               "Send bubble crops and full-page context to vision-capable models for richer fidelity"),
+            &sd.llm_vision, palette_.primary);
+        card_divider();
+        render_pipeline_option(
+            etch::id("prismt_set_pre"),
+            tr(lang, "源文预转录通道", "Source Prepass"),
+            tr(lang, "在章节翻译前先用视觉模型精准转写原文，减少复杂手写体 OCR 漏字",
+               "Transcribe source lines with a vision model before running chapter localization"),
+            &sd.llm_prepass, palette_.primary);
+        card_divider();
+        render_pipeline_option(
+            etch::id("prismt_set_aud"),
+            tr(lang, "整页视觉二审", "Vision Audit"),
+            tr(lang, "成稿后结合整页画面复查气泡对应关系、人称称谓与漏翻项",
+               "Run a full-page visual verification pass to catch omissions and speaker mismatches"),
+            &sd.llm_audit, palette_.impact);
+        card_divider();
+        render_pipeline_option(
+            etch::id("prismt_set_preserve_art"),
+            tr(lang, "保护画面装饰文字", "Preserve Art & Decorative Text"),
+            tr(lang, "保留服饰印花、纹身、背景招牌等纯装饰文字，不破坏原画构图",
+               "Leave tattoos, clothing prints, and decorative in-art lettering untouched"),
+            &sd.preserve_art_text, palette_.cyan);
+        etch::end_box(); // end Card 2
+
+        if (sd.test_result.has_value()) {
+            const auto& tres = *sd.test_result;
+            const etch::Color col = tres.ok ? palette_.emerald : palette_.danger;
             etch::begin_box({
-                .axis = etch::Axis::Col,
+                .axis = etch::Axis::Row,
                 .width = etch::Sizing::grow(),
-                .padding = etch::Padding::all(10.0f),
+                .padding = etch::Padding::xy(12.0f, 9.0f),
                 .gap = 8.0f,
-                .background = palette_.canvas,
-                .border_color = palette_.border,
+                .align_y = etch::AlignY::Center,
+                .background = with_alpha(col, palette_.dark ? 42u : 22u),
+                .border_color = col,
                 .border_width = 1.0f,
                 .radius = etch::Corners::all(8.0f),
             });
-            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f});
-            etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
-            etch::text(tr(lang, "服务地址", "SERVICE URL"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-            etch::text_input(modal_input_desc(etch::id("prismt_set_url"), sd.server_url, sizeof(sd.server_url),
-                                              etch::str_lit("http://127.0.0.1:3090"), palette_, fonts_));
-            etch::end_box();
-            etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
-            etch::text(tr(lang, "访问令牌", "ACCESS TOKEN"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
-            auto tok_d = modal_input_desc(etch::id("prismt_set_tok"), sd.admin_token, sizeof(sd.admin_token),
-                                          tr(lang, "自动从本地读取", "Auto-discovered locally"), palette_, fonts_);
-            tok_d.password = true;
-            etch::text_input(tok_d);
-            etch::end_box();
-            etch::end_box();
-
-            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f});
-            if (comic_button(etch::id("prismt_set_reconn"), tr(lang, "应用地址并重连", "Apply & Reconnect"), icons_.refresh,
-                             ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport, false, 28.0f)) {
-                state_.demo_mode = false;
-                state_.server_url = sd.server_url;
-                state_.admin_token = sd.admin_token;
-                bridge_.set_endpoint(state_.server_url, state_.admin_token);
-                bridge_.start(ctx_, !state_.headless_mode);
-                bridge_.refresh_bootstrap();
-                bridge_.fetch_settings();
-                push_toast_(tr_cstr(lang, "服务地址已更新", "Service Endpoint Updated"), state_.server_url, ToastLevel::Info);
+            etch::icon({.icon_id = tres.ok ? icons_.check_circle : icons_.alert_circle, .size_px = 15.0f, .color = col});
+            char res_buf[224] = {};
+            if (tres.ok) {
+                if (lang == UiLang::Zh) {
+                    std::snprintf(res_buf, sizeof(res_buf), "已连接 %s · 耗时 %lld ms（推理: %s）",
+                                  tres.model.c_str(), static_cast<long long>(tres.latency_ms),
+                                  tres.reasoning_effort.empty() ? "omit" : tres.reasoning_effort.c_str());
+                } else {
+                    std::snprintf(res_buf, sizeof(res_buf), "Connected to %s in %lld ms (effort: %s)",
+                                  tres.model.c_str(), static_cast<long long>(tres.latency_ms),
+                                  tres.reasoning_effort.empty() ? "omit" : tres.reasoning_effort.c_str());
+                }
+            } else {
+                std::snprintf(res_buf, sizeof(res_buf), "%s%s",
+                              tr_cstr(lang, "LLM 连通性测试失败：", "LLM Probe Error: "),
+                              tres.error.c_str());
             }
-            etch::end_box();
+            etch::text(etch::str_cstr(res_buf), {
+                .color = palette_.ink,
+                .font_size_px = 11.5f,
+                .font_id = fonts_.mono,
+                .wrap = true,
+                .opentype_flags = etch::OpenTypeFlag_TabularNums,
+            });
             etch::end_box();
         }
+    } else if (sd.active_tab == SettingsTab::Performance) {
+        // Tab 1: Performance & Concurrency
+        // Card 1: Compute Device
+        begin_settings_card(tr(lang, "计算加速设备", "COMPUTE DEVICE"),
+                            tr(lang, "硬件检测", "DETECTED"), palette_.cyan);
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 7.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 6.0f});
+        for (size_t i = 0u; i < kDeviceOptions.size(); ++i) {
+            if (modal_chip(etch::id_index(etch::id("prismt_set_dev"), static_cast<uint32_t>(i)),
+                           str_sv(tr_device_option(lang, kDeviceOptions[i])), sd.device_idx == static_cast<int>(i),
+                           palette_.cyan, palette_, fonts_)) {
+                sd.device_idx = static_cast<int>(i);
+            }
+        }
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        if (!gpu_summary.empty()) {
+            comic_badge(to_etch_str(gpu_summary),
+                        with_alpha(palette_.cyan, palette_.dark ? 42u : 22u),
+                        palette_.dark ? palette_.cyan : palette_.ink,
+                        with_alpha(palette_.cyan, 120u), fonts_);
+        }
+        etch::end_box();
+        etch::text(tr(lang, "自动模式优先启用 CUDA / DirectML 加速；切换设备后会自动平滑重启本地视觉引擎",
+                      "Auto selects CUDA or DirectML when available; changing device restarts the local visual engine"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box(); // end Card 1
+
+        // Card 2: Concurrency & Throughput
+        begin_settings_card(tr(lang, "并发与吞吐控制", "CONCURRENCY & THROUGHPUT"),
+                            tr(lang, "显存与限流调优", "TUNING"), palette_.primary);
+
+        // 2a. Local visual concurrency (max_concurrency 1-8)
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 5.0f});
+        etch::text(tr(lang, "本地视觉并发页数", "Local Visual Concurrency"), {
+            .color = palette_.ink,
+            .font_size_px = 12.5f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        {
+            char val_buf[24] = {};
+            std::snprintf(val_buf, sizeof(val_buf), (lang == UiLang::Zh) ? "%d 页" : "%d pg", sd.max_concurrency);
+            comic_badge(etch::str_cstr(val_buf), palette_.subtle_tint, palette_.primary, palette_.border_strong, fonts_);
+        }
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        if (comic_button(etch::id("prismt_conc_dec"), etch::str_lit("-"), etch::kInvalidIcon,
+                         ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, sd.max_concurrency <= 1, 26.0f)) {
+            sd.max_concurrency = std::max(1, sd.max_concurrency - 1);
+        }
+        if (comic_button(etch::id("prismt_conc_inc"), etch::str_lit("+"), etch::kInvalidIcon,
+                         ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, sd.max_concurrency >= 8, 26.0f)) {
+            sd.max_concurrency = std::min(8, sd.max_concurrency + 1);
+        }
+        etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
+        static constexpr std::array<int, 4> kLocalConcPresets = {1, 2, 4, 8};
+        for (size_t i = 0u; i < kLocalConcPresets.size(); ++i) {
+            char pb[8] = {};
+            std::snprintf(pb, sizeof(pb), "%d", kLocalConcPresets[i]);
+            if (modal_chip(etch::id_index(etch::id("prismt_conc_pre"), static_cast<uint32_t>(i)),
+                           etch::str_cstr(pb), sd.max_concurrency == kLocalConcPresets[i],
+                           palette_.primary, palette_, fonts_)) {
+                sd.max_concurrency = kLocalConcPresets[i];
+            }
+        }
+        etch::end_box();
+        etch::text(tr(lang, "多页任务同时分析/去字的页数；6GB 显存推荐 1~2，12GB+ 可开 3~4",
+                      "Pages analyzed and inpainted simultaneously; 1-2 for 6GB VRAM, 3-4 for 12GB+"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+
+        card_divider();
+
+        // 2b. LLM max concurrency (llm_max_concurrency 1-16)
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 5.0f});
+        etch::text(tr(lang, "LLM 并发请求数", "LLM Max Concurrency"), {
+            .color = palette_.ink,
+            .font_size_px = 12.5f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        {
+            char val_buf[24] = {};
+            std::snprintf(val_buf, sizeof(val_buf), (lang == UiLang::Zh) ? "%d 路" : "%d req", sd.llm_max_concurrency);
+            comic_badge(etch::str_cstr(val_buf), palette_.subtle_tint, palette_.impact, palette_.border_strong, fonts_);
+        }
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        if (comic_button(etch::id("prismt_llm_conc_dec"), etch::str_lit("-"), etch::kInvalidIcon,
+                         ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, sd.llm_max_concurrency <= 1, 26.0f)) {
+            sd.llm_max_concurrency = std::max(1, sd.llm_max_concurrency - 1);
+        }
+        if (comic_button(etch::id("prismt_llm_conc_inc"), etch::str_lit("+"), etch::kInvalidIcon,
+                         ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, sd.llm_max_concurrency >= 16, 26.0f)) {
+            sd.llm_max_concurrency = std::min(16, sd.llm_max_concurrency + 1);
+        }
+        etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
+        static constexpr std::array<int, 5> kLlmConcPresets = {1, 2, 4, 8, 12};
+        for (size_t i = 0u; i < kLlmConcPresets.size(); ++i) {
+            char pb[8] = {};
+            std::snprintf(pb, sizeof(pb), "%d", kLlmConcPresets[i]);
+            if (modal_chip(etch::id_index(etch::id("prismt_llm_conc_pre"), static_cast<uint32_t>(i)),
+                           etch::str_cstr(pb), sd.llm_max_concurrency == kLlmConcPresets[i],
+                           palette_.impact, palette_, fonts_)) {
+                sd.llm_max_concurrency = kLlmConcPresets[i];
+            }
+        }
+        etch::end_box();
+        etch::text(tr(lang, "整话翻译时并发调用 LLM 接口的上限；遇 API 限流可调低",
+                      "Maximum concurrent LLM API calls across a chapter window; lower if rate-limited"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+
+        card_divider();
+
+        // 2c. Batch size (llm_batch_size 4-64)
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 12.0f, .align_y = etch::AlignY::Center});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 3.0f});
+        etch::begin_box({.axis = etch::Axis::Row, .gap = 6.0f, .align_y = etch::AlignY::Center});
+        etch::text(tr(lang, "单批气泡合并上限", "Bubble Batch Size"), {
+            .color = palette_.ink,
+            .font_size_px = 12.5f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        {
+            char bb[24] = {};
+            std::snprintf(bb, sizeof(bb), (lang == UiLang::Zh) ? "%d 气泡" : "%d max", sd.batch_size);
+            comic_badge(etch::str_cstr(bb), palette_.surface, palette_.ink_secondary, palette_.border_strong, fonts_);
+        }
+        etch::end_box();
+        etch::text(tr(lang, "单次请求最多合并的气泡数", "Maximum bubbles merged into one LLM request"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+        float batch_f = static_cast<float>(std::clamp(sd.batch_size, 4, 64));
+        if (etch::slider({
+                .id = etch::id("prismt_set_batch"),
+                .label = tr(lang, "批大小", "Batch"),
+                .value = &batch_f,
+                .min_value = 4.0f,
+                .max_value = 64.0f,
+                .step = 4.0f,
+                .format = "%.0f",
+                .width = etch::Sizing::fixed(206.0f),
+                .height_px = 24.0f,
+                .fill_color = palette_.primary,
+                .text_color = palette_.ink_secondary,
+                .track_color = palette_.chrome,
+                .thumb_color = palette_.impact,
+            })) {
+            sd.batch_size = static_cast<int>(batch_f + 0.5f);
+        }
+        etch::end_box();
+
+        card_divider();
+
+        // 2d. LLM timeout (llm_timeout_seconds 30-600s + quick chips)
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 6.0f});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 12.0f, .align_y = etch::AlignY::Center});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
+        etch::text(tr(lang, "LLM 请求超时", "LLM Request Timeout"), {
+            .color = palette_.ink,
+            .font_size_px = 12.5f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        {
+            char tb[24] = {};
+            std::snprintf(tb, sizeof(tb), "%d s", sd.timeout_s);
+            comic_badge(etch::str_cstr(tb), palette_.surface, palette_.ink_secondary, palette_.border_strong, fonts_);
+        }
+        etch::end_box();
+        float timeout_f = static_cast<float>(std::clamp(sd.timeout_s, 30, 600));
+        if (etch::slider({
+                .id = etch::id("prismt_set_timeout"),
+                .label = tr(lang, "秒 (s)", "Seconds"),
+                .value = &timeout_f,
+                .min_value = 30.0f,
+                .max_value = 600.0f,
+                .step = 15.0f,
+                .format = "%.0f",
+                .width = etch::Sizing::fixed(206.0f),
+                .height_px = 24.0f,
+                .fill_color = palette_.primary,
+                .text_color = palette_.ink_secondary,
+                .track_color = palette_.chrome,
+                .thumb_color = palette_.impact,
+            })) {
+            sd.timeout_s = static_cast<int>(timeout_f + 0.5f);
+        }
+        etch::end_box();
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true});
+        etch::text(tr(lang, "快捷预设：", "Presets:"), {.color = palette_.ink_muted, .font_size_px = 11.0f, .font_id = fonts_.sans});
+        static constexpr std::array<int, 4> kTimeoutPresets = {60, 120, 300, 600};
+        for (size_t i = 0u; i < kTimeoutPresets.size(); ++i) {
+            char tpb[16] = {};
+            std::snprintf(tpb, sizeof(tpb), "%ds", kTimeoutPresets[i]);
+            if (modal_chip(etch::id_index(etch::id("prismt_set_timeout_pre"), static_cast<uint32_t>(i)),
+                           etch::str_cstr(tpb), sd.timeout_s == kTimeoutPresets[i],
+                           palette_.primary, palette_, fonts_)) {
+                sd.timeout_s = kTimeoutPresets[i];
+            }
+        }
+        etch::end_box();
+        etch::end_box();
+
+        card_divider();
+
+        // 2e. Reasoning effort
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 5.0f});
+        etch::text(tr(lang, "模型推理深度", "Reasoning Effort"), {
+            .color = palette_.ink,
+            .font_size_px = 12.5f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        for (size_t i = 0u; i < kReasoningEfforts.size(); ++i) {
+            if (modal_chip(etch::id_index(etch::id("prismt_set_eff"), static_cast<uint32_t>(i)),
+                           str_sv(tr_reasoning_effort(lang, kReasoningEfforts[i])),
+                           sd.reasoning_effort_idx == static_cast<int>(i),
+                           palette_.primary, palette_, fonts_)) {
+                sd.reasoning_effort_idx = static_cast<int>(i);
+            }
+        }
+        etch::end_box();
+        etch::text(tr(lang, "仅推理模型生效，开启会明显增加单页耗时",
+                      "Applies to reasoning models only; enabling significantly increases page latency"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+
+        etch::end_box(); // end Card 2
+
+        // Card 3: Visual Runtime & Local Models
+        {
+            const auto& ss = state_.setup_status;
+            char mcnt[32] = {};
+            if (!ss.models.empty()) {
+                std::snprintf(mcnt, sizeof(mcnt), "%d / %zu", ss.ready_model_count(), ss.models.size());
+            }
+            const etch::Color card_border = (state_.setup_loaded && !ss.ready) ? palette_.amber : palette_.border;
+            begin_settings_card(tr(lang, "视觉引擎与本地模型", "VISUAL RUNTIME & MODELS"),
+                                etch::str_cstr(mcnt), palette_.emerald, card_border);
+
+            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 5.0f});
+            comic_badge(eng_ok ? tr(lang, "视觉引擎已就绪", "Runtime Ready") : tr(lang, "视觉引擎待安装", "Runtime Missing"),
+                        with_alpha(eng_ok ? palette_.emerald : palette_.amber, 30u),
+                        eng_ok ? palette_.emerald : palette_.amber,
+                        with_alpha(eng_ok ? palette_.emerald : palette_.amber, 130u), fonts_);
+            for (const auto& m : ss.models) {
+                const etch::Color mc = m.ready ? palette_.emerald : palette_.amber;
+                const std::string mlbl = (m.name.empty() ? m.id : m.name) + (m.ready ? " ✓" : "");
+                comic_badge(to_etch_str(mlbl), with_alpha(mc, 24u), mc, with_alpha(mc, 120u), fonts_);
+            }
+            etch::end_box();
+
+            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 6.0f});
+            etch::text(tr(lang, "安装配置：", "Install Profile:"), {.color = palette_.ink_muted, .font_size_px = 11.0f, .font_id = fonts_.sans});
+            for (size_t i = 0u; i < kSetupProfiles.size(); ++i) {
+                const etch::Str plbl = (i == 0u) ? tr(lang, "自动", "Auto")
+                                     : ((i == 1u) ? etch::str_lit("CUDA") : etch::str_lit("CPU"));
+                if (modal_chip(etch::id_index(etch::id("prismt_set_setup_prof"), static_cast<uint32_t>(i)),
+                               plbl, state_.setup_profile_idx == static_cast<int>(i),
+                               palette_.primary, palette_, fonts_)) {
+                    state_.setup_profile_idx = static_cast<int>(i);
+                }
+            }
+            etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+            if (!ss.installing) {
+                if (comic_button(etch::id("prismt_set_setup_go"),
+                                 tr(lang, "一键安装 / 修复模型", "Install / Repair Models"),
+                                 icons_.download, ss.ready ? ComicBtnStyle::Secondary : ComicBtnStyle::Accent,
+                                 palette_, fonts_, &fx_, state_.viewport, false, 28.0f)) {
+                    trigger_setup_install_();
+                }
+            }
+            etch::end_box();
+
+            if (ss.installing) {
+                etch::text(ss.message.empty() ? tr(lang, "正在安装视觉引擎与模型权重...", "Installing visual runtime and models...") : to_etch_str(ss.message), {
+                    .color = palette_.ink_secondary,
+                    .font_size_px = 11.0f,
+                    .font_id = fonts_.mono,
+                    .wrap = true,
+                });
+                etch::progress_bar({
+                    .id = etch::id("prismt_set_setup_bar"),
+                    .fraction = static_cast<float>(std::clamp(ss.progress, 0.05, 1.0)),
+                    .width = etch::Sizing::grow(),
+                    .height = etch::Sizing::fixed(6.0f),
+                    .radius = etch::Corners::all(3.0f),
+                    .track_color = palette_.chrome,
+                    .fill_color = palette_.impact,
+                });
+            } else if (!ss.error.empty()) {
+                etch::text(to_etch_str(ss.error), {
+                    .color = palette_.danger,
+                    .font_size_px = 10.5f,
+                    .font_id = fonts_.mono,
+                    .wrap = true,
+                });
+            }
+            etch::end_box(); // end Card 3
+        }
+    } else if (sd.active_tab == SettingsTab::General) {
+        // Tab 2: Appearance & General
+        begin_settings_card(tr(lang, "界面与主题", "INTERFACE"),
+                            tr(lang, "即时生效", "INSTANT"), palette_.primary);
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 2.0f});
+        etch::text(tr(lang, "界面语言", "Interface Language"), {.color = palette_.ink, .font_size_px = 12.5f, .font_id = fonts_.bold});
+        etch::text(tr(lang, "切换工作台菜单、提示与检查器显示语言", "Switch menus, tooltips, and inspector labels"),
+                   {.color = palette_.ink_muted, .font_size_px = 11.0f, .font_id = fonts_.sans});
+        etch::end_box();
+        if (modal_chip(etch::id("prismt_set_lang_zh"), etch::str_lit("简体中文"),
+                       state_.ui_lang == UiLang::Zh, palette_.primary, palette_, fonts_)) {
+            set_language(UiLang::Zh, true);
+        }
+        if (modal_chip(etch::id("prismt_set_lang_en"), etch::str_lit("English"),
+                       state_.ui_lang == UiLang::En, palette_.primary, palette_, fonts_)) {
+            set_language(UiLang::En, true);
+        }
+        etch::end_box();
+
+        card_divider();
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 2.0f});
+        etch::text(tr(lang, "配色主题", "Color Theme"), {.color = palette_.ink, .font_size_px = 12.5f, .font_id = fonts_.bold});
+        etch::text(tr(lang, "明亮漫画纸面或深靛夜间模式", "Crisp Sakuga Paper light or Midnight Ink dark theme"),
+                   {.color = palette_.ink_muted, .font_size_px = 11.0f, .font_id = fonts_.sans});
+        etch::end_box();
+        if (modal_chip(etch::id("prismt_set_th_light"), tr(lang, "浅色", "Light"),
+                       !state_.dark_mode, palette_.primary, palette_, fonts_)) {
+            if (state_.dark_mode) toggle_theme();
+        }
+        if (modal_chip(etch::id("prismt_set_th_dark"), tr(lang, "深色", "Dark"),
+                       state_.dark_mode, palette_.primary, palette_, fonts_)) {
+            if (!state_.dark_mode) toggle_theme();
+        }
+        etch::end_box();
+
+        card_divider();
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 12.0f, .align_y = etch::AlignY::Center});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 2.0f});
+        etch::text(tr(lang, "界面动效", "Animations & VFX"), {.color = palette_.ink, .font_size_px = 12.5f, .font_id = fonts_.bold});
+        etch::text(tr(lang, "开启按钮微交互反馈、提交动效与平滑过渡（自动遵循系统减少动态效果设置）",
+                      "Enable micro-interactions, commit burst VFX, and smooth spring transitions"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+        if (etch::toggle_switch({
+                .id = etch::id("prismt_set_vfx_chk"),
+                .value = &state_.vfx_enabled,
+                .track_width_px = 36.0f,
+                .track_height_px = 20.0f,
+                .on_color = palette_.impact,
+                .off_color = switch_off_bg,
+                .thumb_color = switch_thumb,
+                .border_color = palette_.border_strong,
+                .border_width = 1.0f,
+            })) {
+            fx_.set_enabled(state_.vfx_enabled);
+        }
+        etch::end_box();
+
+        etch::end_box(); // end Card 1
+
+        // Card 2: Default translation preferences
+        begin_settings_card(tr(lang, "默认翻译偏好", "DEFAULTS"),
+                            tr(lang, "BCP-47", "BCP-47"), palette_.impact);
+        etch::text(tr(lang, "默认目标语言", "DEFAULT TARGET LANGUAGE"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+
+        struct TargetLangPreset {
+            const char* code;
+            const char* zh_label;
+            const char* en_label;
+        };
+        static constexpr std::array<TargetLangPreset, 5> kTargetLangPresets = {{
+            {"zh-CN", "zh-CN · 简中", "zh-CN"},
+            {"en",    "en · 英文",    "en"},
+            {"zh-TW", "zh-TW · 繁中", "zh-TW"},
+            {"ja",    "ja · 日文",    "ja"},
+            {"ko",    "ko · 韩文",    "ko"},
+        }};
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 6.0f});
+        for (size_t i = 0u; i < kTargetLangPresets.size(); ++i) {
+            const auto& tp = kTargetLangPresets[i];
+            const bool active = (std::string_view(sd.target_lang) == tp.code);
+            if (modal_chip(etch::id_index(etch::id("prismt_set_tlang_pre"), static_cast<uint32_t>(i)),
+                           etch::str_cstr((lang == UiLang::Zh) ? tp.zh_label : tp.en_label),
+                           active, palette_.primary, palette_, fonts_)) {
+                copy_str_to_buf(tp.code, sd.target_lang, sizeof(sd.target_lang));
+            }
+        }
+        etch::end_box();
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center});
+        auto tlang_d = modal_input_desc(etch::id("prismt_set_lang"), sd.target_lang, sizeof(sd.target_lang),
+                                        etch::str_lit("zh-CN"), palette_, fonts_);
+        tlang_d.width = etch::Sizing::fixed(200.0f);
+        tlang_d.background = palette_.surface;
+        etch::text_input(tlang_d);
+        etch::text(tr(lang, "支持直接输入任意目标语言代码（如 fr、es、de）", "Or enter any custom BCP-47 language code"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+        etch::end_box(); // end Card 2
+    } else {
+        // Tab 3: Network & Service
+        begin_settings_card(tr(lang, "出站网络代理", "NETWORK PROXY"),
+                            tr(lang, "HTTP / SOCKS5", "HTTP / SOCKS5"), palette_.cyan);
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
+        etch::text(tr(lang, "HTTP / SOCKS5 代理地址", "HTTP / SOCKS5 PROXY URL"),
+                   {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        auto proxy_d = modal_input_desc(etch::id("prismt_set_proxy"), sd.proxy_url, sizeof(sd.proxy_url),
+                                        etch::str_lit("http://127.0.0.1:7890  /  socks5://127.0.0.1:1080"), palette_, fonts_);
+        proxy_d.background = palette_.surface;
+        etch::text_input(proxy_d);
+        etch::text(tr(lang, "作用于 LLM 接口、模型权重下载与在线漫画源；留空直连",
+                      "Applies to LLM requests, model weight downloads, and online comic sources; leave blank for direct"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+        etch::end_box(); // end Card 1
+
+        // Card 2: Local / Remote Backend Service Connection
+        const etch::Str svc_meta = state_.demo_mode
+            ? tr(lang, "演示模式", "DEMO MODE")
+            : (state_.daemon_online ? tr(lang, "已连接", "CONNECTED") : tr(lang, "未连接", "OFFLINE"));
+        begin_settings_card(tr(lang, "后台服务连接", "LOCAL / REMOTE SERVICE"),
+                            svc_meta, palette_.primary);
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f});
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
+        etch::text(tr(lang, "服务地址", "SERVICE URL"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        auto surl_d = modal_input_desc(etch::id("prismt_set_url"), sd.server_url, sizeof(sd.server_url),
+                                       etch::str_lit("http://127.0.0.1:3090"), palette_, fonts_);
+        surl_d.background = palette_.surface;
+        etch::text_input(surl_d);
+        etch::end_box();
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 4.0f});
+        etch::text(tr(lang, "访问令牌", "ACCESS TOKEN"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        auto tok_d = modal_input_desc(etch::id("prismt_set_tok"), sd.admin_token, sizeof(sd.admin_token),
+                                      tr(lang, "自动从本地读取", "Auto-discovered locally"), palette_, fonts_);
+        tok_d.background = palette_.surface;
+        tok_d.password = true;
+        etch::text_input(tok_d);
+        etch::end_box();
+        etch::end_box();
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 10.0f, .align_y = etch::AlignY::Center});
+        if (comic_button(etch::id("prismt_set_reconn"), tr(lang, "应用地址并重连", "Apply & Reconnect"), icons_.refresh,
+                         ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport, false, 30.0f)) {
+            state_.demo_mode = false;
+            state_.server_url = sd.server_url;
+            state_.admin_token = sd.admin_token;
+            bridge_.set_endpoint(state_.server_url, state_.admin_token);
+            bridge_.start(ctx_, !state_.headless_mode);
+            bridge_.refresh_bootstrap();
+            bridge_.fetch_settings();
+            push_toast_(tr_cstr(lang, "服务地址已更新", "Service Endpoint Updated"), state_.server_url, ToastLevel::Info);
+        }
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        if (!sd.bundle.settings_file.empty()) {
+            const std::string cfg_lbl = std::string(tr_cstr(lang, "配置：", "Config: ")) + sd.bundle.settings_file;
+            etch::text(to_etch_str(cfg_lbl), {
+                .color = palette_.ink_muted,
+                .font_size_px = 10.5f,
+                .font_id = fonts_.mono,
+                .wrap = false,
+                .ellipsis = true,
+            });
+        }
+        etch::end_box();
+
+        etch::text(tr(lang, "默认自动连接本机 prismtd 服务；如需接入局域网或远程 GPU 主机，可在此修改地址与访问令牌",
+                      "Connects to local prismtd automatically; override URL and token here to attach to a remote GPU host"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box(); // end Card 2
     }
 
-    etch::end_box();
+    etch::end_box(); // end right content pane
+    etch::end_box(); // end split row
 
+    // Footer bar (52 px fixed height)
     etch::begin_box({
         .axis = etch::Axis::Row,
         .width = etch::Sizing::grow(),
-        .padding = etch::Padding::xy(16.0f, 12.0f),
+        .height = etch::Sizing::fixed(52.0f),
+        .padding = etch::Padding::xy(16.0f, 0.0f),
         .gap = 8.0f,
         .align_y = etch::AlignY::Center,
         .background = palette_.chrome,
@@ -1333,8 +1893,9 @@ void StudioApp::render_settings_modal_(float opacity) {
     if (comic_button(etch::id("prismt_set_test"),
                      sd.testing ? tr(lang, "测试中...", "Testing LLM...") : tr(lang, "测试 LLM", "Test LLM"),
                      icons_.zap, ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport, sd.testing, 32.0f)) {
+        sd.active_tab = SettingsTab::Model;
         if (state_.demo_mode) {
-            sd.test_result = TestLlmOutcome{.ok = true, .latency_ms = 248, .model = sd.llm_model[0] ? sd.llm_model : "gpt-4.1-mini", .reasoning_effort = "medium"};
+            sd.test_result = TestLlmOutcome{.ok = true, .latency_ms = 248, .model = sd.llm_model[0] ? sd.llm_model : "gpt-4.1-mini", .reasoning_effort = "omit"};
             push_toast_(tr_cstr(lang, "演示 LLM 探测", "Demo LLM Probe"),
                         tr_cstr(lang, "模拟响应延迟 248 ms", "248 ms simulated latency"),
                         ToastLevel::Success);

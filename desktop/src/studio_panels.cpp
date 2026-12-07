@@ -318,6 +318,7 @@ void StudioApp::render_works_tab_() {
                     for (auto& mw : state_.works) {
                         if (mw.id == w.id) mw.title = new_title;
                     }
+                    inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, lang);
                     push_toast_(tr_cstr(lang, "已重命名（演示）", "Work Renamed (Demo)"), new_title, ToastLevel::Success);
                 } else {
                     bridge_.rename_work(w.id, new_title);
@@ -452,11 +453,17 @@ void StudioApp::render_pages_tab_() {
         }
     }
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+    size_t visible_pages = 0u;
+    for (const PageSummary& pg : state_.pages) {
+        if (!state_.pages_review_only || pg.needs_review) {
+            ++visible_pages;
+        }
+    }
     char cnt_buf[24] = {};
     if (lang == UiLang::Zh) {
-        std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu 页", state_.pages.size());
+        std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu 页", visible_pages);
     } else {
-        std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu p", state_.pages.size());
+        std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu p", visible_pages);
     }
     etch::text(etch::str_cstr(cnt_buf), {
         .color = palette_.ink_muted,
@@ -567,7 +574,7 @@ void StudioApp::render_pages_tab_() {
                 .ellipsis = true,
             });
         }
-        etch::begin_box({.axis = etch::Axis::Row, .gap = 5.0f, .align_y = etch::AlignY::Center});
+        etch::begin_box({.axis = etch::Axis::Row, .gap = 5.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 3.0f});
         char nb_buf[24] = {};
         if (lang == UiLang::Zh) {
             std::snprintf(nb_buf, sizeof(nb_buf), "%d 节点", pg.total_nodes);
@@ -583,8 +590,18 @@ void StudioApp::render_pages_tab_() {
         });
         if (pg.needs_review) {
             comic_badge(tr(lang, "待审", "REV"), with_alpha(palette_.amber, 36u), palette_.amber, with_alpha(palette_.amber, 160u), fonts_);
-        } else if (pg.bit_exact_unmasked_ratio >= 0.9999) {
-            comic_badge(etch::str_lit("L∞=0"), with_alpha(palette_.cyan, 30u), palette_.cyan, with_alpha(palette_.cyan, 140u), fonts_);
+        } else {
+            if (pg.status == "reviewed") {
+                comic_badge(tr(lang, "已审", "OK"),
+                            with_alpha(palette_.emerald, palette_.dark ? 44u : 28u),
+                            palette_.emerald,
+                            with_alpha(palette_.emerald, 160u),
+                            fonts_,
+                            icons_.check);
+            }
+            if (pg.bit_exact_unmasked_ratio >= 0.9999) {
+                comic_badge(etch::str_lit("L∞=0"), with_alpha(palette_.cyan, 30u), palette_.cyan, with_alpha(palette_.cyan, 140u), fonts_);
+            }
         }
         etch::end_box();
         etch::end_box();
@@ -1295,12 +1312,56 @@ void StudioApp::render_bubble_tab_() {
         .scroll_y = true,
     });
 
+    const bool page_already_reviewed = state_.active_dom &&
+                                       !state_.active_dom->summary.needs_review &&
+                                       state_.active_dom->summary.status == "reviewed" &&
+                                       state_.active_dom->metrics.needs_review_nodes == 0 &&
+                                       !state_.node_draft.dirty;
+    auto render_mark_reviewed_control = [&]() {
+        if (page_already_reviewed) {
+            const uint32_t rev_id = etch::id("prismt_btn_mark_rev");
+            etch::begin_box({
+                .id = rev_id,
+                .axis = etch::Axis::Row,
+                .width = etch::Sizing::fit(),
+                .height = etch::Sizing::fixed(29.0f),
+                .padding = etch::Padding::xy(12.0f, 0.0f),
+                .gap = 6.0f,
+                .align_x = etch::AlignX::Center,
+                .align_y = etch::AlignY::Center,
+                .background = with_alpha(palette_.emerald, palette_.dark ? 44u : 26u),
+                .border_color = with_alpha(palette_.emerald, 150u),
+                .border_width = 1.25f,
+                .radius = etch::Corners::all(8.0f),
+                .continuous_corners = true,
+            });
+            const uint16_t ok_icon = (icons_.check_circle != etch::kInvalidIcon) ? icons_.check_circle : icons_.check;
+            if (ok_icon != etch::kInvalidIcon) {
+                etch::icon({.icon_id = ok_icon, .size_px = 14.0f, .color = palette_.emerald});
+            }
+            etch::text(tr(lang, "已审核", "Reviewed"), {
+                .color = palette_.emerald,
+                .font_size_px = 12.5f,
+                .font_id = fonts_.bold,
+                .wrap = false,
+            });
+            etch::end_box();
+            etch::set_tooltip(rev_id, tr(lang, "当前页已复核完成", "Active page is marked reviewed"));
+        } else {
+            if (comic_button(etch::id("prismt_btn_mark_rev"), tr(lang, "标记已审", "Mark Reviewed"), icons_.check,
+                             ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport,
+                             state_.busy_rerender, 29.0f)) {
+                commit_node_edit_(true, true);
+            }
+        }
+    };
+
     if (!state_.active_dom || state_.active_dom->nodes.empty()) {
         etch::begin_box({
             .axis = etch::Axis::Col,
             .width = etch::Sizing::grow(),
             .padding = etch::Padding::all(20.0f),
-            .gap = 6.0f,
+            .gap = 8.0f,
             .align_x = etch::AlignX::Center,
         });
         etch::text(tr(lang, "当前页暂无文本气泡", "No text bubbles on active page"), {
@@ -1313,6 +1374,9 @@ void StudioApp::render_bubble_tab_() {
             .font_size_px = 11.0f,
             .font_id = fonts_.mono,
         });
+        if (state_.active_dom) {
+            render_mark_reviewed_control();
+        }
         etch::end_box();
         etch::end_box();
         return;
@@ -1335,6 +1399,9 @@ void StudioApp::render_bubble_tab_() {
 
     const TextNodeView* node = current_node_();
     if (!node) {
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f});
+        render_mark_reviewed_control();
+        etch::end_box();
         etch::end_box();
         return;
     }
@@ -1703,11 +1770,7 @@ void StudioApp::render_bubble_tab_() {
                      state_.busy_translate_box, 29.0f)) {
         vision_ocr_selected_node_();
     }
-    if (comic_button(etch::id("prismt_btn_mark_rev"), tr(lang, "标记已审", "Reviewed"), icons_.check,
-                     ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport,
-                     state_.busy_rerender, 29.0f)) {
-        commit_node_edit_(true, true);
-    }
+    render_mark_reviewed_control();
     if (comic_button(etch::id("prismt_btn_del_node"), tr(lang, "删除", "Delete"), icons_.trash,
                      ComicBtnStyle::Danger, palette_, fonts_, &fx_, state_.viewport,
                      state_.busy_rerender, 29.0f)) {

@@ -826,6 +826,7 @@ RuntimeSettings parse_runtime_settings(const JsonValue& j) {
     if (!j.is_object()) return s;
     s.device = j.get_string("device", "auto");
     s.max_concurrency = j.get_int("max_concurrency", 1);
+    s.llm_max_concurrency = j.get_int("llm_max_concurrency", 8);
     s.target_lang = j.get_string("target_lang", "zh-CN");
     s.proxy_url = j.get_string("proxy_url");
     s.llm_base_url = j.get_string("llm_base_url");
@@ -836,6 +837,7 @@ RuntimeSettings parse_runtime_settings(const JsonValue& j) {
     s.llm_vision = j.get_bool("llm_vision", false);
     s.llm_source_prepass = j.get_bool("llm_source_prepass", false);
     s.llm_vision_audit = j.get_bool("llm_vision_audit", false);
+    s.preserve_art_text = j.get_bool("preserve_art_text", false);
     s.llm_batch_size = j.get_int("llm_batch_size", 32);
     return s;
 }

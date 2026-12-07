@@ -354,6 +354,7 @@ struct JobSnapshot {
 struct RuntimeSettings {
     std::string device = "auto";
     int max_concurrency = 1;
+    int llm_max_concurrency = 8;
     std::string target_lang = "zh-CN";
     std::string proxy_url;
     std::string llm_base_url;
@@ -364,6 +365,7 @@ struct RuntimeSettings {
     bool llm_vision = false;
     bool llm_source_prepass = false;
     bool llm_vision_audit = false;
+    bool preserve_art_text = false;
     int llm_batch_size = 32;
 };
 

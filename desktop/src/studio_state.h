@@ -39,6 +39,13 @@ enum class ActiveModal : uint8_t {
     About = 4,
 };
 
+enum class SettingsTab : uint8_t {
+    Model = 0,
+    Performance = 1,
+    General = 2,
+    Network = 3,
+};
+
 enum class PendingDialogKind : uint8_t {
     None = 0,
     ImportFiles = 1,
@@ -71,6 +78,7 @@ struct LaunchOptions {
     RightDockTab initial_right_tab = RightDockTab::Bubble;
     LeftDockTab initial_left_tab = LeftDockTab::Works;
     ActiveModal initial_modal = ActiveModal::None;
+    SettingsTab initial_settings_tab = SettingsTab::Model;
     bool open_palette = false;
     bool open_jobs = false;
     bool trigger_burst = false;
@@ -358,8 +366,10 @@ struct ImportDraft {
 };
 
 struct SettingsDraft {
+    SettingsTab active_tab = SettingsTab::Model;
     int device_idx = 0;
     int max_concurrency = 1;
+    int llm_max_concurrency = 8;
     char target_lang[32] = "zh-CN";
     char proxy_url[256] = {};
     char llm_base_url[512] = {};
@@ -371,13 +381,13 @@ struct SettingsDraft {
     bool llm_vision = false;
     bool llm_prepass = false;
     bool llm_audit = false;
+    bool preserve_art_text = false;
     bool clear_api_key = false;
     char server_url[256] = "http://127.0.0.1:3090";
     char admin_token[256] = {};
     int preset_idx = -1;
     int builtin_provider_idx = -1;
     bool show_local_presets = false;
-    bool show_advanced_connection = false;
     bool loaded = false;
     bool saving = false;
     bool testing = false;
@@ -388,6 +398,7 @@ struct SettingsDraft {
         bundle = b;
         device_idx = find_cstr_index(kDeviceOptions.data(), kDeviceOptions.size(), b.settings.device, 0);
         max_concurrency = std::clamp(b.settings.max_concurrency, 1, 8);
+        llm_max_concurrency = std::clamp(b.settings.llm_max_concurrency > 0 ? b.settings.llm_max_concurrency : 8, 1, 16);
         copy_str_to_buf(b.settings.target_lang.empty() ? std::string_view("zh-CN") : std::string_view(b.settings.target_lang),
                         target_lang, sizeof(target_lang));
         copy_str_to_buf(b.settings.proxy_url, proxy_url, sizeof(proxy_url));
@@ -400,6 +411,7 @@ struct SettingsDraft {
         llm_vision = b.settings.llm_vision;
         llm_prepass = b.settings.llm_source_prepass;
         llm_audit = b.settings.llm_vision_audit;
+        preserve_art_text = b.settings.preserve_art_text;
         clear_api_key = false;
         preset_idx = -1;
         builtin_provider_idx = -1;
@@ -416,6 +428,7 @@ struct SettingsDraft {
         JsonValue j = JsonValue::object();
         j.set("device", kDeviceOptions[static_cast<size_t>(std::clamp(device_idx, 0, static_cast<int>(kDeviceOptions.size()) - 1))]);
         j.set("max_concurrency", std::clamp(max_concurrency, 1, 8));
+        j.set("llm_max_concurrency", std::clamp(llm_max_concurrency, 1, 16));
         j.set("target_lang", std::string(target_lang));
         j.set("proxy_url", std::string(proxy_url));
         j.set("llm_base_url", std::string(llm_base_url));
@@ -428,6 +441,7 @@ struct SettingsDraft {
         j.set("llm_vision", llm_vision);
         j.set("llm_source_prepass", llm_prepass);
         j.set("llm_vision_audit", llm_audit);
+        j.set("preserve_art_text", preserve_art_text);
         j.set("llm_batch_size", std::clamp(batch_size, 1, 128));
         j.set("clear_api_key", clear_api_key);
         if (preset_idx >= 0 && static_cast<size_t>(preset_idx) < bundle.local_presets.size()) {
@@ -550,6 +564,7 @@ struct StudioState {
     std::optional<JobSnapshot> active_job;
     std::string last_active_job_id;
     std::string last_active_job_status;
+    int last_active_job_completed_units = 0;
     float jobs_poll_accum_s = 0.0f;
 
     std::string previewing_job_id;
@@ -562,6 +577,11 @@ struct StudioState {
         previewing_work_title.clear();
         previewing_filename.clear();
     }
+
+    void sync_page_summary_into_catalog(const PageSummary& next_summary) noexcept;
+    void mark_active_page_reviewed_optimistic() noexcept;
+    void remove_page_from_catalog(int64_t page_id) noexcept;
+    void remove_work_from_catalog(int64_t work_id) noexcept;
 
     int64_t selected_work_id = 0;
     int64_t selected_page_id = 0;

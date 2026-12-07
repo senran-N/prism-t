@@ -303,6 +303,171 @@ bool titlebar_icon_button(
 
 }
 
+void StudioState::sync_page_summary_into_catalog(const PageSummary& next_summary) noexcept {
+    if (next_summary.id <= 0) return;
+
+    int delta_review = 0;
+    int delta_reviewed = 0;
+    bool have_old = false;
+    PageSummary merged = next_summary;
+
+    for (auto& pg : pages) {
+        if (pg.id == next_summary.id) {
+            if (merged.work_id <= 0 && pg.work_id > 0) merged.work_id = pg.work_id;
+            if (merged.filename.empty() && !pg.filename.empty()) merged.filename = pg.filename;
+            if (merged.chapter_title.empty() && !pg.chapter_title.empty()) merged.chapter_title = pg.chapter_title;
+            delta_review = (merged.needs_review ? 1 : 0) - (pg.needs_review ? 1 : 0);
+            delta_reviewed = (merged.status == "reviewed" ? 1 : 0) - (pg.status == "reviewed" ? 1 : 0);
+            pg = merged;
+            have_old = true;
+            break;
+        }
+    }
+
+    if (!have_old && active_dom.has_value() && active_dom->summary.id == next_summary.id) {
+        const PageSummary& old_s = active_dom->summary;
+        if (merged.work_id <= 0 && old_s.work_id > 0) merged.work_id = old_s.work_id;
+        if (merged.filename.empty() && !old_s.filename.empty()) merged.filename = old_s.filename;
+        if (merged.chapter_title.empty() && !old_s.chapter_title.empty()) merged.chapter_title = old_s.chapter_title;
+        delta_review = (merged.needs_review ? 1 : 0) - (old_s.needs_review ? 1 : 0);
+        delta_reviewed = (merged.status == "reviewed" ? 1 : 0) - (old_s.status == "reviewed" ? 1 : 0);
+        have_old = true;
+    }
+
+    if (have_old && (delta_review != 0 || delta_reviewed != 0)) {
+        if (merged.work_id > 0) {
+            for (auto& w : works) {
+                if (w.id == merged.work_id) {
+                    w.review_count = std::max(0, w.review_count + delta_review);
+                    w.reviewed_count = std::max(0, w.reviewed_count + delta_reviewed);
+                    if (!merged.updated_at.empty()) {
+                        w.updated_at = merged.updated_at;
+                    }
+                    break;
+                }
+            }
+        }
+        stats.needs_review = std::max(0, stats.needs_review + delta_review);
+    }
+
+    if (active_dom.has_value() && active_dom->summary.id == merged.id) {
+        active_dom->summary = merged;
+    }
+}
+
+void StudioState::mark_active_page_reviewed_optimistic() noexcept {
+    if (!active_dom.has_value()) return;
+    PageDomModel& dom = *active_dom;
+
+    for (auto& node : dom.nodes) {
+        node.uncertainty.needs_review = false;
+    }
+    if (JsonValue* nodes_json = dom.raw_dom.find("nodes"); nodes_json && nodes_json->is_array()) {
+        for (auto& nj : nodes_json->as_array()) {
+            if (!nj.is_object()) continue;
+            JsonValue* uj = nj.find("uncertainty");
+            if (!uj || !uj->is_object()) {
+                uj = &nj.set("uncertainty", JsonValue::object());
+            }
+            uj->set("needs_review", false);
+        }
+    }
+    dom.metrics.needs_review_nodes = 0;
+    if (JsonValue* mj = dom.raw_dom.find("metrics"); mj && mj->is_object()) {
+        mj->set("needs_review_nodes", 0);
+    }
+
+    PageSummary next_summary = dom.summary;
+    next_summary.needs_review = false;
+    next_summary.status = "reviewed";
+    if (next_summary.total_nodes == 0 && !dom.nodes.empty()) {
+        next_summary.total_nodes = static_cast<int>(dom.nodes.size());
+    }
+    if (next_summary.id > 0) {
+        sync_page_summary_into_catalog(next_summary);
+    } else {
+        dom.summary = next_summary;
+    }
+}
+
+void StudioState::remove_page_from_catalog(int64_t page_id) noexcept {
+    if (page_id <= 0) return;
+
+    std::optional<PageSummary> removed;
+    for (auto it = pages.begin(); it != pages.end(); ++it) {
+        if (it->id == page_id) {
+            removed = *it;
+            pages.erase(it);
+            break;
+        }
+    }
+    if (!removed.has_value() && active_dom.has_value() && active_dom->summary.id == page_id) {
+        removed = active_dom->summary;
+    }
+
+    if (removed.has_value()) {
+        if (removed->work_id > 0) {
+            for (auto& w : works) {
+                if (w.id == removed->work_id) {
+                    w.page_count = std::max(0, w.page_count - 1);
+                    if (removed->needs_review) {
+                        w.review_count = std::max(0, w.review_count - 1);
+                    }
+                    if (removed->status == "reviewed") {
+                        w.reviewed_count = std::max(0, w.reviewed_count - 1);
+                    }
+                    break;
+                }
+            }
+        }
+        stats.pages = std::max(0, stats.pages - 1);
+        if (removed->needs_review) {
+            stats.needs_review = std::max(0, stats.needs_review - 1);
+        }
+    }
+
+    if (selected_page_id == page_id) {
+        selected_page_id = 0;
+        selected_node_idx = -1;
+        node_draft.clear();
+        undo_stack.clear();
+    }
+    if (active_dom.has_value() && active_dom->summary.id == page_id) {
+        active_dom.reset();
+        active_raw_png.clear();
+        active_clean_png.clear();
+        active_comp_png.clear();
+    }
+}
+
+void StudioState::remove_work_from_catalog(int64_t work_id) noexcept {
+    if (work_id <= 0) return;
+
+    for (auto it = works.begin(); it != works.end(); ++it) {
+        if (it->id == work_id) {
+            stats.works = std::max(0, stats.works - 1);
+            stats.pages = std::max(0, stats.pages - std::max(0, it->page_count));
+            stats.needs_review = std::max(0, stats.needs_review - std::max(0, it->review_count));
+            works.erase(it);
+            break;
+        }
+    }
+
+    if (selected_work_id == work_id) {
+        selected_work_id = 0;
+        selected_page_id = 0;
+        selected_node_idx = -1;
+        pages.clear();
+        active_dom.reset();
+        active_raw_png.clear();
+        active_clean_png.clear();
+        active_comp_png.clear();
+        node_draft.clear();
+        undo_stack.clear();
+        personas = WorkPersonas{};
+    }
+}
+
 StudioApp::~StudioApp() noexcept {
     shutdown();
 }
@@ -320,6 +485,7 @@ void StudioApp::init(etch::Context* ctx, SDL_Window* window, const LaunchOptions
     state_.view_mode = opts.initial_view;
     state_.right_tab = opts.initial_right_tab;
     state_.left_tab = opts.initial_left_tab;
+    state_.settings_draft.active_tab = opts.initial_settings_tab;
     state_.jobs_drawer_open = opts.open_jobs;
     state_.demo_mode = opts.demo_mode;
     state_.repo_root = opts.repo_root;
@@ -626,14 +792,16 @@ void StudioApp::load_demo_workspace() {
     SettingsBundle demo_bundle;
     demo_bundle.settings.device = "auto";
     demo_bundle.settings.max_concurrency = 2;
+    demo_bundle.settings.llm_max_concurrency = 8;
     demo_bundle.settings.target_lang = "zh-CN";
     demo_bundle.settings.llm_base_url = "https://api.openai.com/v1";
     demo_bundle.settings.llm_model = "gpt-4.1-mini";
-    demo_bundle.settings.llm_reasoning_effort = "medium";
+    demo_bundle.settings.llm_reasoning_effort = "omit";
     demo_bundle.settings.llm_timeout_seconds = 240;
     demo_bundle.settings.llm_vision = true;
     demo_bundle.settings.llm_source_prepass = true;
     demo_bundle.settings.llm_vision_audit = false;
+    demo_bundle.settings.preserve_art_text = false;
     demo_bundle.settings.llm_batch_size = 32;
     demo_bundle.llm_api_key_set = true;
     demo_bundle.llm_api_key_masked = "sk-****7f9a";
@@ -1025,6 +1193,16 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.works = std::move(p.works);
             state_.jobs = std::move(p.jobs);
             state_.active_job = std::move(p.active_job);
+            if (state_.active_job.has_value()) {
+                if (state_.active_job->id == state_.last_active_job_id) {
+                    state_.last_active_job_completed_units = std::max(
+                        state_.last_active_job_completed_units, state_.active_job->completed_units);
+                } else {
+                    state_.last_active_job_id = state_.active_job->id;
+                    state_.last_active_job_status = state_.active_job->status;
+                    state_.last_active_job_completed_units = state_.active_job->completed_units;
+                }
+            }
             state_.sources = std::move(p.sources);
             state_.builtin_sources = std::move(p.builtin_sources);
             if (p.setup_status.has_value()) {
@@ -1093,6 +1271,13 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 return;
             }
             state_.selected_page_id = p.page_id;
+            if (p.dom_model.summary.id <= 0 && p.page_id > 0) {
+                p.dom_model.summary.id = p.page_id;
+            }
+            if (p.dom_model.summary.work_id <= 0 && p.work_id > 0) {
+                p.dom_model.summary.work_id = p.work_id;
+            }
+            state_.sync_page_summary_into_catalog(p.dom_model.summary);
             state_.active_dom = std::move(p.dom_model);
             state_.active_raw_png = std::move(p.raw_png);
             state_.active_clean_png = std::move(p.clean_png);
@@ -1162,6 +1347,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.jobs_drawer_open = true;
             state_.last_active_job_id = p.job.id;
             state_.last_active_job_status = p.job.status;
+            state_.last_active_job_completed_units = p.job.completed_units;
             state_.last_auto_loaded_page_id = 0;
             if (!p.preview_image_bytes.empty() &&
                 ctx_ != nullptr &&
@@ -1211,15 +1397,22 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
             const std::string prev_id = state_.last_active_job_id;
             const std::string prev_status = state_.last_active_job_status;
+            const int prev_completed = state_.last_active_job_completed_units;
 
             state_.jobs = std::move(p.jobs);
             state_.active_job = std::move(p.active_job);
             update_window_progress_();
 
             if (state_.active_job.has_value()) {
+                const bool same_job = (state_.active_job->id == prev_id);
+                const int baseline_completed = same_job ? prev_completed : 0;
+                const bool units_advanced = (state_.active_job->completed_units > baseline_completed);
+
                 state_.last_active_job_id = state_.active_job->id;
                 state_.last_active_job_status = state_.active_job->status;
+                state_.last_active_job_completed_units = state_.active_job->completed_units;
 
+                bool triggered_refresh = false;
                 if (state_.active_job->status == "running" &&
                     !state_.previewing_job_id.empty() &&
                     state_.previewing_job_id == state_.active_job->id) {
@@ -1232,6 +1425,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                                 state_.left_tab = LeftDockTab::Pages;
                                 bridge_.refresh_bootstrap();
                                 bridge_.fetch_pages(state_.active_job->work_id, false);
+                                triggered_refresh = true;
                             }
                             state_.view_mode = StageViewMode::Split;
                             select_page_(u.page_id);
@@ -1239,7 +1433,20 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                         }
                     }
                 }
+
+                if (!triggered_refresh &&
+                    !state_.demo_mode &&
+                    state_.active_job->status == "running" &&
+                    units_advanced) {
+                    bridge_.refresh_bootstrap();
+                    const int64_t job_work_id = state_.active_job->work_id;
+                    if (job_work_id > 0 &&
+                        (state_.selected_work_id == 0 || state_.selected_work_id == job_work_id)) {
+                        bridge_.fetch_pages(job_work_id, state_.pages_review_only);
+                    }
+                }
             } else if (!prev_id.empty() && (prev_status == "running" || prev_status == "queued")) {
+                state_.last_active_job_completed_units = 0;
                 for (const auto& j : state_.jobs) {
                     if (j.id == prev_id) {
                         state_.last_active_job_status = j.status;
@@ -1299,32 +1506,74 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
         [&](PageRerenderedPayload& p) {
             state_.busy_rerender = false;
             if (!ev.ok) {
-                push_toast_(tr_cstr(lang, "Z1 重渲失败", "Z1 Re-Render Failed"), ev.error, ToastLevel::Error);
+                push_toast_(p.review_only
+                                ? tr_cstr(lang, "标记已审失败", "Mark Reviewed Failed")
+                                : tr_cstr(lang, "Z1 重渲失败", "Z1 Re-Render Failed"),
+                            ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                if (!state_.demo_mode) {
+                    if (p.page_id > 0) {
+                        bridge_.fetch_page_full(p.page_id);
+                    }
+                    if (state_.selected_work_id > 0) {
+                        bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+                    }
+                    bridge_.refresh_bootstrap();
+                }
                 return;
             }
-            state_.active_dom = std::move(p.dom_model);
-            if (!p.composite_png.empty()) {
-                state_.active_comp_png = std::move(p.composite_png);
-                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
-                inlay_panels_.request_thumb_memory("page:" + std::to_string(p.page_id), state_.active_comp_png, true);
+            if (p.dom_model.summary.id <= 0 && p.page_id > 0) {
+                p.dom_model.summary.id = p.page_id;
             }
-            state_.node_draft.dirty = false;
-            state_.node_draft.synced_page_id = -1;
-            sync_node_draft_if_needed_();
-            canvas_.trigger_scan_sweep();
-            canvas_.trigger_border_flash();
-            fx_.trigger(SakugaBurstKind::CommitImpact, vp_center, state_.viewport, palette_, "ドン!");
-            char ms_buf[80] = {};
-            if (lang == UiLang::Zh) {
-                std::snprintf(ms_buf, sizeof(ms_buf), "Z1 排版耗时 %.1f ms · L_inf == %d",
-                              state_.active_dom->metrics.render_ms, state_.active_dom->metrics.unmasked_linf);
+            if (p.dom_model.summary.work_id <= 0 && p.work_id > 0) {
+                p.dom_model.summary.work_id = p.work_id;
+            }
+            state_.sync_page_summary_into_catalog(p.dom_model.summary);
+
+            const bool is_active_page = (state_.selected_page_id == 0 || p.page_id <= 0 || p.page_id == state_.selected_page_id);
+            const std::string filename = p.dom_model.summary.filename;
+            const double render_ms = p.dom_model.metrics.render_ms;
+            const int unmasked_linf = p.dom_model.metrics.unmasked_linf;
+
+            if (is_active_page) {
+                state_.active_dom = std::move(p.dom_model);
+                if (!p.composite_png.empty()) {
+                    state_.active_comp_png = std::move(p.composite_png);
+                    canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
+                    inlay_panels_.request_thumb_memory("page:" + std::to_string(p.page_id), state_.active_comp_png, true);
+                }
+                if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
+                    state_.selected_node_idx = state_.active_dom->nodes.empty()
+                        ? -1
+                        : static_cast<int>(state_.active_dom->nodes.size()) - 1;
+                }
+                state_.node_draft.dirty = false;
+                state_.node_draft.synced_page_id = -1;
+                sync_node_draft_if_needed_();
+                inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
+            }
+
+            if (p.review_only) {
+                fx_.trigger(SakugaBurstKind::ClickSpark, vp_center, state_.viewport, palette_, "確認!");
+                push_toast_(tr_cstr(lang, "已标记已审", "Marked Reviewed"),
+                            filename.empty() ? ("#" + std::to_string(p.page_id)) : filename,
+                            ToastLevel::Success, 2.8f);
             } else {
-                std::snprintf(ms_buf, sizeof(ms_buf), "Z1 rendered in %.1f ms · L_inf == %d",
-                              state_.active_dom->metrics.render_ms, state_.active_dom->metrics.unmasked_linf);
+                if (is_active_page) {
+                    canvas_.trigger_scan_sweep();
+                    canvas_.trigger_border_flash();
+                }
+                fx_.trigger(SakugaBurstKind::CommitImpact, vp_center, state_.viewport, palette_, "ドン!");
+                char ms_buf[80] = {};
+                if (lang == UiLang::Zh) {
+                    std::snprintf(ms_buf, sizeof(ms_buf), "Z1 排版耗时 %.1f ms · L_inf == %d",
+                                  render_ms, unmasked_linf);
+                } else {
+                    std::snprintf(ms_buf, sizeof(ms_buf), "Z1 rendered in %.1f ms · L_inf == %d",
+                                  render_ms, unmasked_linf);
+                }
+                push_toast_(tr_cstr(lang, "Z1 排版已提交", "Z1 Typeset Committed"), ms_buf, ToastLevel::Success);
             }
-            push_toast_(tr_cstr(lang, "Z1 排版已提交", "Z1 Typeset Committed"), ms_buf, ToastLevel::Success);
-            inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
         },
         [&](PageRetranslatedPayload& p) {
             state_.busy_retranslate = false;
@@ -1333,17 +1582,34 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 return;
             }
-            state_.active_dom = std::move(p.dom_model);
-            if (!p.composite_png.empty()) {
-                state_.active_comp_png = std::move(p.composite_png);
-                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
+            if (p.dom_model.summary.id <= 0 && p.page_id > 0) {
+                p.dom_model.summary.id = p.page_id;
             }
-            state_.node_draft.synced_page_id = -1;
-            sync_node_draft_if_needed_();
-            canvas_.trigger_scan_sweep();
+            if (p.dom_model.summary.work_id <= 0 && p.work_id > 0) {
+                p.dom_model.summary.work_id = p.work_id;
+            }
+            state_.sync_page_summary_into_catalog(p.dom_model.summary);
+
+            const bool is_active_page = (state_.selected_page_id == 0 || p.page_id <= 0 || p.page_id == state_.selected_page_id);
+            const std::string filename = p.dom_model.summary.filename;
+            if (is_active_page) {
+                state_.active_dom = std::move(p.dom_model);
+                if (!p.composite_png.empty()) {
+                    state_.active_comp_png = std::move(p.composite_png);
+                    canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
+                }
+                if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
+                    state_.selected_node_idx = state_.active_dom->nodes.empty()
+                        ? -1
+                        : static_cast<int>(state_.active_dom->nodes.size()) - 1;
+                }
+                state_.node_draft.synced_page_id = -1;
+                sync_node_draft_if_needed_();
+                canvas_.trigger_scan_sweep();
+                inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
+            }
             fx_.trigger(SakugaBurstKind::JobComplete, vp_center, state_.viewport, palette_, "再訳!");
-            push_toast_(tr_cstr(lang, "当前页已重新翻译", "Page Retranslated"), state_.active_dom->summary.filename, ToastLevel::Success);
-            inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
+            push_toast_(tr_cstr(lang, "当前页已重新翻译", "Page Retranslated"), filename, ToastLevel::Success);
         },
         [&](BoxTranslatedPayload& p) {
             state_.busy_translate_box = false;
@@ -1378,13 +1644,27 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 push_toast_(tr_cstr(lang, "删除页面失败", "Delete Page Failed"), ev.error, ToastLevel::Error);
                 return;
             }
+            const bool was_selected = (state_.selected_page_id == p.page_id);
+            state_.remove_page_from_catalog(p.page_id);
+            if (was_selected) {
+                canvas_.clear_images(ctx_);
+                for (const auto& pg : state_.pages) {
+                    if (!state_.pages_review_only || pg.needs_review) {
+                        select_page_(pg.id);
+                        break;
+                    }
+                }
+            }
+            inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, lang);
             push_toast_(tr_cstr(lang, "页面已删除", "Page Deleted"),
                         (lang == UiLang::Zh) ? ("已移除页面 #" + std::to_string(p.page_id)) : ("Page #" + std::to_string(p.page_id) + " removed"),
                         ToastLevel::Info);
-            if (state_.selected_work_id > 0) {
-                bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+            if (!state_.demo_mode) {
+                if (state_.selected_work_id > 0) {
+                    bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
+                }
+                bridge_.refresh_bootstrap();
             }
-            bridge_.refresh_bootstrap();
         },
         [&](WorkRenamedPayload& p) {
             if (!ev.ok) {
@@ -1396,6 +1676,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                     w.title = p.work.title;
                 }
             }
+            inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, lang);
             push_toast_(tr_cstr(lang, "作品已重命名", "Work Renamed"), p.work.title, ToastLevel::Success);
         },
         [&](WorkDeletedPayload& p) {
@@ -1403,26 +1684,41 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 push_toast_(tr_cstr(lang, "删除作品失败", "Delete Work Failed"), ev.error, ToastLevel::Error);
                 return;
             }
+            const bool was_selected = (state_.selected_work_id == p.work_id);
+            state_.remove_work_from_catalog(p.work_id);
+            if (was_selected) {
+                canvas_.clear_images(ctx_);
+                if (!state_.works.empty()) {
+                    select_work_(state_.works[0].id, true);
+                }
+            }
+            inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, lang);
             push_toast_(tr_cstr(lang, "作品已删除", "Work Removed"),
                         (lang == UiLang::Zh) ? ("已删除作品 #" + std::to_string(p.work_id)) : ("Deleted work #" + std::to_string(p.work_id)),
                         ToastLevel::Info);
-            if (state_.selected_work_id == p.work_id) {
-                state_.selected_work_id = 0;
-                state_.selected_page_id = 0;
-                state_.pages.clear();
-                state_.active_dom.reset();
-                canvas_.clear_images(ctx_);
+            if (!state_.demo_mode) {
+                bridge_.refresh_bootstrap();
             }
-            bridge_.refresh_bootstrap();
         },
         [&](PersonasUpdatedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "更新叙事档案失败", "Update Narrative Failed"), ev.error, ToastLevel::Error);
                 return;
             }
-            state_.personas = std::move(p.personas);
+            if (p.work_id <= 0 || state_.selected_work_id == 0 || p.work_id == state_.selected_work_id) {
+                const int prev_chars = static_cast<int>(state_.personas.characters.size());
+                const int prev_gloss = static_cast<int>(state_.personas.glossary.size());
+                state_.personas = std::move(p.personas);
+                const int delta_chars = static_cast<int>(state_.personas.characters.size()) - prev_chars;
+                const int delta_gloss = static_cast<int>(state_.personas.glossary.size()) - prev_gloss;
+                state_.stats.characters = std::max(0, state_.stats.characters + delta_chars);
+                state_.stats.glossary_size = std::max(0, state_.stats.glossary_size + delta_gloss);
+            }
             push_toast_(tr_cstr(lang, "叙事术语库已更新", "Narrative Lexicon Updated"), p.label, ToastLevel::Success);
             inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, lang);
+            if (!state_.demo_mode) {
+                bridge_.refresh_bootstrap();
+            }
         },
         [&](SourcesUpdatedPayload& p) {
             if (!ev.ok) {
@@ -1861,6 +2157,7 @@ void StudioApp::undo_page_edit_() {
     }
     state_.node_draft.synced_page_id = -1;
     sync_node_draft_if_needed_();
+    state_.sync_page_summary_into_catalog(state_.active_dom->summary);
     inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
     if (state_.demo_mode) {
         canvas_.trigger_scan_sweep();
@@ -1882,6 +2179,7 @@ void StudioApp::redo_page_edit_() {
     }
     state_.node_draft.synced_page_id = -1;
     sync_node_draft_if_needed_();
+    state_.sync_page_summary_into_catalog(state_.active_dom->summary);
     inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
     if (state_.demo_mode) {
         canvas_.trigger_scan_sweep();
@@ -1945,37 +2243,62 @@ void StudioApp::move_selected_node_order_(int delta) {
 }
 
 void StudioApp::commit_node_edit_(bool mark_reviewed, bool push_undo) {
-    if (!state_.active_dom || state_.selected_node_idx < 0) return;
-    const size_t idx = static_cast<size_t>(state_.selected_node_idx);
-    if (idx >= state_.active_dom->nodes.size()) return;
+    if (!state_.active_dom) return;
 
-    if (push_undo) {
+    const bool has_valid_node = (state_.selected_node_idx >= 0 &&
+                                 static_cast<size_t>(state_.selected_node_idx) < state_.active_dom->nodes.size());
+    if (!mark_reviewed && !has_valid_node) return;
+
+    const bool had_dirty_draft = has_valid_node && state_.node_draft.dirty;
+    if (push_undo && (!mark_reviewed || had_dirty_draft)) {
         push_undo_snapshot_();
     }
-    TextNodeView updated = state_.active_dom->nodes[idx];
-    state_.node_draft.apply_to(updated);
-    if (mark_reviewed) {
-        updated.uncertainty.needs_review = false;
+
+    std::string detail_text;
+    if (has_valid_node) {
+        const size_t idx = static_cast<size_t>(state_.selected_node_idx);
+        TextNodeView updated = state_.active_dom->nodes[idx];
+        if (!mark_reviewed || had_dirty_draft) {
+            state_.node_draft.apply_to(updated);
+            state_.active_dom->apply_node_edit(idx, updated);
+        }
+        detail_text = updated.target_text.empty() ? updated.id : updated.target_text;
+    } else {
+        detail_text = state_.active_dom->summary.filename;
     }
-    state_.active_dom->apply_node_edit(idx, updated);
     state_.node_draft.dirty = false;
 
+    if (mark_reviewed) {
+        state_.mark_active_page_reviewed_optimistic();
+    }
+    inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
+
     if (state_.demo_mode) {
-        canvas_.trigger_scan_sweep();
-        canvas_.trigger_border_flash();
+        if (!mark_reviewed || had_dirty_draft) {
+            canvas_.trigger_scan_sweep();
+            canvas_.trigger_border_flash();
+        }
         trigger_demo_burst(mark_reviewed ? "確認!" : "ドン!");
         push_toast_(mark_reviewed
-                        ? tr_cstr(state_.ui_lang, "节点已标记审核", "Node Marked Reviewed")
+                        ? tr_cstr(state_.ui_lang, "已标记已审", "Marked Reviewed")
                         : tr_cstr(state_.ui_lang, "Z1 排版已更新（演示）", "Z1 Typeset Updated (Demo)"),
-                    updated.target_text.empty() ? updated.id : updated.target_text,
+                    detail_text.empty() ? state_.active_dom->summary.filename : detail_text,
                     ToastLevel::Success);
-        inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
         return;
     }
 
+    const int64_t page_id = (state_.active_dom->summary.id > 0)
+        ? state_.active_dom->summary.id
+        : state_.selected_page_id;
+    if (page_id <= 0) return;
+
     state_.busy_rerender = true;
-    const JsonValue payload = state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, mark_reviewed);
-    bridge_.rerender_page(state_.active_dom->summary.id, payload);
+    if (mark_reviewed && !had_dirty_draft) {
+        bridge_.mark_page_reviewed(page_id);
+    } else {
+        const JsonValue payload = state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, mark_reviewed);
+        bridge_.rerender_page(page_id, payload);
+    }
 }
 
 void StudioApp::delete_selected_node_() {

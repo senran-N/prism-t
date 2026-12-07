@@ -728,6 +728,36 @@ uint32_t DaemonBridge::rerender_page(int64_t page_id, const JsonValue& payload_j
     });
 }
 
+uint32_t DaemonBridge::mark_page_reviewed(int64_t page_id) {
+    return enqueue([this, page_id](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<PageRerenderedPayload>();
+        payload.page_id = page_id;
+        payload.review_only = true;
+
+        const std::string path = "/api/v1/pages/" + std::to_string(page_id) + "/review";
+        const auto r = http_.post_json(path, R"({"reviewed":true})", 15000);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "mark page reviewed failed");
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid review response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        if (payload.dom_model.summary.id <= 0) {
+            payload.dom_model.summary.id = page_id;
+        }
+        payload.work_id = payload.dom_model.summary.work_id;
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
 uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang) {
     JsonValue body_json = JsonValue::object();
     if (!target_lang.empty()) {

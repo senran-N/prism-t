@@ -130,15 +130,18 @@ inline std::string_view tr_format_profile(UiLang lang, std::string_view prof) no
 }
 
 inline std::string_view tr_reasoning_effort(UiLang lang, std::string_view eff) noexcept {
-    if (eff == "omit")   return (lang == UiLang::Zh) ? "默认" : "omit";
-    if (eff == "low")    return (lang == UiLang::Zh) ? "低" : "low";
-    if (eff == "medium") return (lang == UiLang::Zh) ? "中" : "medium";
-    if (eff == "high")   return (lang == UiLang::Zh) ? "高" : "high";
+    if (eff == "omit" || eff == "none") return (lang == UiLang::Zh) ? "默认关闭" : "Off";
+    if (eff == "low")    return (lang == UiLang::Zh) ? "低" : "Low";
+    if (eff == "medium") return (lang == UiLang::Zh) ? "中" : "Medium";
+    if (eff == "high")   return (lang == UiLang::Zh) ? "高" : "High";
     return eff;
 }
 
 inline std::string_view tr_device_option(UiLang lang, std::string_view dev) noexcept {
-    if (dev == "auto") return (lang == UiLang::Zh) ? "自动" : "auto";
+    if (dev == "auto") return (lang == UiLang::Zh) ? "自动" : "Auto";
+    if (dev == "cuda") return "CUDA";
+    if (dev == "dml")  return "DirectML";
+    if (dev == "cpu")  return "CPU";
     return dev;
 }
 
