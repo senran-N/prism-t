@@ -16,28 +16,36 @@ First public desktop release of **Prism-T**.
   - Clean separation between read-only install directory and writable user data directory (`%LOCALAPPDATA%\Prism-T` when installed; `./data` preserved in source checkouts).
   - Standard Inno Setup installer (Simplified Chinese & English) bundling app-local MSVC runtime DLLs and standalone `uv.exe`, plus a portable `.zip` release and `SHA256SUMS.txt`.
 - **In-App Runtime & Visual Model Setup Manager**
-  - New `/api/v1/setup/status` and `/api/v1/setup/install` endpoints plus Desktop Studio setup cards to install an isolated Python engine runtime (CPU or NVIDIA CUDA) and download SHA-256-verified visual model weights (`Comic Text Detector`, `AnimeMangaInpainting LaMa`, `manga-ocr-nar-small`) with live progress.
-  - `prismtd serve` now starts cleanly even before the Python engine runtime is installed, allowing guided setup directly inside the desktop app.
+  - New `/api/v1/setup/status`, `/api/v1/setup/install`, and `/api/v1/setup/cancel` endpoints plus Desktop Studio setup cards to install an isolated Python engine runtime (CPU or NVIDIA CUDA) and download SHA-256-verified visual model weights (`Comic Text Detector`, `AnimeMangaInpainting LaMa`, `manga-ocr-nar-small`) with live byte/rate progress, cancel support with Windows Job Object cleanup, Python cache reuse, and optional CN mirror acceleration.
+  - `prismtd serve` starts cleanly even before the Python engine runtime is installed, allowing guided setup directly inside the desktop app.
 - **About & Update Check Dialog**
   - New **关于 Prism-T / About** modal displaying `v0.1.0`, live GitHub release update check (`/api/v1/update/check`), clickable links to Releases, GitHub repository, and Issues, plus open-source credits (`Etch 0.1.3`, `Inlay 0.1.3`, `SDL3`, `HarfBuzz`, `SQLite`, and visual models).
+- **Typography Matching & Non-Destructive `keep_original` Controls**
+  - Continuous OpenType variable-font weight calibration (`100..900` `wght`) solved from source Coarea stroke width (`StyleSpec.font_weight`), topological fill-vs-outline color separation, border-clipped shout-bubble sizing, and vertical emphasis quotes (`〝...〟`) with two-character TCY (`??`, `!?`, `!!`).
+  - Canonical Unicode Hanzi-variant equivalence (`hanzi_variants.txt`) to automatically preserve already-readable surface text (such as `第13話` -> `第13话`) and reject non-comic browser UI chrome with bit-exact `L_inf == 0` preservation.
+  - Desktop Studio bubble inspector controls for **Keep Original (Skip)** (`keep_original`) and continuous **Weight** override (`font_weight`, with Auto reset), plus canvas and node-chip indicators.
 - **Production Workflow Improvements**
   - Pure `Z0` clean-plate inspection view (`/api/v1/pages/{id}/clean`) on the canvas toolbar.
   - Page-level Undo / Redo (`Ctrl+Z`, `Ctrl+Shift+Z` / `Ctrl+Y`) for bubble edits, box moves/resizes, additions, and deletions.
-  - Folder import via native folder picker and folder drag-and-drop.
+  - Folder import via native folder picker and folder drag-and-drop with immediate preview.
   - Complete export flows: single-page PNG, layered PSD, batch work PNG folder export, and partial-work CBZ export (`?skip_incomplete=1`).
-  - Built-in mainstream LLM provider presets (OpenAI, DeepSeek, Google Gemini, OpenRouter, SiliconFlow, Ollama) and HTTP/SOCKS5 proxy support (`PRISM_T_PROXY_URL`) across LLM, online sources, and model downloads.
+  - Built-in mainstream LLM provider presets (OpenAI, DeepSeek, Google Gemini, OpenRouter, SiliconFlow, Ollama), HTTP/SOCKS5 proxy support (`PRISM_T_PROXY_URL`), and 4-tab Settings modal with concurrency controls.
   - Narrative glossary/character delete endpoints and character relation creation UI.
-  - Bubble inspector controls for outline color, bubble kind, reading-order step, and font size override.
+  - Bubble inspector controls for outline color, bubble kind, reading-order step, font size override, font weight override, and keep-original toggle.
 
 ### Changed
 
 - Upgraded desktop UI foundation to `Etch 0.1.3` and `Inlay 0.1.3` with native Chinese/English context menu localization (`set_locale` / `set_ui_strings`).
-- Removed all internal UI framework telemetry and debug controls (`ETCH GPU SLOT`, Draw Call / Frame Arena bars, `F12 Inspector`, `direct3d12 · DC` status text, and prominent demo button) from the product workspace; replaced with a user-focused Page Quality view.
+- Removed internal UI framework telemetry and debug controls (`ETCH GPU SLOT`, Draw Call / Frame Arena bars, `F12 Inspector`, `direct3d12 · DC` status text, and prominent demo button) from the product workspace; replaced with a user-focused Page Quality view.
 - Moved low-level daemon endpoint/token settings into a collapsible Advanced Connection section.
+- Parallelized single-page engine layout operators and backend pipeline stages, and deferred LaMa behind fast CPU clean-plate paths.
+- Made `Prism-T.exe` start hidden until the first GPU frame is rendered, moved local `prismtd` probing and startup off the UI thread with fast non-blocking TCP pre-check, and deferred Quality TSX surface creation until the Quality tab is opened.
 
 ### Fixed
 
 - Preserved exact original bubble foreground and outline colors during text edits instead of quantizing custom colors onto fixed presets.
 - Fixed the `"comic"` vs `"comic_sans"` font category mismatch so Comic lettering no longer silently falls back to Gothic.
 - Fixed `engine/prism_t_engine/models.py` hardcoded source-relative model path to honor `PRISM_T_MODELS_DIR` and `PRISM_T_DATA_DIR`.
-- Fixed Windows engine child process spawning to suppress flashing console windows (`CREATE_NO_WINDOW`).
+- Fixed Windows engine child process spawning to suppress flashing console windows (`CREATE_NO_WINDOW`) and clean up child process trees via Windows Job Objects.
+- Fixed startup black-screen delay caused by showing the window before first-frame presentation and synchronous WinHTTP loopback probe retries on closed ports.
+- Fixed light-theme tooltip contrast, WinHTTP SSE small-frame read stalls, and canvas scan-overlay scoping.
