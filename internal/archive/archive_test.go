@@ -1,16 +1,82 @@
 package archive
 
 import (
+	"archive/zip"
 	"bytes"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gen2brain/avif"
+	"golang.org/x/text/unicode/norm"
 )
+
+func TestArchivePagesKeepDistinctPNGsAcrossChapters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chapters.cbz")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := zip.NewWriter(f)
+	names := []string{"ch1/001.png", "ch2/001.PNG", "ch3/001.jpg", "ch4/001~2.png", "ch5/001.png", "ch6/café.png", "ch7/cafe\u0301.png"}
+	for i, name := range names {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(makeStripPNG(1, 1, color.NRGBA{R: uint8(i + 1), A: 255}).PNGBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pages, err := ReadInputPages(path)
+	if err != nil || len(pages) != len(names) {
+		t.Fatalf("read %d pages: %v", len(pages), err)
+	}
+	seen := make(map[string]bool)
+	for i, page := range pages {
+		name := norm.NFD.String(strings.ToLower(EnsurePNGExt(page.Filename)))
+		if filepath.Base(name) != name || seen[name] {
+			t.Fatalf("page %d does not have a unique flat output name: %q", i+1, name)
+		}
+		seen[name] = true
+		im, err := png.Decode(bytes.NewReader(page.PNGBytes))
+		if err != nil || color.NRGBAModel.Convert(im.At(0, 0)).(color.NRGBA).R != uint8(i+1) {
+			t.Fatalf("page %d pixels out of order: %v", i+1, err)
+		}
+	}
+}
+
+func TestWriteCBZRejectsDuplicateNamesBeforeReplacingFile(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "translated.cbz")
+	if err := WriteCBZ(out, []OutputEntry{{Filename: "01.png", Data: []byte("previous")}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = WriteCBZ(out, []OutputEntry{
+		{Filename: "01.png", Data: []byte("one")},
+		{Filename: "01.PNG", Data: []byte("two")},
+	})
+	if err == nil {
+		t.Fatal("accepted duplicate names")
+	}
+	after, err := os.ReadFile(out)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("previous archive changed after rejected export: %v", err)
+	}
+}
 
 func makeStripPNG(w, h int, fill color.NRGBA) InputPage {
 	im := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -43,9 +109,9 @@ func TestNaturalSortAndVirtualCanvasStitching(t *testing.T) {
 	p2 := makeStripPNG(200, 350, color.NRGBA{R: 100, G: 150, B: 200, A: 255})
 	p2.Filename = "002.png"
 	p3 := makeStripPNG(200, 250, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-	p3.Filename = "003.png"
+	p3.Filename = "001__002.png"
 
-	// Stitch 001 + 002 into one 650px Virtual Continuous Canvas; keep 003 separate
+	// The final standalone page has the same name as the generated canvas.
 	callIdx := 0
 	units, err := BuildVirtualUnits([]InputPage{p1, p2, p3}, 2000, func(_, _ []byte) bool {
 		callIdx++
@@ -56,6 +122,9 @@ func TestNaturalSortAndVirtualCanvasStitching(t *testing.T) {
 	}
 	if len(units) != 2 {
 		t.Fatalf("expected 2 virtual units, got %d", len(units))
+	}
+	if units[0].Name == units[1].Name {
+		t.Fatalf("stitched and standalone pages share storage key %q", units[0].Name)
 	}
 	if units[0].Height != 650 || len(units[0].SeamSlices) != 2 {
 		t.Fatalf("unexpected stitched unit: h=%d slices=%d", units[0].Height, len(units[0].SeamSlices))

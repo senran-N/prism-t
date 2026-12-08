@@ -67,6 +67,13 @@ type TranslatedUnitResult struct {
 
 const renderPendingStatus = "render_pending"
 
+func analysisStorageStatus(analyzeOnly bool) string {
+	if analyzeOnly {
+		return "analyzed"
+	}
+	return "translation_pending"
+}
+
 func NewOrchestrator(cfg config.Config, st *store.Store, client *Client, comp *narrative.Compiler) *Orchestrator {
 	return &Orchestrator{
 		cfg:      cfg,
@@ -247,7 +254,7 @@ func (o *Orchestrator) TranslatePages(
 						close(state.restoreDone)
 						return
 					}
-					pageID, saveErr := o.store.SavePage(workerCtx, work.ID, opts.ChapterTitle, i, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, "analyzed")
+					pageID, saveErr := o.store.SavePage(workerCtx, work.ID, opts.ChapterTitle, i, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, analysisStorageStatus(opts.AnalyzeOnly))
 					if saveErr != nil {
 						state.layoutErr = fmt.Errorf("save analysis %s: %w", u.Name, saveErr)
 						close(state.layoutReady)
@@ -477,7 +484,7 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 		if decErr != nil {
 			return TranslatedUnitResult{}, fmt.Errorf("decode analysis %s: %w", unit.Name, decErr)
 		}
-		pid, sErr := o.store.SavePage(ctx, work.ID, opts.ChapterTitle, 0, unit.Name, unit.Blake3Hash, pd, unit.PNGBytes, preview, "analyzed")
+		pid, sErr := o.store.SavePage(ctx, work.ID, opts.ChapterTitle, 0, unit.Name, unit.Blake3Hash, pd, unit.PNGBytes, preview, "translation_pending")
 		if sErr != nil {
 			return TranslatedUnitResult{}, fmt.Errorf("save analysis %s: %w", unit.Name, sErr)
 		}
@@ -782,7 +789,7 @@ func (o *Orchestrator) translatePagesWindowed(
 								close(st.restoreDone)
 								continue
 							}
-							pid, sErr := o.store.SavePage(winCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, "analyzed")
+							pid, sErr := o.store.SavePage(winCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, "translation_pending")
 							if sErr != nil {
 								st.layoutErr = fmt.Errorf("save analysis %s: %w", u.Name, sErr)
 								close(st.layoutReady)
@@ -1233,6 +1240,7 @@ func (o *Orchestrator) TranslatePageStream(
 			page    archive.InputPage
 		}
 		var group []pendingSlice
+		names := make(archive.PageNames)
 		totalH := 0
 		seenTotal := totalExpected
 
@@ -1266,6 +1274,7 @@ func (o *Orchestrator) TranslatePageStream(
 				}
 				return false
 			}
+			names.AssignUnit(&unit)
 			slot := &streamUnitSlot{
 				unitIdx:     unitIdx,
 				total:       unitTotal,
@@ -1304,6 +1313,9 @@ func (o *Orchestrator) TranslatePageStream(
 			if item.Err != nil {
 				if flushGroup() {
 					return
+				}
+				if item.Page.Filename != "" {
+					item.Page.Filename = names.Take(item.Page.Filename)
 				}
 				slot := &streamUnitSlot{
 					unitIdx:      item.Index,
@@ -1424,7 +1436,7 @@ func (o *Orchestrator) TranslatePageStream(
 							s.layoutErr = fmt.Errorf("decode analysis %s: %w", u.Name, decErr)
 							return
 						}
-						pid, sErr := o.store.SavePage(streamCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, "analyzed")
+						pid, sErr := o.store.SavePage(streamCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, analysisStorageStatus(opts.AnalyzeOnly))
 						if sErr != nil {
 							s.layoutErr = fmt.Errorf("save analysis %s: %w", u.Name, sErr)
 							return
@@ -1512,7 +1524,7 @@ causalLoop:
 		if slot.saved != nil {
 			record := *slot.saved
 			var err error
-			complete := (record.Summary.Status == "translated" || record.Summary.Status == "reviewed") &&
+			complete := record.HasCompletedTranslation() &&
 				len(record.CompositePNG) > 0 && (len(record.DOM.Nodes) == 0 || record.DOM.Metrics.RenderMs > 0)
 			if !opts.AnalyzeOnly && !complete {
 				record, err = o.ResumeStoredPage(streamCtx, pageID, opts.TargetLang)
@@ -1759,15 +1771,7 @@ func (o *Orchestrator) RerenderStoredPage(
 // MarkPageReviewed marks an existing stored page as reviewed without invoking the Python renderer,
 // clearing NeedsReview flags across all nodes while preserving the existing composite PNG verbatim.
 func (o *Orchestrator) MarkPageReviewed(ctx context.Context, pageID int64) (store.PageRecord, error) {
-	existing, err := o.store.GetPage(ctx, pageID)
-	if err != nil {
-		return store.PageRecord{}, err
-	}
-	for i := range existing.DOM.Nodes {
-		existing.DOM.Nodes[i].Uncertainty.NeedsReview = false
-	}
-	existing.DOM.Metrics.NeedsReviewNodes = 0
-	if err := o.store.UpdatePageRender(ctx, pageID, existing.DOM, existing.CompositePNG, true); err != nil {
+	if err := o.store.MarkPageReviewed(ctx, pageID); err != nil {
 		return store.PageRecord{}, err
 	}
 	return o.store.GetPage(ctx, pageID)
@@ -1822,7 +1826,7 @@ func (o *Orchestrator) translateStoredPage(ctx context.Context, pageID int64, ta
 		lang = cfg.TargetLang
 	}
 	if !fresh && (rec.DOM.TargetLang == "" || strings.EqualFold(rec.DOM.TargetLang, lang)) &&
-		(rec.Summary.Status == renderPendingStatus || rec.Summary.Status == "translated" || rec.Summary.Status == "reviewed") &&
+		(rec.Summary.Status == renderPendingStatus || rec.HasCompletedTranslation()) &&
 		!pageNeedsVisualRestoration(rec.Summary.Status, rec.DOM) {
 		if rec.Summary.Status == renderPendingStatus || len(rec.CompositePNG) == 0 {
 			return o.renderCompiledPage(ctx, rec, lang)
@@ -1845,7 +1849,7 @@ func (o *Orchestrator) translateStoredPage(ctx context.Context, pageID int64, ta
 		if err != nil {
 			return store.PageRecord{}, fmt.Errorf("decode clean preview %s: %w", rec.Summary.Filename, err)
 		}
-		if uErr := o.store.UpdatePageDOMAndStatus(ctx, pageID, rec.DOM, cleanPreview, "analyzed"); uErr != nil {
+		if uErr := o.store.UpdatePageDOMAndStatus(ctx, pageID, rec.DOM, cleanPreview, "translation_pending"); uErr != nil {
 			return store.PageRecord{}, uErr
 		}
 	}

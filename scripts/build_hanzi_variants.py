@@ -95,7 +95,7 @@ def main() -> None:
     table = build_table()
     lines = [f"{k}{v}" for k, v in table.items()]
     payload = "\n".join(lines) + "\n"
-    for rel in ("internal/narrative/hanzi_variants.txt", "engine/prism_t_engine/hanzi_variants.txt"):
+    for rel in ("internal/dom/hanzi_variants.txt", "engine/prism_t_engine/hanzi_variants.txt"):
         out = root / rel
         out.write_text(payload, encoding="utf-8", newline="\n")
         print(f"Wrote {len(table)} pairs to {out}")

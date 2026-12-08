@@ -4,7 +4,50 @@ import numpy as np
 
 from prism_t_engine.codec import decode_image_b64, encode_png_b64
 from prism_t_engine.pipeline import typeset_and_render_page
-from prism_t_engine.schemas import PageDOM, RenderRequest, StyleSpec, TextNode
+from prism_t_engine.schemas import PageDOM, PatchLayers, RenderRequest, StyleSpec, TextNode
+
+
+def test_drag_closed_bubble_moves_ink_and_keeps_source_evidence_in_place() -> None:
+    raw = np.full((96, 240, 3), 255, np.uint8)
+    raw[34:38, 23:30] = 12
+    source = [16, 24, 64, 48]
+    clean = np.full((64, 80, 3), 255, np.uint8)
+    alpha = np.zeros((64, 80), np.uint8)
+    alpha[18:22, 15:22] = 255
+    node = TextNode(
+        id="dialogue", bbox=source, target_text="AB",
+        bubble_polygon=[[16, 24], [80, 24], [80, 72], [16, 72]],
+        style=StyleSpec(orientation="horizontal"),
+        patches=PatchLayers(roi=[8, 16, 80, 64], clean_z0_png_b64=encode_png_b64(clean),
+                            stroke_alpha_png_b64=encode_png_b64(alpha),
+                            source_observed_ink_png_b64=encode_png_b64(alpha),
+                            shading_map_png_b64=encode_png_b64(np.full_like(clean, 220))),
+    )
+    request = RenderRequest(raw_image_png_b64=encode_png_b64(raw),
+                            dom=PageDOM(width=240, height=96, nodes=[node]))
+    first = typeset_and_render_page(request)
+    request.dom = first.dom
+    request.dom.nodes[0].bbox = [176, 28, 44, 32]
+    moved = typeset_and_render_page(request)
+    result = decode_image_b64(moved.composite_png_b64, mode="RGB")
+    pixels = (result != 255).any(axis=2)
+    assert pixels[28:60, 176:220].any()
+    assert not pixels[:, :176].any()
+    assert not pixels[:, 220:].any()
+    patches = moved.dom.nodes[0].patches
+    rx, ry, rw, rh = patches.roi
+    for field in (patches.stroke_alpha_png_b64, patches.source_observed_ink_png_b64):
+        mask = decode_image_b64(field, mode="L")
+        assert mask.shape == (rh, rw)
+        ys, xs = np.where(mask > 0)
+        assert (xs.min() + rx, ys.min() + ry, xs.max() + rx, ys.max() + ry) == (23, 34, 29, 37)
+    shade = decode_image_b64(patches.shading_map_png_b64, mode="RGB")
+    assert shade[34 - ry, 23 - rx, 0] == 220
+    assert shade[28 - ry, 176 - rx, 0] == 255
+    request.dom = moved.dom
+    request.dom.nodes[0].bbox = source
+    restored = typeset_and_render_page(request)
+    np.testing.assert_array_equal(decode_image_b64(restored.composite_png_b64), decode_image_b64(first.composite_png_b64))
 
 
 def test_manual_box_add_move_and_delete_preserve_linf_zero() -> None:

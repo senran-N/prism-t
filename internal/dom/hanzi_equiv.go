@@ -1,17 +1,27 @@
-package narrative
+package dom
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
 //go:embed hanzi_variants.txt
 var hanziVariantsData string
+
+//go:embed hanzi_equiv.go
+var surfaceImplementation string
+
+var surfaceFingerprint = sha256.Sum256([]byte(surfaceImplementation + hanziVariantsData))
+
+func SurfaceTextFingerprint() [32]byte { return surfaceFingerprint }
 
 var (
 	hanziVariantsOnce sync.Once
@@ -65,9 +75,9 @@ func foldCompactNFKC(s string) string {
 		if unicode.IsSpace(r) {
 			continue
 		}
-		b.WriteRune(unicode.ToLower(r))
+		b.WriteRune(r)
 	}
-	return b.String()
+	return cases.Fold().String(b.String())
 }
 
 // foldHanziScript applies NFKC normalization, strips whitespace, lowercases, and folds
@@ -103,7 +113,7 @@ func containsKana(s string) bool {
 // NFKC normalization, whitespace/case folding, and single-character Traditional/Shinjitai
 // to Simplified Hanzi equivalence for Chinese target languages, with zero kana in source.
 func isHanziScriptEquivalent(source, target, targetLang string) bool {
-	if !isChineseTargetLang(targetLang) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetLang)), "zh") {
 		return false
 	}
 	if containsKana(source) || containsKana(norm.NFKC.String(source)) {
@@ -115,4 +125,25 @@ func isHanziScriptEquivalent(source, target, targetLang string) bool {
 		return false
 	}
 	return src == tgt
+}
+
+func EquivalentSurfaceText(source, target, targetLang string) bool {
+	src, dst := foldCompactNFKC(source), foldCompactNFKC(target)
+	return src != "" && dst != "" && (src == dst || isHanziScriptEquivalent(source, target, targetLang))
+}
+
+// UsesRenderLayers reads the render result. Older saved pages predate that field.
+func (n *TextNode) UsesRenderLayers(targetLang string) bool {
+	if n.KeepOriginal {
+		return false
+	}
+	if n.Patches.RenderApplied != nil {
+		return *n.Patches.RenderApplied
+	}
+	if len(n.SourceBBox) == 4 && !slices.Equal(n.SourceBBox, n.BBox) {
+		return true
+	}
+	role := strings.ToLower(strings.TrimSpace(n.VisualRole))
+	surface := n.BubbleKind == "floating_sfx" || n.BubbleKind == "diegetic_surface" || role == "sign" || role == "header"
+	return !surface || !EquivalentSurfaceText(n.SourceText, n.TargetText, targetLang)
 }

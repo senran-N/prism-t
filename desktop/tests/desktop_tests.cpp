@@ -279,6 +279,8 @@ void test_page_dom_lossless_mutation() {
     CHECK(raw_n0.get_string("target_text") == "学长，请等一下！");
     CHECK(raw_n0.at("bbox").at(0).as_int() == 124);
     CHECK(raw_n0.at("bbox").at(3).as_int() == 315);
+    CHECK(raw_n0.at("source_bbox").at(0).as_int() == 120);
+    CHECK(raw_n0.at("source_bbox").at(3).as_int() == 310);
     CHECK(raw_n0.at("style").get_string("font_category") == "mincho");
     CHECK(raw_n0.at("style").at("fg_color_rgba").at(2).as_int() == 74);
     CHECK(raw_n0.at("uncertainty").get_bool("needs_review") == false);
@@ -303,6 +305,10 @@ void test_page_dom_lossless_mutation() {
     CHECK(model.nodes.size() == 3);
     CHECK(model.raw_dom.at("nodes").size() == 3);
     CHECK(model.raw_dom.at("nodes").at(2).get_string("id") == "manual_box_1");
+    const auto& hand_drawn = model.raw_dom.at("nodes").at(2);
+    CHECK(hand_drawn.get_string("fusion_mode") == "clean_interior");
+    CHECK(hand_drawn.get_string("restoration_path") == "solid_fill");
+    CHECK(hand_drawn.at("style").get_string("hollow_mode") == "solid");
 
     CHECK(model.delete_node(1));
     CHECK(model.nodes.size() == 2);

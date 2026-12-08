@@ -32,6 +32,8 @@ const SchemaVersion = 1
 
 const blobRefPrefix = "@blob:"
 
+var ErrPageNotReviewable = errors.New("page needs a completed translation and rendered composite before review")
+
 type Store struct {
 	db          *sql.DB
 	readDB      *sql.DB
@@ -120,14 +122,28 @@ func (p PageRecord) HasExportableComposite() bool {
 	if len(p.CompositePNG) == 0 {
 		return false
 	}
-	switch p.Summary.Status {
-	case "translated", "reviewed":
-		return true
-	case "analyzed":
+	if p.Summary.Status == "analyzed" {
 		return p.DOM.TranslationProgress == nil && p.DOM.RecognitionProgress == nil
-	default:
+	}
+	return p.HasCompletedTranslation()
+}
+
+func (p PageRecord) HasCompletedTranslation() bool {
+	if (p.Summary.Status != "translated" && p.Summary.Status != "reviewed") || p.DOM.TranslationProgress != nil {
 		return false
 	}
+	// Older versions allowed review of a clean preview even before the first
+	// checkpoint. A completed rendering can legitimately contain erased lettering.
+	return p.DOM.Metrics.RenderMs > 0 || allTargetsResolved(p.DOM)
+}
+
+func allTargetsResolved(page dom.PageDOM) bool {
+	for _, node := range page.Nodes {
+		if !node.KeepOriginal && strings.TrimSpace(node.TargetText) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 type Stats struct {
@@ -951,17 +967,45 @@ func (s *Store) UpdatePageDOMAndStatus(
 	return tx.Commit()
 }
 
-func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.PageDOM, compositePNG []byte, markReviewed bool) error {
-	slimDOM, blobs := dehydratePageDOM(pageDOM)
-	domBytes, err := json.Marshal(slimDOM)
+func (s *Store) MarkPageReviewed(ctx context.Context, pageID int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	status := "translated"
-	if markReviewed {
-		status = "reviewed"
+	defer func() { _ = tx.Rollback() }()
+
+	var page PageRecord
+	var domBytes []byte
+	var hasComposite bool
+	if err := tx.QueryRowContext(ctx, `SELECT status, dom_json, coalesce(length(composite_png),0)>0 FROM pages WHERE id=?`, pageID).
+		Scan(&page.Summary.Status, &domBytes, &hasComposite); err != nil {
+		return err
 	}
-	needsRev := computeNeedsReview(pageDOM, status)
+	if err := json.Unmarshal(domBytes, &page.DOM); err != nil {
+		return err
+	}
+	if !hasComposite || !page.HasCompletedTranslation() {
+		return ErrPageNotReviewable
+	}
+	for i := range page.DOM.Nodes {
+		page.DOM.Nodes[i].Uncertainty.NeedsReview = false
+	}
+	page.DOM.Metrics.NeedsReviewNodes = 0
+	domBytes, err = json.Marshal(page.DOM)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE pages SET status='reviewed', needs_review=0, dom_json=?, updated_at=? WHERE id=?`,
+		string(domBytes), time.Now().UTC().Format(time.RFC3339), pageID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.PageDOM, compositePNG []byte, markReviewed bool) error {
+	if len(compositePNG) == 0 {
+		return errors.New("renderer returned an empty composite")
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -973,7 +1017,33 @@ func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.
 	var workID int64
 	var chapterTitle string
 	var pageIndex int
-	if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index FROM pages WHERE id = ?`, pageID).Scan(&workID, &chapterTitle, &pageIndex); err != nil {
+	var previous PageRecord
+	var storedDOM []byte
+	if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index, status, dom_json FROM pages WHERE id = ?`, pageID).
+		Scan(&workID, &chapterTitle, &pageIndex, &previous.Summary.Status, &storedDOM); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(storedDOM, &previous.DOM); err != nil {
+		return err
+	}
+	status := "translated"
+	if previous.Summary.Status != "render_pending" && !previous.HasCompletedTranslation() {
+		if allTargetsResolved(pageDOM) {
+			pageDOM.TranslationProgress = nil
+		} else {
+			status = "translation_pending"
+		}
+	}
+	if markReviewed {
+		if status != "translated" || pageDOM.TranslationProgress != nil {
+			return ErrPageNotReviewable
+		}
+		status = "reviewed"
+	}
+	needsRev := computeNeedsReview(pageDOM, status)
+	slimDOM, blobs := dehydratePageDOM(pageDOM)
+	domBytes, err := json.Marshal(slimDOM)
+	if err != nil {
 		return err
 	}
 	if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {

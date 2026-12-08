@@ -26,6 +26,43 @@ func makeTestVecB64(axis int) string {
 	return base64.StdEncoding.EncodeToString(buf)
 }
 
+func TestEditingAPendingPageOnlyCompletesItWhenAllTargetsAreReady(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "edit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	work, err := st.EnsureWork(ctx, "work", "ja", "en", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := dom.PageDOM{Nodes: []dom.TextNode{{ID: "first", TargetText: "done"}, {ID: "second"}},
+		TranslationProgress: &dom.TranslationProgress{ContextHash: "checkpoint"}}
+	id, err := st.SavePage(ctx, work.ID, "c", 0, "page.png", "hash", page, []byte("raw"), []byte("preview"), "translation_pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdatePageRender(ctx, id, page, []byte("partial edit"), false); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.GetPage(ctx, id)
+	if err != nil || rec.Summary.Status != "translation_pending" || rec.HasExportableComposite() || rec.DOM.TranslationProgress == nil {
+		t.Fatalf("partial edit was finalized or its checkpoint was lost: %s, %v", rec.Summary.Status, err)
+	}
+	if err := st.UpdatePageRender(ctx, id, page, []byte("invalid approval"), true); err == nil {
+		t.Fatal("incomplete edit was approved")
+	}
+	page.Nodes[1].KeepOriginal = true
+	if err := st.UpdatePageRender(ctx, id, page, []byte("final edit"), true); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = st.GetPage(ctx, id)
+	if err != nil || rec.Summary.Status != "reviewed" || !rec.HasExportableComposite() || string(rec.CompositePNG) != "final edit" {
+		t.Fatalf("completed manual edit was not exportable: %s, %v", rec.Summary.Status, err)
+	}
+}
+
 func TestChaptersStayTogetherInNaturalReadingOrder(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "chapters.db"))
 	if err != nil {

@@ -99,7 +99,7 @@ struct StyleSpecView {
     double blend_alpha = 1.0;
     std::string blend_mode = "normal";
     double ink_density_orig = 0.0;
-    std::string hollow_mode;
+    std::string hollow_mode = "solid";
     double weight_scale = 1.0;
     int font_weight = 0;
     double source_font_size_px = 0.0;
@@ -180,8 +180,8 @@ struct TextNodeView {
     TextTrack track = TextTrack::Primary;
     std::array<int, 4> bbox = {0, 0, 0, 0};
     std::string bubble_kind = "speech_oval";
-    std::string fusion_mode = "standard";
-    std::string restoration_path;
+    std::string fusion_mode = "clean_interior";
+    std::string restoration_path = "solid_fill";
     std::string speaker_cluster_id;
     std::string source_text;
     std::string ocr_text;

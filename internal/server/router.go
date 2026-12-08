@@ -298,7 +298,7 @@ func buildCleanPlatePNG(rawPNG []byte, pageDOM dom.PageDOM) ([]byte, error) {
 	}
 	hasAnyPatch := false
 	for _, node := range pageDOM.Nodes {
-		if len(node.Patches.ROI) == 4 && node.Patches.CleanZ0PNGB64 != "" && node.Patches.StrokeAlphaPNGB64 != "" {
+		if node.UsesRenderLayers(pageDOM.TargetLang) && len(node.Patches.ROI) == 4 && node.Patches.CleanZ0PNGB64 != "" && node.Patches.StrokeAlphaPNGB64 != "" {
 			hasAnyPatch = true
 			break
 		}
@@ -315,7 +315,7 @@ func buildCleanPlatePNG(rawPNG []byte, pageDOM dom.PageDOM) ([]byte, error) {
 	modified := false
 
 	for _, node := range pageDOM.Nodes {
-		if len(node.Patches.ROI) != 4 || node.Patches.CleanZ0PNGB64 == "" || node.Patches.StrokeAlphaPNGB64 == "" {
+		if !node.UsesRenderLayers(pageDOM.TargetLang) || len(node.Patches.ROI) != 4 || node.Patches.CleanZ0PNGB64 == "" || node.Patches.StrokeAlphaPNGB64 == "" {
 			continue
 		}
 		rx, ry, rw, rh := node.Patches.ROI[0], node.Patches.ROI[1], node.Patches.ROI[2], node.Patches.ROI[3]
@@ -348,7 +348,6 @@ func buildCleanPlatePNG(rawPNG []byte, pageDOM dom.PageDOM) ([]byte, error) {
 				}
 				di := ((ry+y)*W + (rx + x)) * 4
 				copy(canvas.Pix[di:di+3], z0.Pix[si:si+3])
-				canvas.Pix[di+3] = 255
 				modified = true
 			}
 		}
@@ -946,6 +945,10 @@ func (s *Server) handleRerenderPage(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.orch.RerenderStoredPage(r.Context(), id, req.DOM, req.TargetLang, req.MarkReviewed)
 	if err != nil {
+		if errors.Is(err, store.ErrPageNotReviewable) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -963,6 +966,10 @@ func (s *Server) handleReviewPage(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.orch.MarkPageReviewed(r.Context(), id)
 	if err != nil {
+		if errors.Is(err, store.ErrPageNotReviewable) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "page not found")
 			return

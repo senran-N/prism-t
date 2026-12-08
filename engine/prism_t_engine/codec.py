@@ -7,9 +7,11 @@ import numpy as np
 from PIL import Image
 
 
-def decode_image_b64(b64_str: str, mode: str = "RGB") -> np.ndarray:
+def decode_image_b64(b64_str: str, mode: str | None = "RGB") -> np.ndarray:
     raw = base64.b64decode(b64_str)
     with Image.open(io.BytesIO(raw)) as im:
+        if mode is None:
+            mode = "RGBA" if "A" in im.getbands() or "transparency" in im.info else "RGB"
         converted = im.convert(mode)
         return np.array(converted, dtype=np.uint8)
 

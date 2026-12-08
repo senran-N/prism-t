@@ -1,12 +1,53 @@
 from __future__ import annotations
 
+import base64
+import io
+
 import cv2
 import numpy as np
+import pytest
+from PIL import Image
 from fastapi.testclient import TestClient
 
 from prism_t_engine.app import app
 from prism_t_engine.codec import decode_image_b64, encode_png_b64
 from prism_t_engine.ocr_tps import resolve_ort_providers
+from prism_t_engine.pipeline import analyze_and_restore_page
+from prism_t_engine.schemas import AnalyzeRequest
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_render_preserves_transparent_pixels_in_page_and_slices(indexed):
+    raw = np.array([[[23, 58, 93, 0], [103, 19, 7, 127], [8, 93, 12, 255]]], dtype=np.uint8)
+    if indexed:
+        image = Image.frombytes("P", (3, 1), bytes([0, 1, 2]))
+        image.putpalette(raw[0, :, :3].flatten().tolist())
+        image.info["transparency"] = bytes([0, 127, 255])
+    else:
+        image = Image.fromarray(raw)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    response = TestClient(app).post("/v1/render", json={
+        "raw_image_png_b64": base64.b64encode(buffer.getvalue()).decode(),
+        "dom": {"width": 3, "height": 1, "nodes": [],
+                "seam_slices": [{"index": 0, "height": 1, "y_offset": 0}]},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert len(result["slice_pngs_b64"]) == 1
+    for encoded in [result["composite_png_b64"], *result["slice_pngs_b64"]]:
+        np.testing.assert_array_equal(decode_image_b64(encoded, mode="RGBA"), raw)
+    assert result["dom"]["metrics"]["unmasked_linf"] == 0
+
+
+def test_analyze_only_preview_retains_original_transparency():
+    raw = np.full((32, 32, 4), [37, 99, 120, 255], dtype=np.uint8)
+    raw[:, :8, 3] = 0
+    raw[:, 8:16, 3] = 127
+    response = analyze_and_restore_page(
+        AnalyzeRequest(image_png_b64=encode_png_b64(raw), recognize_text=False), pre_detected_regions=[]
+    )
+    np.testing.assert_array_equal(decode_image_b64(response.clean_preview_png_b64, mode="RGBA"), raw)
 
 
 def test_fastapi_analyze_and_render_roundtrip(monkeypatch):

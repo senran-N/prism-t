@@ -396,7 +396,10 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
         }
     }
     if (next.track != prev.track) nj.set("track", text_track_wire_name(next.track));
-    if (next.bbox != prev.bbox) nj.set("bbox", make_int4(next.bbox));
+    if (next.bbox != prev.bbox) {
+        if (nj.at("source_bbox").size() != 4) nj.set("source_bbox", make_int4(prev.bbox));
+        nj.set("bbox", make_int4(next.bbox));
+    }
     if (next.bubble_kind != prev.bubble_kind) nj.set("bubble_kind", next.bubble_kind);
     if (next.fusion_mode != prev.fusion_mode) nj.set("fusion_mode", next.fusion_mode);
     if (next.restoration_path != prev.restoration_path) nj.set("restoration_path", next.restoration_path);
@@ -498,7 +501,6 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
         added.reading_order = static_cast<int>(nodes.size());
     }
     if (added.bubble_kind.empty()) added.bubble_kind = "speech_oval";
-    if (added.fusion_mode.empty()) added.fusion_mode = "standard";
 
     JsonValue nj = JsonValue::object();
     if (added.panel_index.has_value()) {

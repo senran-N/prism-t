@@ -61,9 +61,6 @@ var transcriptionImplementation []byte
 //go:embed vision.go
 var visionImplementation []byte
 
-//go:embed hanzi_equiv.go
-var hanziEquivImplementation []byte
-
 type translationCheckpoint struct {
 	progress *dom.TranslationProgress
 	save     func() error
@@ -1506,13 +1503,5 @@ func isUnchangedSurfaceText(bubbleKind, visualRole, sourceText, targetText, targ
 		!strings.EqualFold(strings.TrimSpace(visualRole), "sign") {
 		return false
 	}
-	src := foldCompactNFKC(sourceText)
-	tgt := foldCompactNFKC(targetText)
-	if src == "" || tgt == "" {
-		return false
-	}
-	if strings.EqualFold(src, tgt) {
-		return true
-	}
-	return isHanziScriptEquivalent(sourceText, targetText, targetLang)
+	return dom.EquivalentSurfaceText(sourceText, targetText, targetLang)
 }

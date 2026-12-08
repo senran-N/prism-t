@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -777,5 +778,76 @@ func TestReviewPageEndpointSkipsEngineRenderAndClearsNeedsReview(t *testing.T) {
 	if stored.Summary.Status != "reviewed" || stored.Summary.NeedsReview || !bytes.Equal(stored.CompositePNG, compPNG) {
 		t.Fatalf("stored page mismatch after review: status=%q needs_review=%v compLen=%d",
 			stored.Summary.Status, stored.Summary.NeedsReview, len(stored.CompositePNG))
+	}
+}
+
+func TestReviewCannotPromoteAnUnfinishedPreview(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.AdminToken = "review-test"
+	st, err := store.Open(filepath.Join(t.TempDir(), "review.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	work, err := st.EnsureWork(ctx, "review", "ja", "en", "manga_rtl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := engine.NewClient("http://127.0.0.1:1")
+	comp := narrative.NewCompiler(cfg)
+	handler := New(cfg, st, eng, engine.NewOrchestrator(cfg, st, eng, comp), comp).Handler()
+	for i, tc := range []struct {
+		status                   string
+		translation              *dom.TranslationProgress
+		recognition              *dom.RecognitionProgress
+		target                   string
+		reviewable, downloadable bool
+	}{
+		{"translation_pending", nil, nil, "", false, false},
+		{"render_pending", nil, nil, "translated", false, false},
+		{"reviewed", &dom.TranslationProgress{}, nil, "", false, false},
+		{"reviewed", nil, nil, "", false, false},
+		{"reviewed", nil, &dom.RecognitionProgress{}, "", false, false},
+		{"analyzed", nil, nil, "", false, true},
+		{"translated", nil, &dom.RecognitionProgress{}, "translated", true, true},
+	} {
+		t.Run(fmt.Sprintf("%s-%d", tc.status, i), func(t *testing.T) {
+			page := dom.PageDOM{Nodes: []dom.TextNode{{ID: "n", SourceText: "原文", TargetText: tc.target}},
+				RecognitionProgress: tc.recognition, TranslationProgress: tc.translation}
+			id, err := st.SavePage(ctx, work.ID, "c", i, fmt.Sprintf("%d.png", i), "hash", page, []byte("raw"), []byte("preview"), tc.status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := fmt.Sprintf("/api/v1/pages/%d", id)
+			request := func(method, suffix string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(method, path+suffix, nil)
+				req.Header.Set("X-Prism-Token", cfg.AdminToken)
+				resp := httptest.NewRecorder()
+				handler.ServeHTTP(resp, req)
+				return resp
+			}
+			if got := request("GET", "/composite"); got.Code != http.StatusOK || got.Body.String() != "preview" {
+				t.Fatalf("preview: %d %q", got.Code, got.Body.String())
+			}
+			want := http.StatusConflict
+			if tc.reviewable {
+				want = http.StatusOK
+			}
+			if got := request("POST", "/review"); got.Code != want {
+				t.Errorf("review: got %d, want %d", got.Code, want)
+			}
+			want = http.StatusConflict
+			if tc.downloadable {
+				want = http.StatusOK
+			}
+			if got := request("GET", "/composite?download=1"); got.Code != want {
+				t.Errorf("download after review: got %d, want %d", got.Code, want)
+			}
+			stored, err := st.GetPage(ctx, id)
+			if err != nil || (!tc.reviewable && stored.Summary.Status != tc.status) {
+				t.Fatalf("status changed: %+v, %v", stored.Summary, err)
+			}
+		})
 	}
 }

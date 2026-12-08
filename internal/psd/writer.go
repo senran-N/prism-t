@@ -24,12 +24,13 @@ type Layer struct {
 	Opacity    uint8
 	OpacitySet bool   // When true, Opacity=0 means fully transparent rather than defaulting to 255
 	BlendMode  string // "norm", "mul ", "scrn"
+	Clipped    bool   // Clip this layer to the base layer's opacity.
 }
 
 type Document struct {
 	Width     int
 	Height    int
-	Composite []byte // Row-major 3 * Width * Height RGB bytes (or 4*W*H converted)
+	Composite []byte // Row-major RGB or unassociated RGBA.
 	Layers    []Layer
 }
 
@@ -187,8 +188,11 @@ func Encode(doc *Document) ([]byte, error) {
 	if doc.Width <= 0 || doc.Height <= 0 {
 		return nil, fmt.Errorf("invalid PSD dimensions %dx%d", doc.Width, doc.Height)
 	}
-	if len(doc.Composite) != doc.Width*doc.Height*3 {
-		return nil, fmt.Errorf("composite RGB size mismatch: got %d, want %d", len(doc.Composite), doc.Width*doc.Height*3)
+	channels := 3
+	if len(doc.Composite) == doc.Width*doc.Height*4 {
+		channels = 4
+	} else if len(doc.Composite) != doc.Width*doc.Height*3 {
+		return nil, fmt.Errorf("composite size mismatch: got %d bytes for %dx%d", len(doc.Composite), doc.Width, doc.Height)
 	}
 
 	var out bytes.Buffer
@@ -197,7 +201,7 @@ func Encode(doc *Document) ([]byte, error) {
 	out.WriteString("8BPS")
 	_ = binary.Write(&out, binary.BigEndian, uint16(1)) // Version 1
 	out.Write(make([]byte, 6))                          // Reserved
-	_ = binary.Write(&out, binary.BigEndian, uint16(3)) // 3 channels in merged composite
+	_ = binary.Write(&out, binary.BigEndian, uint16(channels))
 	_ = binary.Write(&out, binary.BigEndian, uint32(doc.Height))
 	_ = binary.Write(&out, binary.BigEndian, uint32(doc.Width))
 	_ = binary.Write(&out, binary.BigEndian, uint16(8)) // 8 bits per channel
@@ -261,7 +265,11 @@ func Encode(doc *Document) ([]byte, error) {
 				op = 255
 			}
 			rec.WriteByte(op)
-			rec.WriteByte(0) // Clipping base
+			if lyr.Clipped {
+				rec.WriteByte(1)
+			} else {
+				rec.WriteByte(0)
+			}
 			rec.WriteByte(0) // Flags (visible)
 			rec.WriteByte(0) // Filler
 
@@ -273,7 +281,11 @@ func Encode(doc *Document) ([]byte, error) {
 		}
 
 		var layerInfoBody bytes.Buffer
-		_ = binary.Write(&layerInfoBody, binary.BigEndian, int16(len(encLayers)))
+		layerCount := int16(len(encLayers))
+		if channels == 4 {
+			layerCount = -layerCount // PSD v1 marks merged transparency with a negative layer count.
+		}
+		_ = binary.Write(&layerInfoBody, binary.BigEndian, layerCount)
 		// Layer records and channel data share the document's bottom-to-top order.
 		// Independently recomposing the exported stack must reproduce Composite.
 		for i := 0; i < len(encLayers); i++ {
@@ -301,15 +313,23 @@ func Encode(doc *Document) ([]byte, error) {
 
 	// 5. Merged Composite Image Data Section (PackBits RLE across R, G, B planes)
 	W, H := doc.Width, doc.Height
-	rowCounts := make([]uint16, 3*H)
-	compRows := make([][]byte, 3*H)
+	rowCounts := make([]uint16, channels*H)
+	compRows := make([][]byte, channels*H)
 	planeRow := make([]byte, W)
 
-	for c := 0; c < 3; c++ {
+	for c := 0; c < channels; c++ {
 		for y := 0; y < H; y++ {
-			base := y * W * 3
 			for x := 0; x < W; x++ {
-				planeRow[x] = doc.Composite[base+x*3+c]
+				i := (y*W + x) * channels
+				v := doc.Composite[i+c]
+				if channels == 4 && c < 3 {
+					// Photoshop stores the partially transparent merged preview over white.
+					a := int(doc.Composite[i+3])
+					if a > 0 && a < 255 {
+						v = byte((int(v)*a + 255*(255-a) + 127) / 255)
+					}
+				}
+				planeRow[x] = v
 			}
 			rle := PackBitsEncode(planeRow)
 			if len(rle) > 0xFFFF {
@@ -372,9 +392,12 @@ func BuildFromComicDOM(rawImgBytes, compositeImgBytes []byte, pageDOM dom.PageDO
 	if composite.Bounds() != raw.Bounds() {
 		return nil, fmt.Errorf("raw/composite dimensions differ")
 	}
-	compRGB := make([]byte, W*H*3)
-	for i := 0; i < W*H; i++ {
-		copy(compRGB[i*3:i*3+3], composite.Pix[i*4:i*4+3])
+	merged := composite.Pix
+	if composite.Opaque() {
+		merged = make([]byte, W*H*3)
+		for i := 0; i < W*H; i++ {
+			copy(merged[i*3:i*3+3], composite.Pix[i*4:i*4+3])
+		}
 	}
 	clean := make([]byte, W*H*4)
 	foreground := make([]byte, W*H*4)
@@ -383,7 +406,7 @@ func BuildFromComicDOM(rawImgBytes, compositeImgBytes []byte, pageDOM dom.PageDO
 		{Name: "01_Restored_Clean_Z0", Width: W, Height: H, RGBA: clean, Opacity: 255, BlendMode: "norm"},
 	}
 	for _, node := range pageDOM.Nodes {
-		if node.KeepOriginal {
+		if !node.UsesRenderLayers(pageDOM.TargetLang) {
 			continue
 		}
 		if len(node.Patches.ROI) != 4 {
@@ -483,5 +506,11 @@ func BuildFromComicDOM(rawImgBytes, compositeImgBytes []byte, pageDOM dom.PageDO
 		layers = append(layers, Layer{Name: fmt.Sprintf("%02d_Node_Z1_%s_%s", len(layers), node.ID, label), Left: rx, Top: ry, Width: rw, Height: rh, RGBA: z1.Pix, Opacity: 255, OpacitySet: true, BlendMode: blend})
 	}
 	layers = append(layers, Layer{Name: "99_Foreground_Occluders_Z2", Width: W, Height: H, RGBA: foreground, Opacity: 255, BlendMode: "norm"})
-	return &Document{Width: W, Height: H, Composite: compRGB, Layers: layers}, nil
+	if len(merged) == W*H*4 {
+		// Localization paints on the original page matte, which the renderer preserves.
+		for i := 1; i < len(layers); i++ {
+			layers[i].Clipped = true
+		}
+	}
+	return &Document{Width: W, Height: H, Composite: merged, Layers: layers}, nil
 }

@@ -242,3 +242,46 @@ func TestBuildFromComicDOMSkipsKeepOriginalNodes(t *testing.T) {
 		t.Fatalf("Encode PSD with KeepOriginal failed: err=%v", err)
 	}
 }
+
+func TestArchivedUnchangedSignKeepsOriginalInEditableLayers(t *testing.T) {
+	raw := encodeTestPNG(1, 1, color.NRGBA{R: 20, G: 20, B: 20, A: 255})
+	white := base64.StdEncoding.EncodeToString(encodeTestPNG(1, 1, color.NRGBA{R: 255, G: 255, B: 255, A: 255}))
+	page := dom.PageDOM{Nodes: []dom.TextNode{{
+		ID: "sign", BubbleKind: "diegetic_surface", SourceText: "EXIT", TargetText: "EXIT",
+		Patches: dom.PatchLayers{ROI: []int{0, 0, 1, 1}, CleanZ0PNGB64: white, StrokeAlphaPNGB64: white, RenderedZ1PNGB64: white},
+	}}}
+	doc, err := BuildFromComicDOM(raw, raw, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Layers) != 3 || doc.Layers[1].RGBA[3] != 0 || doc.Layers[2].RGBA[3] != 0 {
+		t.Fatal("editable layers alter the preserved sign")
+	}
+}
+
+func TestPSDStoresPageTransparency(t *testing.T) {
+	raw := encodeTestPNG(2, 1, color.NRGBA{R: 101, G: 187, B: 241, A: 127})
+	doc, err := BuildFromComicDOM(raw, raw, dom.PageDOM{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Encode(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.BigEndian.Uint16(b[12:14]); got != 4 {
+		t.Fatalf("transparent merged PSD has %d channels, want 4", got)
+	}
+	if got := int16(binary.BigEndian.Uint16(b[42:44])); got != -3 {
+		t.Fatalf("merged transparency must be signalled by the PSD layer count, got %d", got)
+	}
+	// Skip the three variable-length sections to reach the merged RLE row counts.
+	offset := 26
+	for range 3 {
+		offset += 4 + int(binary.BigEndian.Uint32(b[offset:offset+4]))
+	}
+	alphaRowBytes := int(binary.BigEndian.Uint16(b[offset+8 : offset+10]))
+	if got, err := PackBitsDecode(b[len(b)-alphaRowBytes:], 2); err != nil || !bytes.Equal(got, []byte{127, 127}) {
+		t.Fatalf("merged alpha scanline: got %v, error %v", got, err)
+	}
+}

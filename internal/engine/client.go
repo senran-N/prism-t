@@ -253,6 +253,12 @@ func stripDebugPatchLayers(pageDOM dom.PageDOM) (dom.PageDOM, map[string]debugPa
 	copy(strippedNodes, pageDOM.Nodes)
 	for i := range strippedNodes {
 		p := &strippedNodes[i].Patches
+		b, roi := strippedNodes[i].BBox, p.ROI
+		// When a drag expands the ROI, the renderer must pad its evidence rasters too.
+		if len(b) == 4 && len(roi) == 4 &&
+			(b[0] < roi[0] || b[1] < roi[1] || b[0]+b[2] > roi[0]+roi[2] || b[1]+b[3] > roi[1]+roi[3]) {
+			continue
+		}
 		if p.SourceObservedInkPNGB64 != "" || p.SourceDomainPNGB64 != "" ||
 			p.RefinedStrokePNGB64 != "" || p.InpaintUnknownPNGB64 != "" ||
 			p.InferredBackgroundPNGB64 != "" || p.BoundaryOpacityPNGB64 != "" {

@@ -87,7 +87,8 @@ func (n *TextNode) RenderedScaleRatio() float64 {
 }
 
 type PatchLayers struct {
-	ROI                      []int  `json:"roi"`
+	RenderApplied            *bool  `json:"render_applied,omitempty"`
+	ROI                      []int  `json:"roi,omitempty"`
 	CleanZ0PNGB64            string `json:"clean_z0_png_b64"`
 	StrokeAlphaPNGB64        string `json:"stroke_alpha_png_b64"`
 	SourceObservedInkPNGB64  string `json:"source_observed_ink_png_b64"`
@@ -138,6 +139,7 @@ type TextNode struct {
 	ReadingOrder            int             `json:"reading_order"`
 	Track                   string          `json:"track"`
 	BBox                    []int           `json:"bbox"`
+	SourceBBox              []int           `json:"source_bbox,omitempty"`
 	Polygon                 [][]float64     `json:"polygon,omitempty"`
 	SourceLines             [][]int         `json:"source_lines,omitempty"`
 	SourceReviewLines       [][]int         `json:"source_review_lines,omitempty"`

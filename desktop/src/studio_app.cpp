@@ -1956,7 +1956,7 @@ void StudioApp::poll_file_dialogs_() {
                             ToastLevel::Info);
             } else if (state_.selected_page_id > 0) {
                 state_.busy_export = true;
-                bridge_.export_file("/api/v1/pages/" + std::to_string(state_.selected_page_id) + "/composite", path, "PNG");
+                bridge_.export_file("/api/v1/pages/" + std::to_string(state_.selected_page_id) + "/composite?download=1", path, "PNG");
             }
             break;
         }

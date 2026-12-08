@@ -469,17 +469,16 @@ func perceptionContextHash(cfg config.Config, targetLang, profile string, reques
 		ReasoningEffort string
 		PreserveArtText bool
 		Image           [32]byte
-		Implementation  [6][32]byte
+		Implementation  [5][32]byte
 	}{
 		profile, targetLang, requests, cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMReasoningEffort, cfg.PreserveArtText,
 		sha256.Sum256(rawPNG),
-		[6][32]byte{
+		[5][32]byte{
 			sha256.Sum256(scriptPipelineImplementation),
 			sha256.Sum256(compilerImplementation),
 			sha256.Sum256(transcriptionImplementation),
 			sha256.Sum256(visionImplementation),
-			sha256.Sum256(hanziEquivImplementation),
-			sha256.Sum256([]byte(hanziVariantsData)),
+			dom.SurfaceTextFingerprint(),
 		},
 	})
 	if err != nil {
@@ -1064,18 +1063,17 @@ func (c *Compiler) compilePageScriptPipeline(
 		ReasoningEffort string
 		Vision          bool
 		Image           [32]byte
-		Implementation  [5][32]byte
+		Implementation  [4][32]byte
 	}{
 		pageDOM.FormatProfile, targetLang, chapterSummary, castBriefs, relBriefs, glossBriefs,
 		priorTurns, opts.NextPagePreview, scriptNodes,
 		c.cfg.LLMBaseURL, c.cfg.LLMModel, c.cfg.LLMReasoningEffort, c.cfg.LLMVision,
 		sha256.Sum256(rawPNG),
-		[5][32]byte{
+		[4][32]byte{
 			sha256.Sum256(scriptPipelineImplementation),
 			sha256.Sum256(compilerImplementation),
 			sha256.Sum256(fidelityImplementation),
-			sha256.Sum256(hanziEquivImplementation),
-			sha256.Sum256([]byte(hanziVariantsData)),
+			dom.SurfaceTextFingerprint(),
 		},
 	})
 	if err != nil {

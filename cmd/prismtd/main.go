@@ -292,11 +292,22 @@ func runTranslate(args []string) error {
 	}
 
 	ext := strings.ToLower(filepath.Ext(*outPath))
-	if ext == ".cbz" {
-		var allSlices []archive.OutputEntry
-		for _, r := range results {
-			allSlices = append(allSlices, r.SliceEntries...)
+	var allSlices []archive.OutputEntry
+	for _, r := range results {
+		allSlices = append(allSlices, r.SliceEntries...)
+	}
+	// Flattening archive directories can interleave chapters when a reader sorts by filename.
+	numberExports := false
+	for i := 1; i < len(allSlices); i++ {
+		if !archive.NaturalLess(allSlices[i-1].Filename, allSlices[i].Filename) {
+			numberExports = true
+			for j := range allSlices {
+				allSlices[j].Filename = fmt.Sprintf("%06d_%s", j+1, allSlices[j].Filename)
+			}
+			break
 		}
+	}
+	if ext == ".cbz" {
 		if err := archive.WriteCBZ(*outPath, allSlices); err != nil {
 			return err
 		}
@@ -326,13 +337,14 @@ func runTranslate(args []string) error {
 	if err := os.MkdirAll(*outPath, 0o755); err != nil {
 		return err
 	}
-	for _, r := range results {
-		for _, sl := range r.SliceEntries {
-			if err := os.WriteFile(filepath.Join(*outPath, sl.Filename), sl.Data, 0o644); err != nil {
-				return err
-			}
+	for _, sl := range allSlices {
+		if err := os.WriteFile(filepath.Join(*outPath, sl.Filename), sl.Data, 0o644); err != nil {
+			return err
 		}
-		if *exportPSD {
+	}
+	if *exportPSD {
+		firstSlice := 1
+		for _, r := range results {
 			rec, gErr := st.GetPage(ctx, r.PageID)
 			if gErr != nil {
 				return gErr
@@ -346,6 +358,10 @@ func runTranslate(args []string) error {
 				return eErr
 			}
 			psdName := strings.TrimSuffix(r.Filename, filepath.Ext(r.Filename)) + ".psd"
+			if numberExports {
+				psdName = fmt.Sprintf("%06d_%s", firstSlice, psdName)
+			}
+			firstSlice += len(r.SliceEntries)
 			if err := os.WriteFile(filepath.Join(*outPath, psdName), psdBytes, 0o644); err != nil {
 				return err
 			}

@@ -3,6 +3,7 @@ package archive
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"image"
@@ -12,6 +13,7 @@ import (
 	"image/png"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	_ "github.com/gen2brain/avif"
 	"github.com/zeebo/blake3"
 	_ "golang.org/x/image/webp"
+	"golang.org/x/text/unicode/norm"
 
 	"prism-t/internal/dom"
 )
@@ -39,6 +42,53 @@ type VirtualUnit struct {
 	Width      int
 	Height     int
 	SeamSlices []dom.SeamSlice
+}
+
+// PageNames allocates flat, case-insensitively unique output stems in reading order.
+// Extensions are preserved for display, but all page images export as PNG.
+type PageNames map[string]int
+
+func filenameKey(name string) string {
+	return norm.NFC.String(strings.ToLower(name))
+}
+
+func (used PageNames) Take(input string) string {
+	name := path.Base(strings.ReplaceAll(input, "\\", "/"))
+	name = strings.Map(func(r rune) rune {
+		if r < ' ' || strings.ContainsRune(`<>:"|?*`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	if !filepath.IsLocal(name) || name == "." {
+		name = "_" + name
+	}
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	key := filenameKey(EnsurePNGExt(name))
+	n := used[key]
+	if n == 0 {
+		used[key] = 1
+		return name
+	}
+	for {
+		n++
+		candidate := fmt.Sprintf("%s~%d%s", stem, n, ext)
+		candidateKey := filenameKey(EnsurePNGExt(candidate))
+		if used[candidateKey] == 0 {
+			used[key] = n
+			used[candidateKey] = 1
+			return candidate
+		}
+	}
+}
+
+// AssignUnit reserves both the stored canvas name and its independently exported slices.
+func (used PageNames) AssignUnit(unit *VirtualUnit) {
+	for i := range unit.SeamSlices {
+		unit.SeamSlices[i].Filename = used.Take(unit.SeamSlices[i].Filename)
+	}
+	unit.Name = used.Take(unit.Name)
 }
 
 func IsSupportedImage(name string) bool {
@@ -174,11 +224,13 @@ func ReadInputPages(inputPath string) ([]InputPage, error) {
 		return nil, err
 	}
 	pages := make([]InputPage, 0, len(paths))
+	names := make(PageNames)
 	for _, p := range paths {
 		page, err := ReadInputPageFile(p)
 		if err != nil {
 			return nil, err
 		}
+		page.Filename = names.Take(page.Filename)
 		pages = append(pages, page)
 	}
 	return pages, nil
@@ -191,31 +243,50 @@ func readZipPages(zipPath string) ([]InputPage, error) {
 	}
 	defer zr.Close()
 
+	return ReadZIPPages(context.Background(), &zr.Reader, 0, 0)
+}
+
+// ReadZIPPages decodes pages in natural archive-path order. Zero limits are unlimited.
+func ReadZIPPages(ctx context.Context, zr *zip.Reader, maxPages int, maxImageBytes int64) ([]InputPage, error) {
 	var files []*zip.File
 	for _, f := range zr.File {
 		if !f.FileInfo().IsDir() && !strings.HasPrefix(filepath.Base(f.Name), ".") && IsSupportedImage(f.Name) {
 			files = append(files, f)
 		}
 	}
-	sort.Slice(files, func(i, j int) bool { return NaturalLess(files[i].Name, files[j].Name) })
+	sort.SliceStable(files, func(i, j int) bool { return NaturalLess(files[i].Name, files[j].Name) })
+	if maxPages > 0 && len(files) > maxPages {
+		files = files[:maxPages]
+	}
 
 	pages := make([]InputPage, 0, len(files))
+	names := make(PageNames)
 	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
-		raw, rErr := io.ReadAll(rc)
+		var input io.Reader = rc
+		if maxImageBytes > 0 {
+			input = io.LimitReader(rc, maxImageBytes+1)
+		}
+		raw, rErr := io.ReadAll(input)
 		_ = rc.Close()
 		if rErr != nil {
 			return nil, rErr
+		}
+		if maxImageBytes > 0 && int64(len(raw)) > maxImageBytes {
+			return nil, fmt.Errorf("%s exceeds the page size limit", f.Name)
 		}
 		pBytes, hash, w, h, err := NormalizeToPNG(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.Name, err)
 		}
 		pages = append(pages, InputPage{
-			Filename:   filepath.Base(f.Name),
+			Filename:   names.Take(f.Name),
 			PNGBytes:   pBytes,
 			Blake3Hash: hash,
 			Width:      w,
@@ -236,6 +307,7 @@ func BuildVirtualUnits(
 		maxCanvasHeight = 7680
 	}
 	var units []VirtualUnit
+	names := make(PageNames)
 	i := 0
 	for i < len(pages) {
 		group := []InputPage{pages[i]}
@@ -259,6 +331,7 @@ func BuildVirtualUnits(
 		if err != nil {
 			return nil, err
 		}
+		names.AssignUnit(&unit)
 		units = append(units, unit)
 		i = j
 	}
@@ -392,7 +465,13 @@ func WriteCBZ(outPath string, entries []OutputEntry) error {
 	if len(entries) == 0 {
 		return fmt.Errorf("no completed pages to archive")
 	}
+	names := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		name := filenameKey(path.Clean(strings.ReplaceAll(e.Filename, "\\", "/")))
+		if names[name] {
+			return fmt.Errorf("duplicate CBZ page name %q", e.Filename)
+		}
+		names[name] = true
 		if len(e.Data) == 0 {
 			return fmt.Errorf("page %s has no rendered image", e.Filename)
 		}

@@ -124,7 +124,7 @@ def _layout_state_bytes(state: dict) -> int:
     tp = state.get("text_probability")
     so = state.get("stroke_owners")
     total = 0
-    for arr in (raw, tp, so):
+    for arr in (raw, state.get("raw_alpha"), tp, so):
         if isinstance(arr, np.ndarray):
             total += int(arr.nbytes)
     for meta in state.get("stage1_meta", ()):
@@ -689,7 +689,8 @@ def _compute_layout_state(
     req: AnalyzeRequest, pre_detected_regions: list[dict] | None = None
 ) -> tuple[PageDOM, dict]:
     t0 = time.perf_counter()
-    raw_rgb = decode_image_b64(req.image_png_b64, mode="RGB")
+    raw_page = decode_image_b64(req.image_png_b64, mode=None)
+    raw_rgb = np.ascontiguousarray(raw_page[:, :, :3])
     H, W = raw_rgb.shape[:2]
 
     light_ink = None
@@ -1662,6 +1663,7 @@ def _compute_layout_state(
 
     cached_state = {
         "raw_rgb": raw_rgb,
+        "raw_alpha": raw_page[:, :, 3].copy() if raw_page.shape[2] == 4 else None,
         "H": H,
         "W": W,
         "profile": profile,
@@ -2330,6 +2332,8 @@ def _restore_from_state(
             analyze_ms=elapsed_ms,
         ),
     )
+    if state.get("raw_alpha") is not None:
+        clean_canvas = np.dstack((clean_canvas, state["raw_alpha"]))
     return AnalyzeResponse(dom=dom, clean_preview_png_b64=encode_png_b64(clean_canvas))
 
 
@@ -2655,7 +2659,7 @@ def harmonize_dom_nodes_typography(nodes: list) -> None:
 def _render_fingerprint(node: TextNode) -> str:
     payload = node.model_dump_json(exclude={
         "layout": True, "uncertainty": True,
-        "patches": {"rendered_z1_png_b64", "render_fingerprint"},
+        "patches": {"rendered_z1_png_b64", "render_fingerprint", "render_applied"},
     })
     return hashlib.sha256(_RENDER_IMPLEMENTATION + payload.encode()).hexdigest()
 
@@ -2723,7 +2727,9 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
     rubies_to_render = node.target_ruby_pairs if node.target_text.strip() else node.ruby_pairs
 
     bx, by, bw_n, bh_n = node.bbox
-    sdf_poly = node.bubble_polygon if node.bubble_polygon else [
+    moved = node.source_bbox is not None and node.bbox != node.source_bbox
+    bubble_polygon = [] if moved else node.bubble_polygon
+    sdf_poly = bubble_polygon or [
         [float(bx), float(by)],
         [float(bx + bw_n), float(by)],
         [float(bx + bw_n), float(by + bh_n)],
@@ -2731,23 +2737,22 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
     ]
 
     # For planar perspective signs, typeset in canonical upright space before perspective homography warp!
-    enclosed = bool(node.bubble_polygon and node.bubble_kind not in ("floating_sfx", "diegetic_surface"))
-    if node.fusion_mode == "diegetic_planar" and len(node.bubble_polygon) == 4:
+    enclosed = moved or bool(bubble_polygon and node.bubble_kind not in ("floating_sfx", "diegetic_surface"))
+    if node.fusion_mode == "diegetic_planar" and len(bubble_polygon) == 4:
         flat_sdf = np.ones((rh, rw), dtype=np.float32)
         padded = np.pad(flat_sdf, ((1, 1), (1, 1)), mode="constant", constant_values=0)
         sdf_field = cv2.distanceTransform(padded.astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
         pole_xy = (rw * 0.5, rh * 0.5)
     else:
         sdf_field, pole_xy = build_interior_sdf((rh, rw), (rx0, ry0), sdf_poly)
-        if not node.bubble_polygon:
-            bx, by, bw_n, bh_n = node.bbox
+        if not bubble_polygon:
             pole_xy = (
                 float(bx - rx0 + 0.5 * bw_n),
                 float(by - ry0 + 0.5 * bh_n),
             )
 
     lines = [[x - rx0, y - ry0, w, h] for x, y, w, h in node.source_lines] if not enclosed else []
-    quads = [[[x - rx0, y - ry0] for x, y in quad] for quad in node.source_quadrilaterals]
+    quads = [] if moved else [[[x - rx0, y - ry0] for x, y in quad] for quad in node.source_quadrilaterals]
     if not enclosed and node.style.orientation == "vertical" and node.source_review_lines and len(node.source_review_lines) == len(lines):
         for i, (x, y, w, h) in enumerate(node.source_review_lines):
             if node.source_review_lines[i] != node.source_lines[i]:
@@ -2774,7 +2779,7 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
             })
 
     lettering_domain = None
-    if node.patches.lettering_domain_png_b64:
+    if node.patches.lettering_domain_png_b64 and not moved:
         from .paper_lettering import balanced_caption_ribbons, scanned_caption_ribbons
 
         lettering_domain = decode_image_b64(node.patches.lettering_domain_png_b64, mode="L") > 0
@@ -2901,8 +2906,8 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
     # Apply 3D planar Homography or curved SFX spine TPS warp when physically grounded in scene
     if lettering_domain is not None:
         z1_rgba[~lettering_domain] = 0
-    elif node.fusion_mode == "diegetic_planar" and len(node.bubble_polygon) == 4:
-        quad_loc = np.array([[p[0] - rx0, p[1] - ry0] for p in node.bubble_polygon], dtype=np.float32)
+    elif node.fusion_mode == "diegetic_planar" and len(bubble_polygon) == 4:
+        quad_loc = np.array([[p[0] - rx0, p[1] - ry0] for p in bubble_polygon], dtype=np.float32)
         H_mat = compute_diegetic_homography(z1_rgba.shape[:2], quad_loc)
         node.homography_3x3 = [[float(v) for v in row] for row in H_mat.tolist()]
         z1_rgba = warp_diegetic_layer_perspective_or_spine(
@@ -2910,6 +2915,7 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
         )
     elif (
         node.bubble_kind == "floating_sfx"
+        and not moved
         and not node.source_quadrilaterals
         and 1 <= len(layout.lines) <= 3
         and len(node.spine_points) >= 4
@@ -2954,18 +2960,16 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
         return
     node.bbox = [bx, by, bw, bh]
 
-    pad = max(8, min(32, min(bw, bh) // 4))
-    want_x0 = max(0, bx - pad)
-    want_y0 = max(0, by - pad)
-    want_x1 = min(W, bx + bw + pad)
-    want_y1 = min(H, by + bh + pad)
-
     # Case 1: Brand-new user-drawn box (no Z0 patch yet) -> inpaint ONLY inside user's drawn box.
     if not node.patches.clean_z0_png_b64 or not node.patches.roi or len(node.patches.roi) != 4 or node.patches.roi[2] <= 0 or node.patches.roi[3] <= 0:
-        rx0, ry0 = want_x0, want_y0
-        rw, rh = want_x1 - want_x0, want_y1 - want_y0
+        sx, sy, sw, sh = node.source_bbox or node.bbox
+        sx, sy = max(0, min(W - 1, sx)), max(0, min(H - 1, sy))
+        sw, sh = max(1, min(W - sx, sw)), max(1, min(H - sy, sh))
+        pad = max(8, min(32, min(sw, sh) // 4))
+        rx0, ry0 = max(0, sx - pad), max(0, sy - pad)
+        rw, rh = min(W, sx + sw + pad) - rx0, min(H, sy + sh + pad) - ry0
         full_mask = np.zeros((H, W), dtype=bool)
-        full_mask[by : by + bh, bx : bx + bw] = True
+        full_mask[sy : sy + sh, sx : sx + sw] = True
 
         clean_roi: np.ndarray | None = None
         try:
@@ -2985,7 +2989,7 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
         # If a brand-new manual box still carries the default dark ink color on a dark substrate,
         # invert text polarity so manual labels on black panels remain legible.
         if node.style.fg_color_rgba[:3] == [12, 12, 14]:
-            box_clean = clean_roi[by - ry0 : by - ry0 + bh, bx - rx0 : bx - rx0 + bw]
+            box_clean = clean_roi[sy - ry0 : sy - ry0 + sh, sx - rx0 : sx - rx0 + sw]
             if box_clean.size > 0 and float(np.median(box_clean)) < 90.0:
                 node.style.fg_color_rgba = [248, 248, 250, 255]
 
@@ -2996,7 +3000,6 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
         node.patches.shading_map_png_b64 = ""
         node.patches.rendered_z1_png_b64 = ""
         node.patches.render_fingerprint = ""
-        return
 
     # Case 2: Existing node whose bbox was dragged or resized outside its original ROI.
     rx0, ry0, rw, rh = node.patches.roi
@@ -3004,38 +3007,27 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
     if bx >= rx0 and by >= ry0 and (bx + bw) <= rx1 and (by + bh) <= ry1:
         return
 
-    nx0 = min(rx0, want_x0)
-    ny0 = min(ry0, want_y0)
-    nx1 = max(rx1, want_x1)
-    ny1 = max(ry1, want_y1)
+    pad = max(8, min(32, min(bw, bh) // 4))
+    nx0, ny0 = max(0, min(rx0, bx - pad)), max(0, min(ry0, by - pad))
+    nx1, ny1 = min(W, max(rx1, bx + bw + pad)), min(H, max(ry1, by + bh + pad))
     nw, nh = nx1 - nx0, ny1 - ny0
-
-    new_clean = raw_rgb[ny0:ny1, nx0:nx1].copy()
-    new_alpha = np.zeros((nh, nw), dtype=np.uint8)
-    ox, oy = rx0 - nx0, ry0 - ny0
-
-    old_clean = decode_image_b64(node.patches.clean_z0_png_b64, mode="RGB")
-    if old_clean.shape[:2] == (rh, rw):
-        new_clean[oy : oy + rh, ox : ox + rw] = old_clean
-    if node.patches.stroke_alpha_png_b64:
-        old_alpha = decode_image_b64(node.patches.stroke_alpha_png_b64, mode="L")
-        if old_alpha.shape[:2] == (rh, rw):
-            new_alpha[oy : oy + rh, ox : ox + rw] = old_alpha
-    if node.patches.z2_occluder_mask_png_b64:
-        old_z2 = decode_image_b64(node.patches.z2_occluder_mask_png_b64, mode="L")
-        if old_z2.shape[:2] == (rh, rw):
-            new_z2 = np.zeros((nh, nw), dtype=np.uint8)
-            new_z2[oy : oy + rh, ox : ox + rw] = old_z2
-            node.patches.z2_occluder_mask_png_b64 = encode_png_b64(new_z2)
-    if node.patches.lettering_domain_png_b64:
-        old_domain = decode_image_b64(node.patches.lettering_domain_png_b64, mode="L")
-        new_domain = np.zeros((nh, nw), dtype=np.uint8)
-        new_domain[oy : oy + rh, ox : ox + rw] = old_domain
-        node.patches.lettering_domain_png_b64 = encode_png_b64(new_domain)
-    node.patches.shading_map_png_b64 = ""
+    y, x = slice(ry0 - ny0, ry1 - ny0), slice(rx0 - nx0, rx1 - nx0)
+    for field in ("clean_z0_png_b64", "inferred_background_png_b64", "shading_map_png_b64",
+                  "stroke_alpha_png_b64", "source_observed_ink_png_b64", "source_domain_png_b64",
+                  "lettering_domain_png_b64", "refined_stroke_png_b64", "inpaint_unknown_png_b64",
+                  "boundary_opacity_png_b64", "z2_occluder_mask_png_b64"):
+        payload = getattr(node.patches, field)
+        if not payload:
+            continue
+        if field in ("clean_z0_png_b64", "inferred_background_png_b64"):
+            expanded = raw_rgb[ny0:ny1, nx0:nx1].copy()
+        elif field == "shading_map_png_b64":
+            expanded = np.full((nh, nw, 3), 255, dtype=np.uint8)
+        else:
+            expanded = np.zeros((nh, nw), dtype=np.uint8)
+        expanded[y, x] = decode_image_b64(payload, mode="RGB" if expanded.ndim == 3 else "L")
+        setattr(node.patches, field, encode_png_b64(expanded))
     node.patches.roi = [nx0, ny0, nw, nh]
-    node.patches.clean_z0_png_b64 = encode_png_b64(new_clean)
-    node.patches.stroke_alpha_png_b64 = encode_png_b64(new_alpha)
     node.patches.rendered_z1_png_b64 = ""
     node.patches.render_fingerprint = ""
 
@@ -3064,6 +3056,8 @@ def _hanzi_variant_table() -> dict[int, str]:
 def _is_unchanged_surface_text(node: TextNode, target_lang: str = "") -> bool:
     if bool(getattr(node, "keep_original", False)):
         return True
+    if node.source_bbox is not None and node.bbox != node.source_bbox:
+        return False
     is_surface = (
         node.bubble_kind in ("floating_sfx", "diegetic_surface")
         or str(getattr(node, "visual_role", "") or "").strip().lower() in ("sign", "header")
@@ -3089,21 +3083,26 @@ def _is_unchanged_surface_text(node: TextNode, target_lang: str = "") -> bool:
 
 def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     t0 = time.perf_counter()
-    raw_rgb = decode_image_b64(req.raw_image_png_b64, mode="RGB")
+    raw_page = decode_image_b64(req.raw_image_png_b64, mode=None)
+    raw_rgb = np.ascontiguousarray(raw_page[:, :, :3])
     H, W = raw_rgb.shape[:2]
     dom = req.dom.model_copy(deep=True)
+    active_nodes = []
     for node in dom.nodes:
+        if node.source_bbox is None and len(node.bbox) == 4:
+            node.source_bbox = node.bbox.copy()
         node.patches.rendered_z2_extension_png_b64 = ""
-        if not _is_unchanged_surface_text(node, req.target_lang):
-            _ensure_node_patches_for_render(raw_rgb, node)
+        node.patches.render_applied = False
+        if _is_unchanged_surface_text(node, req.target_lang):
+            continue
+        _ensure_node_patches_for_render(raw_rgb, node)
+        active_nodes.append(node)
     any_valid_cache = any(
         bool(n.patches.rendered_z1_png_b64) and n.patches.render_fingerprint == _render_fingerprint(n)
-        for n in dom.nodes
+        for n in active_nodes
     )
     if not any_valid_cache:
-        harmonize_dom_nodes_typography(
-            [n for n in dom.nodes if not _is_unchanged_surface_text(n, req.target_lang)]
-        )
+        harmonize_dom_nodes_typography(active_nodes)
 
     composite = raw_rgb.copy()
     modified_mask = np.zeros((H, W), dtype=bool)
@@ -3116,12 +3115,11 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     decoded_inputs: list[
         tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None]
     ] = []
-    for node in dom.nodes:
-        if _is_unchanged_surface_text(node, req.target_lang):
-            continue
+    for node in active_nodes:
         rx0, ry0, rw, rh = node.patches.roi
         if rw <= 0 or rh <= 0 or not node.patches.clean_z0_png_b64:
             continue
+        node.patches.render_applied = True
         alpha_u8 = (
             decode_image_b64(node.patches.stroke_alpha_png_b64, mode="L")
             if node.patches.stroke_alpha_png_b64
@@ -3266,14 +3264,16 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
             0.0,
             255.0,
         ).astype(np.uint8)
+    if raw_page.shape[2] == 4:
+        composite = np.dstack((composite, raw_page[:, :, 3]))
     untouched = ~modified_mask
     bit_exact = (
-        float(np.mean(np.all(composite[untouched] == raw_rgb[untouched], axis=-1)))
+        float(np.mean(np.all(composite[untouched] == raw_page[untouched], axis=-1)))
         if np.any(untouched)
         else 1.0
     )
     dom.metrics.bit_exact_unmasked_ratio = bit_exact
-    dom.metrics.unmasked_linf = int(np.max(np.abs(composite[untouched].astype(np.int16) - raw_rgb[untouched].astype(np.int16)), initial=0))
+    dom.metrics.unmasked_linf = int(np.max(np.abs(composite[untouched].astype(np.int16) - raw_page[untouched].astype(np.int16)), initial=0))
     dom.metrics.protected_pixels = int(np.count_nonzero(untouched))
     dom.metrics.total_nodes = len(dom.nodes)
     dom.metrics.halftone_restored_nodes = sum(n.restoration_path == "fft_halftone_lattice" for n in dom.nodes)

@@ -23,7 +23,8 @@
 | `GET /api/v1/pages?work_id={id}&needs_review=1` | 查询作品下所有页面摘要或按待复核状态筛选 |
 | `GET /api/v1/pages/{id}/dom` | 获取单页完整 `Comic DOM` JSON（含节点框、译文、样式与诊断指标） |
 | `GET /api/v1/pages/{id}/raw` | 下载单页无损原始 PNG |
-| `GET /api/v1/pages/{id}/composite` | 下载单页当前合成译制 PNG |
+| `GET /api/v1/pages/{id}/composite` | 查看单页预览。处理中的页面可能返回去字底图或原图。 |
+| `GET /api/v1/pages/{id}/composite?download=1` | 下载已完成的 PNG。没有可导出结果时返回 HTTP 409。 |
 | `GET /api/v1/pages/{id}/export/psd` | 实时编码下载单页原生多图层 `.psd`（`00_Original_Raw` / `01_Restored_Clean_Z0` / `Z1` / `99_Foreground_Occluders_Z2`） |
 | `GET /api/v1/works/{id}/export/cbz` | 按阅读顺序打包下载整部作品 `.cbz` 归档 |
 | `GET /api/v1/works/{id}/personas` | 获取作品角色人设簇、双向称谓关系图与术语表 |
@@ -50,6 +51,7 @@
 | `POST /api/v1/pages/{id}/translate` | 对指定页面重新执行翻译与嵌字 |
 | `POST /api/v1/pages/{id}/translate-box` | 对用户在画布上手动框选的单个区域执行定向识别、去字、翻译与嵌字 |
 | `POST /api/v1/pages/{id}/rerender` | 提交编辑后的 `Comic DOM` 节点文本/排版/框位置，跳过 OCR 与底图修复即时重排合成 |
+| `POST /api/v1/pages/{id}/review` | 将已完成翻译和渲染的页面标记为已审。待翻译页返回 HTTP 409，并保留当前进度。 |
 | `DELETE /api/v1/pages/{id}` | 删除单页记录 |
 | `PATCH /api/v1/works/{id}` | 重命名作品 |
 | `DELETE /api/v1/works/{id}` | 级联删除整部作品及其所有页面、角色与术语记录 |

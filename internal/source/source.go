@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -930,41 +929,9 @@ func (c *Client) DownloadArchivePages(ctx context.Context, archiveURL string, ex
 	if err != nil {
 		return nil, fmt.Errorf("open remote archive: %w", err)
 	}
-	var files []*zip.File
-	for _, f := range zr.File {
-		if !f.FileInfo().IsDir() && !strings.HasPrefix(filepath.Base(f.Name), ".") && archive.IsSupportedImage(f.Name) {
-			files = append(files, f)
-		}
-	}
-	sort.Slice(files, func(i, j int) bool { return archive.NaturalLess(files[i].Name, files[j].Name) })
-	if maxPages > 0 && len(files) > maxPages {
-		files = files[:maxPages]
-	}
-	pages := make([]archive.InputPage, 0, len(files))
-	for _, f := range files {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		imgRaw, rErr := io.ReadAll(io.LimitReader(rc, maxImageBytes))
-		_ = rc.Close()
-		if rErr != nil {
-			return nil, rErr
-		}
-		pBytes, hash, w, h, err := archive.NormalizeToPNG(imgRaw)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", f.Name, err)
-		}
-		pages = append(pages, archive.InputPage{
-			Filename:   filepath.Base(f.Name),
-			PNGBytes:   pBytes,
-			Blake3Hash: hash,
-			Width:      w,
-			Height:     h,
-		})
+	pages, err := archive.ReadZIPPages(ctx, zr, maxPages, maxImageBytes)
+	if err != nil {
+		return nil, err
 	}
 	if len(pages) == 0 {
 		return nil, fmt.Errorf("remote archive contains no supported comic images")

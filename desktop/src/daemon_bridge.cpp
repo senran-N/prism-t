@@ -1202,7 +1202,7 @@ uint32_t DaemonBridge::batch_export_work_pngs(int64_t work_id, std::vector<PageS
         for (size_t i = 0u; i < list.size(); ++i) {
             if (stop_flag_.load(std::memory_order_acquire)) break;
             const auto& pg = list[i];
-            const auto r = http_.get("/api/v1/pages/" + std::to_string(pg.id) + "/composite", 60000);
+            const auto r = http_.get("/api/v1/pages/" + std::to_string(pg.id) + "/composite?download=1", 60000);
             if (!r.ok() || r.body.empty()) {
                 ++payload.skipped_count;
                 continue;

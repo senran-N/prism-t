@@ -97,6 +97,7 @@ class TypesetLayout(BaseModel):
 
 
 class PatchLayers(BaseModel):
+    render_applied: bool | None = None
     roi: list[int] = Field(default_factory=lambda: [0, 0, 0, 0])  # [x, y, w, h]
     clean_z0_png_b64: str = ""
     stroke_alpha_png_b64: str = ""
@@ -148,6 +149,7 @@ class TextNode(BaseModel):
     panel_index: int | None = None
     track: Literal["primary", "aside"] = "primary"
     bbox: list[int] = Field(default_factory=lambda: [0, 0, 0, 0])  # [x, y, w, h]
+    source_bbox: list[int] | None = Field(default=None, min_length=4, max_length=4)
     polygon: NonNullList[list[float]] = Field(default_factory=list)
     source_lines: NonNullList[list[int]] = Field(default_factory=list)
     source_review_lines: NonNullList[list[int]] = Field(default_factory=list)

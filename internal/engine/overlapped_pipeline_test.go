@@ -422,6 +422,13 @@ func TestRenderStripsAndRestoresDebugPatchLayers(t *testing.T) {
 	if inputDOM.Nodes[0].Patches.SourceObservedInkPNGB64 != "strip-1" {
 		t.Fatal("input PageDOM was mutated by Render")
 	}
+	inputDOM.Nodes[0].BBox = []int{32, 32, 16, 16}
+	if _, err := NewClient(srv.URL).Render(context.Background(), rawPNG, inputDOM, "zh-CN"); err != nil {
+		t.Fatal(err)
+	}
+	if seenPatches.SourceObservedInkPNGB64 != "strip-1" {
+		t.Fatal("missing source mask for render that expands its ROI")
+	}
 }
 
 func makeColorTestPNG(w, h int, c color.NRGBA) []byte {

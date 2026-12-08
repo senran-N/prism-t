@@ -178,6 +178,12 @@ def test_unchanged_surface_text_skips_erasure_and_preserves_raw_pixels():
     )
     comp = decode_image_b64(resp.composite_png_b64, mode="RGB")
     assert np.array_equal(comp, raw), "unchanged surface label must remain bit-exact untouched"
+    assert resp.dom.nodes[0].patches.render_applied is False
+    # A saved skip decision describes the previous image. Editing the sign must re-enable its layers.
+    resp.dom.nodes[0].target_text = "NEW"
+    edited = typeset_and_render_page(RenderRequest(raw_image_png_b64=encode_png_b64(raw), dom=resp.dom))
+    assert edited.dom.nodes[0].patches.render_applied is True
+    assert not np.array_equal(decode_image_b64(edited.composite_png_b64), raw)
 
 
 def test_double_outline_on_textured_brick_background_does_not_bleed_into_mortar():
