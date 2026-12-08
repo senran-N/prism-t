@@ -1,7 +1,7 @@
 ; Prism-T Windows Installer Script (Inno Setup 7)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 
 #ifndef StageDir
@@ -78,28 +78,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-procedure StopBackgroundDaemon();
-var
-  ResultCode: Integer;
-begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM prismtd.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  StopBackgroundDaemon();
-  Result := '';
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
-  if CurUninstallStep = usUninstall then
-  begin
-    StopBackgroundDaemon();
-  end
-  else if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usPostUninstall then
   begin
     if not UninstallSilent then
     begin

@@ -59,7 +59,7 @@ add_library(prismt_core STATIC
 prismt_configure_cpp(prismt_core)
 target_include_directories(prismt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(prismt_core PUBLIC
-    PRISMT_APP_VERSION="0.1.0"
+    PRISMT_APP_VERSION="0.1.1"
     PRISMT_REPO_URL="https://github.com/senran-N/prism-t"
     PRISMT_RELEASES_URL="https://github.com/senran-N/prism-t/releases"
     PRISMT_ISSUES_URL="https://github.com/senran-N/prism-t/issues"

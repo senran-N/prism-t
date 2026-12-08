@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-5B50F0?style=flat-square" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/Release-v0.1.1-5B50F0?style=flat-square" alt="Release v0.1.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-00B4D8?style=flat-square" alt="Platform Windows x64" />
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/Community-LINUX%20DO-1D1A4A?style=flat-square" alt="LINUX DO Community" /></a>
@@ -78,12 +78,12 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 
 ### Windows 桌面版（推荐）
 
-前往 [GitHub Releases (`v0.1.0`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.0) 下载发布包：
+前往 [GitHub Releases (`v0.1.1`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.1) 下载发布包：
 
 | 文件 | 说明 |
 | --- | --- |
-| `Prism-T-0.1.0-Setup.exe` | Windows 10/11 (x64) 安装包（简中 / 英文向导，内置 MSVC 运行库与独立 `uv.exe`） |
-| `Prism-T-0.1.0-win64-portable.zip` | 绿色便携包（解压后直接运行 `Prism-T.exe`） |
+| `Prism-T-0.1.1-Setup.exe` | Windows 10/11 (x64) 安装包（简中 / 英文向导，内置 MSVC 运行库与独立 `uv.exe`） |
+| `Prism-T-0.1.1-win64-portable.zip` | 绿色便携包（解压后直接运行 `Prism-T.exe`） |
 | `SHA256SUMS.txt` | 发布包 SHA-256 校验值 |
 
 首次运行步骤：
@@ -125,9 +125,9 @@ $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build desktop/build
 
-# 5. 运行桌面端（自动托管本地 prismtd.exe），或构建 0.1.0 发布安装包
+# 5. 运行桌面端（自动托管本地 prismtd.exe），或构建 0.1.1 发布安装包
 .\desktop\build\Prism-T.exe
-.\scripts\build-release.ps1 -Version 0.1.0
+.\scripts\build-release.ps1 -Version 0.1.1
 ```
 
 > Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于用户数据目录的 `admin.key`。

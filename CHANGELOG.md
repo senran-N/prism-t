@@ -4,6 +4,20 @@ All notable changes to Prism-T are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-08
+
+### Changed
+
+- The setup wizard resumes interrupted model and runtime artifact downloads and verifies completed files. Online sources now support browsing a catalog or chapter, previewing pages, and tracking import failures per page.
+- Studio loads the selected page and its visible image layers independently. Bubble drafts survive page switches and failed saves during the current session. `Ctrl+Enter` saves the edited bubbles on the current page together.
+- Full-page API edits now require the `base_revision` returned by the page DOM endpoint. A stale save returns HTTP 409. Studio reloads the saved page and retains local bubble drafts for review and retry.
+
+### Fixed
+
+- Deleting pages or works during an import preserves restoration layers referenced by other pages. Online import jobs release completed page images after persistence.
+- Archive import and export preserve distinct page filenames and webtoon slice order. Partial exports report skipped or failed pages.
+- The Windows installer uses Restart Manager to handle files in use during upgrades. Installing or uninstalling one copy no longer kills daemons belonging to other copies.
+
 ## [0.1.0] - 2026-12-07
 
 First public desktop release of **Prism-T**.

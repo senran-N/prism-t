@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-5B50F0?style=flat-square" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/Release-v0.1.1-5B50F0?style=flat-square" alt="Release v0.1.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-00B4D8?style=flat-square" alt="Platform Windows x64" />
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/Community-LINUX%20DO-1D1A4A?style=flat-square" alt="LINUX DO Community" /></a>
@@ -78,12 +78,12 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
 
 ### Windows Desktop Release (Recommended)
 
-Download the `v0.1.0` packages from [GitHub Releases (`v0.1.0`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.0):
+Download the `v0.1.1` packages from [GitHub Releases (`v0.1.1`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.1):
 
 | Asset | Purpose |
 | --- | --- |
-| `Prism-T-0.1.0-Setup.exe` | Windows 10/11 (x64) installer (Simplified Chinese & English wizard, app-local MSVC CRT, standalone `uv.exe`) |
-| `Prism-T-0.1.0-win64-portable.zip` | Portable x64 archive (extract and launch `Prism-T.exe`) |
+| `Prism-T-0.1.1-Setup.exe` | Windows 10/11 (x64) installer (Simplified Chinese & English wizard, app-local MSVC CRT, standalone `uv.exe`) |
+| `Prism-T-0.1.1-win64-portable.zip` | Portable x64 archive (extract and launch `Prism-T.exe`) |
 | `SHA256SUMS.txt` | SHA-256 verification checksums |
 
 First-run workflow:
@@ -125,9 +125,9 @@ $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build desktop/build
 
-# 5. Launch Prism-T, or build the 0.1.0 Windows installer and portable ZIP
+# 5. Launch Prism-T, or build the 0.1.1 Windows installer and portable ZIP
 .\desktop\build\Prism-T.exe
-.\scripts\build-release.ps1 -Version 0.1.0
+.\scripts\build-release.ps1 -Version 0.1.1
 ```
 
 > On Linux or macOS, build the control plane with `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`. If `PRISM_T_ADMIN_TOKEN` is unset on first launch, `prismtd` writes a random admin token to `admin.key` in the user data directory.

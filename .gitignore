@@ -1,6 +1,7 @@
 # Binaries
 /prismtd
 /prismtd.exe
+/prismtd.exe~
 *.exe
 *.dll
 *.so
