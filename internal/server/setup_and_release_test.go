@@ -630,6 +630,9 @@ func TestExportWorkCBZSkipIncomplete(t *testing.T) {
 	if skipResp.Header.Get("X-Prism-Skipped-Pages") != "1" {
 		t.Fatalf("expected X-Prism-Skipped-Pages=1, got %q", skipResp.Header.Get("X-Prism-Skipped-Pages"))
 	}
+	if skipResp.Header.Get("X-Prism-Exported-Pages") != "1" || skipResp.Header.Get("X-Prism-Archive-Entries") != "1" || skipResp.ContentLength != int64(len(cbzBytes)) {
+		t.Fatalf("wrong export counts or file length: %v", skipResp.Header)
+	}
 	zr, err := zip.NewReader(bytes.NewReader(cbzBytes), int64(len(cbzBytes)))
 	if err != nil {
 		t.Fatalf("invalid CBZ zip: %v", err)

@@ -99,11 +99,16 @@ private:
     void poll_dropped_files_();
     void tick_toasts_(float dt) noexcept;
     void tick_background_polls_(float dt);
-    void sync_node_draft_if_needed_() noexcept;
+    void sync_node_draft_if_needed_(bool force = false);
+    void replace_editor_page_(PageDomModel page);
+    void reload_conflicted_page_(int64_t page_id);
+    uint32_t submit_page_write_(bool review_only = false, bool mark_reviewed = false);
     void refresh_local_token_if_needed_();
 
     void select_work_(int64_t work_id, bool auto_load_first_page = true);
-    void select_page_(int64_t page_id);
+    void select_page_(int64_t page_id, bool reload = false);
+    void clear_page_view_();
+    void load_view_images_();
     void step_page_(int delta);
     void select_node_(int node_idx) noexcept;
     void push_undo_snapshot_();
@@ -120,8 +125,9 @@ private:
     void trigger_setup_install_();
     void trigger_setup_cancel_();
     void trigger_update_check_(bool open_about_modal = false);
-    void trigger_source_probe_(const std::string& manga_id_override = {});
-    void start_source_chapter_translate_(const SourceChapterEntry& ch);
+    void open_source_view_(SourceView view);
+    void sync_source_titles_();
+    void start_source_import_(bool analyze_only);
     void push_toast_(std::string title, std::string detail, ToastLevel level, float life = 4.2f);
     void update_window_progress_() noexcept;
 
@@ -142,6 +148,7 @@ private:
     void render_pages_tab_();
     void render_sources_tab_();
     void render_stage_toolbar_();
+    void render_setup_controls_(bool settings);
     void render_welcome_stage_();
     void render_right_dock_();
     void render_bubble_tab_();

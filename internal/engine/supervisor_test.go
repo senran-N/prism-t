@@ -104,6 +104,33 @@ func TestResolveEnginePythonPriorityAndIncompleteMarker(t *testing.T) {
 	}
 }
 
+func TestRuntimeProfileSwitchPublishesOnlyTheSelectedInterpreter(t *testing.T) {
+	data := t.TempDir()
+	root := filepath.Join(data, "runtime")
+	legacy := VenvPython(filepath.Join(root, "venv"))
+	candidate := VenvPython(filepath.Join(root, "profiles", "cuda"))
+	for _, py := range []string{legacy, candidate} {
+		if err := os.MkdirAll(filepath.Dir(py), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(py, []byte("interpreter fixture"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "profile.txt"), []byte("cpu"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if py, profile, ok := ResolveEnginePython(data, ""); !ok || py != legacy || profile != "cpu" {
+		t.Fatalf("incomplete CUDA install replaced active legacy environment: %q %q", py, profile)
+	}
+	if err := os.WriteFile(filepath.Join(root, "active-profile"), []byte("cuda"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if py, profile, ok := ResolveEnginePython(data, ""); !ok || py != candidate || profile != "cuda" {
+		t.Fatalf("completed switch not used after restart: %q %q", py, profile)
+	}
+}
+
 func TestWithEngineEnvAndEnsureOrDefer(t *testing.T) {
 	cfg := config.Default()
 	cfg.DataDir = t.TempDir()

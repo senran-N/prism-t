@@ -21,6 +21,7 @@ import (
 
 	_ "github.com/gen2brain/avif"
 	"github.com/zeebo/blake3"
+	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/text/unicode/norm"
 
@@ -33,6 +34,14 @@ type InputPage struct {
 	Blake3Hash string
 	Width      int
 	Height     int
+}
+
+// StreamedPage keeps each decoded page (or fetch error) paired with its reading-order slot.
+type StreamedPage struct {
+	Index int
+	Total int
+	Page  InputPage
+	Err   error
 }
 
 type VirtualUnit struct {
@@ -94,7 +103,7 @@ func (used PageNames) AssignUnit(unit *VirtualUnit) {
 func IsSupportedImage(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif":
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp":
 		return true
 	default:
 		return false
@@ -461,21 +470,43 @@ func SliceCompositePNG(compositePNG []byte, slices []dom.SeamSlice, fallbackFile
 	return out, nil
 }
 
-func WriteCBZ(outPath string, entries []OutputEntry) error {
-	if len(entries) == 0 {
+// CBZWriter writes entries in reading order and keeps only their names in memory.
+type CBZWriter struct {
+	zip   *zip.Writer
+	names map[string]bool
+}
+
+func NewCBZWriter(dst io.Writer) *CBZWriter {
+	return &CBZWriter{zip: zip.NewWriter(dst), names: make(map[string]bool)}
+}
+
+func (w *CBZWriter) Add(e OutputEntry) error {
+	name := filenameKey(path.Clean(strings.ReplaceAll(e.Filename, "\\", "/")))
+	if w.names[name] {
+		return fmt.Errorf("duplicate CBZ page name %q", e.Filename)
+	}
+	if len(e.Data) == 0 {
+		return fmt.Errorf("page %s has no rendered image", e.Filename)
+	}
+	entry, err := w.zip.CreateHeader(&zip.FileHeader{Name: filepath.ToSlash(e.Filename), Method: zip.Store})
+	if err != nil {
+		return err
+	}
+	if _, err = entry.Write(e.Data); err != nil {
+		return err
+	}
+	w.names[name] = true
+	return nil
+}
+
+func (w *CBZWriter) Close() error {
+	if len(w.names) == 0 {
 		return fmt.Errorf("no completed pages to archive")
 	}
-	names := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		name := filenameKey(path.Clean(strings.ReplaceAll(e.Filename, "\\", "/")))
-		if names[name] {
-			return fmt.Errorf("duplicate CBZ page name %q", e.Filename)
-		}
-		names[name] = true
-		if len(e.Data) == 0 {
-			return fmt.Errorf("page %s has no rendered image", e.Filename)
-		}
-	}
+	return w.zip.Close()
+}
+
+func WriteCBZ(outPath string, entries []OutputEntry) error {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
@@ -486,19 +517,9 @@ func WriteCBZ(outPath string, entries []OutputEntry) error {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	zw := zip.NewWriter(f)
+	zw := NewCBZWriter(f)
 	for _, e := range entries {
-		hdr := &zip.FileHeader{
-			Name:   filepath.ToSlash(e.Filename),
-			Method: zip.Store, // PNGs are already compressed; Store enables zero-overhead random access in comic readers!
-		}
-		w, err := zw.CreateHeader(hdr)
-		if err != nil {
-			_ = zw.Close()
-			return err
-		}
-		if _, err := w.Write(e.Data); err != nil {
-			_ = zw.Close()
+		if err := zw.Add(e); err != nil {
 			return err
 		}
 	}

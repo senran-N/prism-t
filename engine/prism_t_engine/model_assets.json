@@ -1,0 +1,44 @@
+[
+  {
+    "name": "comic_text",
+    "label": "Comic Text Detector (ONNX)",
+    "filename": "comictextdetector.onnx",
+    "url": "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx",
+    "sha256": "1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f"
+  },
+  {
+    "name": "lama",
+    "label": "Anime/Manga Big-LaMa Inpainter",
+    "filename": "anime-manga-big-lama.pt",
+    "url": "https://github.com/Sanster/models/releases/download/AnimeMangaInpainting/anime-manga-big-lama.pt",
+    "sha256": "479d3afdcb7ed2fd944ed4ebcc39ca45b33491f0f2e43eb1000bd623cfb41823"
+  },
+  {
+    "name": "source_ocr",
+    "label": "Manga OCR NAR Small (ONNX)",
+    "filename": "manga_ocr_nar_small/onnx/mangaocr_nar_small_fp32.onnx",
+    "url": "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/onnx/mangaocr_nar_small_fp32.onnx",
+    "sha256": "5ee628dfd40c59c522022d87c31f8f903104198877b9ba4cf795603dc540dcf5"
+  },
+  {
+    "name": "source_vocabulary",
+    "label": "Manga OCR Vocabulary",
+    "filename": "manga_ocr_nar_small/nar_vocabulary_6817.json",
+    "url": "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/nar_vocabulary_6817.json",
+    "sha256": "9f1059427b54216c869dbf1244157f86bef74b1a0061c46a6001402c6f0c1dbf"
+  },
+  {
+    "name": "source_license",
+    "label": "Manga OCR Model License",
+    "filename": "manga_ocr_nar_small/LICENSE_MODEL",
+    "url": "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/LICENSE_MODEL",
+    "sha256": "e66c269d4819aaab34b49ef5220c4ddab6756f21bb5180761a4eb8561f2b7bbd"
+  },
+  {
+    "name": "source_notice",
+    "label": "Manga OCR Notice",
+    "filename": "manga_ocr_nar_small/NOTICE.md",
+    "url": "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/NOTICE.md",
+    "sha256": "2ac6cbd920832dd5c7038866a3e36c4bb9174d074c2a492ba0e5165948cd173f"
+  }
+]

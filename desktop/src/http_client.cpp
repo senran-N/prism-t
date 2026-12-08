@@ -1,12 +1,16 @@
 #include "http_client.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <limits>
+#include <random>
 #include <thread>
 
 #ifdef _WIN32
@@ -59,6 +63,7 @@ std::string guess_content_type(std::string_view filename) {
     if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
     if (ext == ".webp") return "image/webp";
     if (ext == ".gif") return "image/gif";
+    if (ext == ".avif") return "image/avif";
     if (ext == ".bmp") return "image/bmp";
     if (ext == ".cbz" || ext == ".zip") return "application/zip";
     if (ext == ".json") return "application/json";
@@ -181,14 +186,14 @@ struct ScopedWinHttpHandle {
     explicit operator bool() const noexcept { return h != nullptr; }
 };
 
-std::string query_header_utf8(HINTERNET req, DWORD info_level) {
+std::string query_header_utf8(HINTERNET req, DWORD info_level, const wchar_t* name = WINHTTP_HEADER_NAME_BY_INDEX) {
     DWORD size = 0;
-    WinHttpQueryHeaders(req, info_level, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
+    WinHttpQueryHeaders(req, info_level, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) {
         return {};
     }
     std::wstring buf(size / sizeof(wchar_t), L'\0');
-    if (!WinHttpQueryHeaders(req, info_level, WINHTTP_HEADER_NAME_BY_INDEX, buf.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
+    if (!WinHttpQueryHeaders(req, info_level, name, buf.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
         return {};
     }
     while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
@@ -196,31 +201,6 @@ std::string query_header_utf8(HINTERNET req, DWORD info_level) {
 }
 
 #endif
-
-bool read_file_bytes(const std::filesystem::path& path, std::vector<uint8_t>& out, std::string& err) {
-#ifdef _WIN32
-    const std::string display_path = wide_to_utf8(path.wstring());
-#else
-    const std::string display_path = path.string();
-#endif
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        err = "cannot open file: " + display_path;
-        return false;
-    }
-    const std::streamoff sz = ifs.tellg();
-    if (sz < 0) {
-        err = "cannot determine file size: " + display_path;
-        return false;
-    }
-    ifs.seekg(0, std::ios::beg);
-    out.resize(static_cast<size_t>(sz));
-    if (sz > 0 && !ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
-        err = "failed reading file: " + display_path;
-        return false;
-    }
-    return true;
-}
 
 void sleep_interruptible(
     int total_ms,
@@ -280,6 +260,10 @@ HttpResponse HttpClient::get(std::string_view path, int receive_timeout_ms) {
     return send_request("GET", path, {}, nullptr, 0, receive_timeout_ms);
 }
 
+HttpResponse HttpClient::download(std::string_view path, int receive_timeout_ms, const BodySink& sink) {
+    return send_request("GET", path, {}, nullptr, 0, receive_timeout_ms, sink);
+}
+
 HttpResponse HttpClient::post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms) {
     return send_request("POST", path, "application/json; charset=utf-8", json_body.data(), json_body.size(), receive_timeout_ms);
 }
@@ -298,72 +282,76 @@ HttpResponse HttpClient::post_multipart(
     const std::vector<MultipartFile>& files,
     int receive_timeout_ms)
 {
-    const std::string boundary = "----PrismTDesktopBoundary7f4a9c2e8b1d";
-    std::string body;
-    body.reserve(4096);
-
-    for (const auto& kv : fields) {
-        body.append("--");
-        body.append(boundary);
-        body.append("\r\nContent-Disposition: form-data; name=\"");
-        body.append(escape_multipart_attr(kv.first));
-        body.append("\"\r\n\r\n");
-        body.append(kv.second);
-        body.append("\r\n");
+    std::random_device random;
+    const std::string boundary = "----PrismT-" + std::to_string(random()) + "-" + std::to_string(random());
+    std::string fields_body;
+    for (const auto& [name, value] : fields) {
+        fields_body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" +
+                       escape_multipart_attr(name) + "\"\r\n\r\n" + value + "\r\n";
     }
-
-    for (const auto& f : files) {
-        std::vector<uint8_t> loaded;
-        const uint8_t* ptr = nullptr;
-        size_t len = 0u;
-        std::string fname = f.filename;
-
-        if (const auto* bytes = std::get_if<std::vector<uint8_t>>(&f.source)) {
-            ptr = bytes->data();
-            len = bytes->size();
-        } else if (const auto* fpath = std::get_if<std::filesystem::path>(&f.source)) {
-            if (!fpath->empty()) {
-                std::string read_err;
-                if (!read_file_bytes(*fpath, loaded, read_err)) {
-                    HttpResponse r;
-                    r.error = std::move(read_err);
-                    return r;
-                }
-                ptr = loaded.data();
-                len = loaded.size();
-                if (fname.empty()) {
-#ifdef _WIN32
-                    fname = wide_to_utf8(fpath->filename().wstring());
-#else
-                    fname = fpath->filename().string();
-#endif
-                }
+    struct FilePart { const MultipartFile& input; std::string header; uint64_t size; };
+    std::vector<FilePart> parts;
+    parts.reserve(files.size());
+    const auto end = "--" + boundary + "--\r\n";
+    uint64_t total = fields_body.size() + end.size();
+    for (const auto& input : files) {
+        auto filename = input.filename;
+        uint64_t size = 0;
+        if (const auto* file = std::get_if<std::filesystem::path>(&input.source)) {
+            if (!file->empty()) {
+                const auto utf8 = file->filename().u8string();
+                if (filename.empty()) filename.assign(utf8.begin(), utf8.end());
+                std::error_code ec;
+                size = std::filesystem::file_size(*file, ec);
+                if (ec) return {.error = "Cannot read " + filename + ": " + ec.message()};
             }
-        }
-        if (fname.empty()) fname = "upload.bin";
-        const std::string ctype = !f.content_type.empty() ? f.content_type : guess_content_type(fname);
-
-        body.append("--");
-        body.append(boundary);
-        body.append("\r\nContent-Disposition: form-data; name=\"");
-        body.append(escape_multipart_attr(f.field_name.empty() ? std::string_view("files") : std::string_view(f.field_name)));
-        body.append("\"; filename=\"");
-        body.append(escape_multipart_attr(fname));
-        body.append("\"\r\nContent-Type: ");
-        body.append(ctype);
-        body.append("\r\n\r\n");
-        if (ptr && len > 0) {
-            body.append(reinterpret_cast<const char*>(ptr), len);
-        }
-        body.append("\r\n");
+        } else size = std::get<std::vector<uint8_t>>(input.source).size();
+        if (filename.empty()) filename = "upload.bin";
+        const auto type = input.content_type.empty() ? guess_content_type(filename) : input.content_type;
+        auto header = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" +
+                      escape_multipart_attr(input.field_name.empty() ? "files" : input.field_name) +
+                      "\"; filename=\"" + escape_multipart_attr(filename) + "\"\r\nContent-Type: " + type + "\r\n\r\n";
+        // WinHttpSendRequest takes a DWORD for a known-length body.
+        total += header.size() + 2; // terminating CRLF
+        if (size > UINT32_MAX || total > UINT32_MAX - size)
+            return {.error = "Multipart upload exceeds the WinHTTP 4 GiB request limit"};
+        total += size;
+        parts.push_back({input, std::move(header), size});
     }
-
-    body.append("--");
-    body.append(boundary);
-    body.append("--\r\n");
-
-    const std::string ct_header = "multipart/form-data; boundary=" + boundary;
-    return send_request("POST", path, ct_header, body.data(), body.size(), receive_timeout_ms);
+    const auto upload = [&](const BodySink& write, std::string& error) {
+        if (!write(fields_body)) return false;
+        std::array<char, 64 * 1024> buffer;
+        for (const auto& part : parts) {
+            if (!write(part.header)) return false;
+            if (const auto* file = std::get_if<std::filesystem::path>(&part.input.source)) {
+                if (!file->empty()) {
+                    std::ifstream in(*file, std::ios::binary);
+                    const auto name = file->filename().u8string();
+                    if (!in) { error = "Cannot open file: " + std::string(name.begin(), name.end()); return false; }
+                    for (uint64_t left = part.size; left > 0;) {
+                        const auto n = static_cast<size_t>(std::min<uint64_t>(left, buffer.size()));
+                        if (!in.read(buffer.data(), n)) {
+                            error = "File changed or could not be read: " + std::string(name.begin(), name.end());
+                            return false;
+                        }
+                        if (!write({buffer.data(), n})) return false;
+                        left -= n;
+                    }
+                    if (in.peek() != std::char_traits<char>::eof() || in.bad()) {
+                        error = "File changed while uploading: " + std::string(name.begin(), name.end());
+                        return false;
+                    }
+                }
+            } else {
+                const auto& data = std::get<std::vector<uint8_t>>(part.input.source);
+                if (!data.empty() && !write({reinterpret_cast<const char*>(data.data()), data.size()})) return false;
+            }
+            if (!write("\r\n")) return false;
+        }
+        return write(end);
+    };
+    return send_request("POST", path, "multipart/form-data; boundary=" + boundary, nullptr, total,
+                        receive_timeout_ms, {}, upload);
 }
 
 HttpResponse HttpClient::send_request(
@@ -371,8 +359,8 @@ HttpResponse HttpClient::send_request(
     std::string_view path,
     std::string_view content_type,
     const void* body_data,
-    size_t body_size,
-    int receive_timeout_ms)
+    uint64_t body_size,
+    int receive_timeout_ms, const BodySink& sink, const BodyWriter& upload)
 {
     HttpResponse resp;
 #ifndef _WIN32
@@ -381,6 +369,8 @@ HttpResponse HttpClient::send_request(
     (void)content_type;
     (void)body_data;
     (void)body_size;
+    (void)sink;
+    (void)upload;
     (void)receive_timeout_ms;
     resp.error = "WinHTTP backend is only available on Windows";
     return resp;
@@ -459,8 +449,8 @@ HttpResponse HttpClient::send_request(
             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
-    if (body_size > (256u * 1024u * 1024u)) {
-        resp.error = "request body exceeds 256 MiB limit";
+    if (body_size > UINT32_MAX || (!upload && body_size > (256u * 1024u * 1024u))) {
+        resp.error = upload ? "Multipart upload exceeds the WinHTTP 4 GiB request limit" : "request body exceeds 256 MiB limit";
         return resp;
     }
 
@@ -478,18 +468,22 @@ HttpResponse HttpClient::send_request(
         return resp;
     }
 
-    if (body_data && body_size > 0) {
-        const auto* bytes = static_cast<const uint8_t*>(body_data);
-        size_t offset = 0;
-        while (offset < body_size) {
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(body_size - offset, 65536u));
+    const auto write = [&](std::string_view bytes) {
+        while (!bytes.empty()) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes.size(), 65536));
             DWORD written = 0;
-            if (!WinHttpWriteData(req.h, bytes + offset, chunk, &written)) {
+            if (!WinHttpWriteData(req.h, bytes.data(), chunk, &written) || !written) {
                 resp.error = "WinHttpWriteData failed: " + format_win32_error(GetLastError());
-                return resp;
+                return false;
             }
-            offset += written;
+            bytes.remove_prefix(written);
         }
+        return true;
+    };
+    if (upload) {
+        if (!upload(write, resp.error)) return resp;
+    } else if (body_size && !write({static_cast<const char*>(body_data), static_cast<size_t>(body_size)})) {
+        return resp;
     }
 
     if (!WinHttpReceiveResponse(req.h, nullptr)) {
@@ -509,6 +503,41 @@ HttpResponse HttpClient::send_request(
         resp.status = static_cast<int>(status_code);
     }
     resp.content_type = query_header_utf8(req.h, WINHTTP_QUERY_CONTENT_TYPE);
+
+    if (sink && resp.ok()) {
+        const auto count = [&](const wchar_t* name) {
+            const auto value = query_header_utf8(req.h, WINHTTP_QUERY_CUSTOM, name);
+            int n = -1;
+            const auto [end, ec] = std::from_chars(value.data(), value.data()+value.size(), n);
+            return ec == std::errc{} && end == value.data()+value.size() && n >= 0 ? n : -1;
+        };
+        resp.exported_pages = count(L"X-Prism-Exported-Pages");
+        resp.skipped_pages = count(L"X-Prism-Skipped-Pages");
+        resp.archive_entries = count(L"X-Prism-Archive-Entries");
+        std::array<char, 64 * 1024> chunk;
+        uint64_t received = 0;
+        for (;;) {
+            DWORD length = 0;
+            if (!WinHttpReadData(req.h, chunk.data(), static_cast<DWORD>(chunk.size()), &length)) {
+                resp.error = "download interrupted: " + format_win32_error(GetLastError());
+                return resp;
+            }
+            if (!length) break;
+            if (!sink({chunk.data(), length})) {
+                resp.error = "cannot write downloaded data";
+                return resp;
+            }
+            received += length;
+        }
+        const auto length = query_header_utf8(req.h, WINHTTP_QUERY_CONTENT_LENGTH);
+        if (!length.empty()) {
+            uint64_t expected = 0;
+            const auto [end, ec] = std::from_chars(length.data(), length.data()+length.size(), expected);
+            if (ec != std::errc{} || end != length.data()+length.size() || expected != received)
+                resp.error = "incomplete download (Content-Length mismatch)";
+        }
+        return resp;
+    }
 
     std::string out_body;
     for (;;) {

@@ -2,28 +2,34 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace prismt {
 
 namespace {
 
-std::string extract_http_error(const HttpResponse& r, std::string_view context) {
+std::string extract_http_error(const HttpResponse& r, std::string_view context, std::string* error_code = nullptr) {
     if (!r.error.empty()) {
-        return std::string(context) + ": " + r.error;
+        return "[connection_error] " + std::string(context) + ": " + r.error;
     }
     if (!r.body.empty()) {
         const auto parsed = parse_json(r.body);
         if (parsed.ok && parsed.value.is_object()) {
             const std::string api_err = parsed.value.get_string("error");
             if (!api_err.empty()) {
-                return api_err;
+                const std::string code = parsed.value.get_string("code");
+                if (error_code) *error_code = code;
+                return code.empty() ? api_err : "[" + code + "] " + api_err;
             }
         }
     }
@@ -117,56 +123,80 @@ std::string sanitize_export_stem(std::string_view filename, int index_one_based)
     return std::string(prefix) + cleaned + ".png";
 }
 
-bool write_file_atomic(const std::string& dst_utf8, const std::string& data, std::string& out_err) {
-#ifdef _WIN32
-    const std::filesystem::path dst(utf8_to_wide_path(dst_utf8));
-#else
-    const std::filesystem::path dst(dst_utf8);
-#endif
+// Only an exclusively created sibling is ever removed if the download or commit fails.
+struct ExportTemp {
+    std::filesystem::path path;
+    std::FILE* file = nullptr;
+    ~ExportTemp() {
+        if (file) std::fclose(file);
+        if (!path.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    }
+};
+
+HttpResponse download_export(HttpClient& http, const std::string& url, const std::filesystem::path& dst,
+                             std::string_view signature, size_t& written, std::string& error) {
+    ExportTemp tmp;
     std::error_code ec;
-    if (dst.has_parent_path()) {
-        std::filesystem::create_directories(dst.parent_path(), ec);
-        if (ec) {
-            out_err = "failed to create parent directory: " + ec.message();
-            return false;
-        }
-    }
-    std::filesystem::path tmp = dst;
-    tmp += ".prismt_tmp";
-
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            out_err = "cannot open destination for writing: " + dst_utf8;
-            return false;
-        }
-        if (!data.empty()) {
-            ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
-        }
-        ofs.flush();
-        if (!ofs) {
-            out_err = "failed writing output file: " + dst_utf8;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-
+    const auto parent = dst.parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    if (ec) { error = "Cannot create export directory: " + ec.message(); return {}; }
+    static std::atomic<uint64_t> sequence{0};
 #ifdef _WIN32
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD code = GetLastError();
-        std::filesystem::remove(tmp, ec);
-        out_err = "atomic move failed (Win32 error " + std::to_string(code) + ")";
-        return false;
-    }
+    const auto pid = GetCurrentProcessId();
 #else
-    std::filesystem::rename(tmp, dst, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        out_err = "atomic rename failed: " + ec.message();
-        return false;
-    }
+    const auto pid = getpid();
 #endif
-    return true;
+    for (;;) {
+        const auto path = parent / (".prism-export-" + std::to_string(pid) + "-" + std::to_string(sequence.fetch_add(1)) + ".tmp");
+#ifdef _WIN32
+        tmp.file = _wfopen(path.c_str(), L"wbx");
+#else
+        tmp.file = std::fopen(path.c_str(), "wbx");
+#endif
+        if (tmp.file) { tmp.path = path; break; }
+        if (errno != EEXIST) {
+            error = "Cannot create temporary file for " + fs_path_to_utf8(dst) + ": " + std::strerror(errno);
+            return {};
+        }
+    }
+    std::string prefix;
+    written = 0;
+    auto r = http.download(url, 120000, [&](std::string_view chunk) {
+        prefix.append(chunk.substr(0, signature.size() - prefix.size()));
+        if (std::fwrite(chunk.data(), 1, chunk.size(), tmp.file) != chunk.size()) {
+            error = "Cannot write " + fs_path_to_utf8(dst) + ": " + std::strerror(errno);
+            return false;
+        }
+        written += chunk.size();
+        return true;
+    });
+    const bool closed = std::fclose(tmp.file) == 0;
+    tmp.file = nullptr;
+    if (!error.empty()) return r;
+    if (!r.ok()) error = extract_http_error(r, "export download failed");
+    else if (!closed) error = "Cannot finish writing " + fs_path_to_utf8(dst);
+    else if (r.status != 200 || prefix != signature) error = "Incomplete or unexpected export format";
+    else {
+#ifdef _WIN32
+        if (!MoveFileExW(tmp.path.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            ec = std::error_code(GetLastError(), std::system_category());
+#else
+        std::filesystem::rename(tmp.path, dst, ec);
+#endif
+        if (ec) error = "Cannot save " + fs_path_to_utf8(dst) + ": " + ec.message();
+        else tmp.path.clear();
+    }
+    return r;
+}
+
+bool incomplete_composite(const HttpResponse& r) {
+    if (r.status != 409) return false;
+    const auto parsed = parse_json(r.body);
+    return parsed.ok && (parsed.value.get_string("code") == "page_incomplete" ||
+        parsed.value.get_string("error") == "page has no completed composite");
 }
 
 }
@@ -221,6 +251,7 @@ void DaemonBridge::start(etch::Context* wake_ctx, bool enable_sse) {
     stop_flag_.store(false, std::memory_order_release);
 
     worker_thread_ = std::thread(&DaemonBridge::worker_loop, this);
+    for (auto& thread : image_threads_) thread = std::thread(&DaemonBridge::image_worker_loop, this);
     if (enable_sse) {
         sse_thread_ = std::thread(&DaemonBridge::sse_loop, this);
     }
@@ -234,6 +265,13 @@ void DaemonBridge::stop() {
         cmd_queue_.clear();
     }
     cmd_cv_.notify_all();
+    {
+        std::lock_guard lock(image_mu_);
+        image_request_.reset();
+        latest_image_request_ = 0;
+    }
+    image_cv_.notify_all();
+    for (auto& thread : image_threads_) if (thread.joinable()) thread.join();
 
     if (worker_thread_.joinable()) {
         worker_thread_.join();
@@ -310,15 +348,11 @@ std::vector<DaemonEvent> DaemonBridge::poll_events(uint32_t max_events) {
     return out;
 }
 
-uint32_t DaemonBridge::enqueue(std::function<void(uint32_t)> fn) {
+uint32_t DaemonBridge::enqueue(std::function<void(uint32_t)> fn, std::atomic<uint32_t>* latest) {
     const uint32_t req_id = next_req_id_.fetch_add(1u, std::memory_order_relaxed);
-    if (!running_.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(cmd_mu_);
-        cmd_queue_.push_back(Command{req_id, std::move(fn)});
-        return req_id;
-    }
     {
         std::lock_guard<std::mutex> lock(cmd_mu_);
+        if (latest) latest->store(req_id);
         cmd_queue_.push_back(Command{req_id, std::move(fn)});
     }
     cmd_cv_.notify_one();
@@ -483,6 +517,7 @@ uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<PagesLoadedPayload>();
         payload.work_id = work_id;
+        payload.review_only = only_needs_review;
 
         std::string path = "/api/v1/pages";
         bool has_q = false;
@@ -511,14 +546,16 @@ uint32_t DaemonBridge::fetch_pages(int64_t work_id, bool only_needs_review) {
     });
 }
 
-uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
+uint32_t DaemonBridge::fetch_page_details(int64_t page_id) {
     return enqueue([this, page_id](uint32_t req_id) {
+        if (latest_detail_request_ != req_id) return;
         DaemonEvent ev;
-        auto& payload = ev.payload.emplace<PageFullLoadedPayload>();
+        auto& payload = ev.payload.emplace<PageDetailsLoadedPayload>();
         payload.page_id = page_id;
 
         const std::string base = "/api/v1/pages/" + std::to_string(page_id);
         const auto r_dom = http_.get(base + "/dom", 30000);
+        if (latest_detail_request_ != req_id) return;
         if (!r_dom.ok()) {
             ev.error = extract_http_error(r_dom, "fetch page DOM failed");
             post_event_with_id(req_id, std::move(ev));
@@ -533,26 +570,71 @@ uint32_t DaemonBridge::fetch_page_full(int64_t page_id) {
         payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
         payload.work_id = payload.dom_model.summary.work_id;
 
-        if (const auto r_raw = http_.get(base + "/raw", 30000); r_raw.ok()) {
-            payload.raw_png = string_to_bytes(r_raw.body);
-        }
-        if (const auto r_clean = http_.get(base + "/clean", 30000); r_clean.ok()) {
-            payload.clean_png = string_to_bytes(r_clean.body);
-        }
-        if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
-            payload.composite_png = string_to_bytes(r_comp.body);
-        }
-        if (payload.work_id > 0) {
-            const auto r_pers = http_.get("/api/v1/works/" + std::to_string(payload.work_id) + "/personas", 15000);
-            if (r_pers.ok()) {
-                if (auto p = parse_json(r_pers.body); p.ok) {
-                    payload.personas = parse_personas(p.value);
-                }
-            }
-        }
+        if (latest_detail_request_ != req_id) return;
+        const int64_t work_id = payload.work_id;
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
-    });
+        if (work_id <= 0 || latest_detail_request_ != req_id) return;
+        const auto response = http_.get("/api/v1/works/" + std::to_string(work_id) + "/personas", 15000);
+        if (!response.ok()) return;
+        if (auto p = parse_json(response.body); p.ok) {
+            DaemonEvent people;
+            people.ok = true;
+            people.payload.emplace<WorkPersonasLoadedPayload>(work_id, parse_personas(p.value));
+            post_event_with_id(req_id, std::move(people));
+        }
+    }, &latest_detail_request_);
+}
+
+uint32_t DaemonBridge::fetch_page_images(int64_t page_id, std::vector<PageImageLayer> layers) {
+    const uint32_t id = next_req_id_.fetch_add(1u);
+    std::lock_guard lock(image_mu_);
+    latest_image_request_ = id;
+    image_request_ = Command{id, [this, page_id, layers = std::move(layers)](uint32_t req_id) {
+        const std::string base = "/api/v1/pages/" + std::to_string(page_id);
+        for (auto layer : layers) {
+            if (latest_image_request_ != req_id) return;
+            const char* path = layer == PageImageLayer::Raw ? "/raw" :
+                               layer == PageImageLayer::Clean ? "/clean" : "/composite";
+            const auto response = http_.get(base + path);
+            if (latest_image_request_ != req_id) return;
+            DaemonEvent ev;
+            auto& image = ev.payload.emplace<PageImageLoadedPayload>();
+            image.page_id = page_id;
+            image.layer = layer;
+            image.last = layer == layers.back();
+            if (!response.ok()) {
+                ev.error = extract_http_error(response, path);
+            } else {
+                image.pixels = {new etch::DecodedImage{}, [](etch::DecodedImage* decoded) {
+                    etch::free_decoded_image(decoded);
+                    delete decoded;
+                }};
+                ev.ok = etch::decode_image_memory(response.body.data(), response.body.size(), image.pixels.get());
+                if (!ev.ok) ev.error = std::string("Cannot decode page image: ") + path;
+                if (ev.ok && (layer == PageImageLayer::Composite || layers.size() == 1))
+                    image.thumbnail_source = string_to_bytes(response.body);
+            }
+            if (latest_image_request_ != req_id) return;
+            post_event_with_id(req_id, std::move(ev));
+        }
+    }};
+    image_cv_.notify_one();
+    return id;
+}
+
+void DaemonBridge::image_worker_loop() {
+    for (;;) {
+        Command request;
+        {
+            std::unique_lock lock(image_mu_);
+            image_cv_.wait(lock, [this] { return stop_flag_ || image_request_.has_value(); });
+            if (stop_flag_) return;
+            request = std::move(*image_request_);
+            image_request_.reset();
+        }
+        request.fn(request.request_id);
+    }
 }
 
 uint32_t DaemonBridge::fetch_settings() {
@@ -612,9 +694,8 @@ uint32_t DaemonBridge::test_llm(const JsonValue& payload_json) {
             payload.outcome = parse_test_llm_outcome(parsed.value);
             ev.ok = payload.outcome.ok && r.ok();
             if (!ev.ok) {
-                ev.error = !payload.outcome.error.empty()
-                               ? payload.outcome.error
-                               : extract_http_error(r, "LLM test failed");
+                ev.error = extract_http_error(r, "LLM test failed");
+                payload.outcome.error = ev.error;
             }
         } else {
             ev.ok = false;
@@ -735,81 +816,68 @@ uint32_t DaemonBridge::cancel_job(std::string job_id) {
     });
 }
 
-uint32_t DaemonBridge::rerender_page(int64_t page_id, const JsonValue& payload_json) {
-    const std::string body = payload_json.dump();
-    return enqueue([this, page_id, body](uint32_t req_id) {
+uint32_t DaemonBridge::save_page(const PageDomModel& page, bool review_only, bool mark_reviewed, uint32_t preceding_request) {
+    JsonValue body = JsonValue::object();
+    if (review_only) {
+        body.set("reviewed", true);
+        if (!page.revision.empty()) body.set("base_revision", page.revision);
+    } else {
+        body = page.build_rerender_payload(page.target_lang, mark_reviewed);
+    }
+    return enqueue([this, client = std::make_shared<HttpClient>(http_.base_url(), http_.admin_token()),
+                    page_id = page.summary.id, body = std::move(body), review_only, preceding_request](uint32_t req_id) mutable {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<PageRerenderedPayload>();
         payload.page_id = page_id;
-
+        payload.review_only = review_only;
+        if (preceding_request) {
+            const auto it = saved_revisions_.find(page_id);
+            if (it != saved_revisions_.end() && it->second.first == preceding_request)
+                body.set("base_revision", it->second.second);
+        }
         const std::string base = "/api/v1/pages/" + std::to_string(page_id);
-        const auto r = http_.post_json(base + "/rerender", body, 60000);
+        const auto r = client->post_json(base + (review_only ? "/review" : "/rerender"), body.dump(), review_only ? 15000 : 60000);
         if (!r.ok()) {
-            ev.error = extract_http_error(r, "rerender page failed");
+            ev.error = extract_http_error(r, review_only ? "mark page reviewed failed" : "rerender page failed", &ev.error_code);
             post_event_with_id(req_id, std::move(ev));
             return;
         }
         const auto parsed = parse_json(r.body);
         if (!parsed.ok) {
-            ev.error = "invalid rerender response JSON: " + parsed.error;
+            ev.error = "invalid page edit response JSON: " + parsed.error;
             post_event_with_id(req_id, std::move(ev));
             return;
         }
         payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
+        if (payload.dom_model.summary.id <= 0) payload.dom_model.summary.id = page_id;
+        if (!payload.dom_model.revision.empty())
+            saved_revisions_[page_id] = {req_id, payload.dom_model.revision};
         payload.work_id = payload.dom_model.summary.work_id;
-        if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
-            payload.composite_png = string_to_bytes(r_comp.body);
+        if (!review_only) {
+            if (const auto r_comp = client->get(base + "/composite", 30000); r_comp.ok())
+                payload.composite_png = string_to_bytes(r_comp.body);
         }
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
 }
 
-uint32_t DaemonBridge::mark_page_reviewed(int64_t page_id) {
-    return enqueue([this, page_id](uint32_t req_id) {
-        DaemonEvent ev;
-        auto& payload = ev.payload.emplace<PageRerenderedPayload>();
-        payload.page_id = page_id;
-        payload.review_only = true;
-
-        const std::string path = "/api/v1/pages/" + std::to_string(page_id) + "/review";
-        const auto r = http_.post_json(path, R"({"reviewed":true})", 15000);
-        if (!r.ok()) {
-            ev.error = extract_http_error(r, "mark page reviewed failed");
-            post_event_with_id(req_id, std::move(ev));
-            return;
-        }
-        const auto parsed = parse_json(r.body);
-        if (!parsed.ok) {
-            ev.error = "invalid review response JSON: " + parsed.error;
-            post_event_with_id(req_id, std::move(ev));
-            return;
-        }
-        payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
-        if (payload.dom_model.summary.id <= 0) {
-            payload.dom_model.summary.id = page_id;
-        }
-        payload.work_id = payload.dom_model.summary.work_id;
-        ev.ok = true;
-        post_event_with_id(req_id, std::move(ev));
-    });
-}
-
-uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang) {
+uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang, std::string base_revision) {
     JsonValue body_json = JsonValue::object();
+    if (!base_revision.empty()) body_json.set("base_revision", std::move(base_revision));
     if (!target_lang.empty()) {
         body_json.set("target_lang", std::move(target_lang));
     }
     const std::string body = body_json.dump();
-    return enqueue([this, page_id, body](uint32_t req_id) {
+    return enqueue([this, client = std::make_shared<HttpClient>(http_.base_url(), http_.admin_token()), page_id, body](uint32_t req_id) {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<PageRetranslatedPayload>();
         payload.page_id = page_id;
 
         const std::string base = "/api/v1/pages/" + std::to_string(page_id);
-        const auto r = http_.post_json(base + "/translate", body, 300000);
+        const auto r = client->post_json(base + "/translate", body, 300000);
         if (!r.ok()) {
-            ev.error = extract_http_error(r, "retranslate page failed");
+            ev.error = extract_http_error(r, "retranslate page failed", &ev.error_code);
             post_event_with_id(req_id, std::move(ev));
             return;
         }
@@ -821,7 +889,7 @@ uint32_t DaemonBridge::retranslate_page(int64_t page_id, std::string target_lang
         }
         payload.dom_model = PageDomModel::parse_from_page_dom_response(parsed.value);
         payload.work_id = payload.dom_model.summary.work_id;
-        if (const auto r_comp = http_.get(base + "/composite", 30000); r_comp.ok()) {
+        if (const auto r_comp = client->get(base + "/composite", 30000); r_comp.ok()) {
             payload.composite_png = string_to_bytes(r_comp.body);
         }
         ev.ok = true;
@@ -842,13 +910,13 @@ uint32_t DaemonBridge::translate_box(
     if (!target_lang.empty()) body_json.set("target_lang", std::move(target_lang));
     const std::string body = body_json.dump();
 
-    return enqueue([this, page_id, bbox, body](uint32_t req_id) {
+    return enqueue([this, client = std::make_shared<HttpClient>(http_.base_url(), http_.admin_token()), page_id, bbox, body](uint32_t req_id) {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<BoxTranslatedPayload>();
         payload.page_id = page_id;
         payload.bbox = bbox;
 
-        const auto r = http_.post_json(
+        const auto r = client->post_json(
             "/api/v1/pages/" + std::to_string(page_id) + "/translate-box", body, 120000);
         if (!r.ok()) {
             ev.error = extract_http_error(r, "translate box failed");
@@ -1077,7 +1145,6 @@ uint32_t DaemonBridge::create_source(const ComicSource& source) {
     return enqueue([this, body](uint32_t req_id) {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<SourcesUpdatedPayload>();
-        payload.label = "created";
 
         const auto r = http_.post_json("/api/v1/sources", body, 15000);
         if (!r.ok()) {
@@ -1085,11 +1152,13 @@ uint32_t DaemonBridge::create_source(const ComicSource& source) {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        if (const auto r_list = http_.get("/api/v1/sources", 15000); r_list.ok()) {
-            if (auto parsed = parse_json(r_list.body); parsed.ok) {
-                parse_sources_response(parsed.value, payload.sources, payload.builtin_sources);
-            }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok || parsed.value.get_int64("id", 0) <= 0) {
+            ev.error = "Source registration returned no source ID";
+            post_event_with_id(req_id, std::move(ev));
+            return;
         }
+        payload.created = parse_comic_source(parsed.value);
         ev.ok = true;
         post_event_with_id(req_id, std::move(ev));
     });
@@ -1099,7 +1168,6 @@ uint32_t DaemonBridge::delete_source(int64_t source_id) {
     return enqueue([this, source_id](uint32_t req_id) {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<SourcesUpdatedPayload>();
-        payload.label = "deleted";
 
         const auto r = http_.del("/api/v1/sources/" + std::to_string(source_id), 15000);
         if (!r.ok()) {
@@ -1107,12 +1175,26 @@ uint32_t DaemonBridge::delete_source(int64_t source_id) {
             post_event_with_id(req_id, std::move(ev));
             return;
         }
-        if (const auto r_list = http_.get("/api/v1/sources", 15000); r_list.ok()) {
-            if (auto parsed = parse_json(r_list.body); parsed.ok) {
-                parse_sources_response(parsed.value, payload.sources, payload.builtin_sources);
-            }
-        }
+        payload.deleted_id = source_id;
         ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::preview_source_page(int64_t source_id, const SourcePageAsset& page) {
+    auto request = JsonValue::object();
+    request.set("source_id", source_id);
+    request.set("page", serialize_source_page(page));
+    return enqueue([this, body = request.dump()](uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<SourcePreviewPayload>();
+        const auto response = http_.post_json("/api/v1/sources/preview", body, 45000);
+        if (response.ok()) {
+            payload.png = string_to_bytes(response.body);
+            ev.ok = true;
+        } else {
+            ev.error = extract_http_error(response, "page preview failed");
+        }
         post_event_with_id(req_id, std::move(ev));
     });
 }
@@ -1151,80 +1233,60 @@ uint32_t DaemonBridge::export_file(std::string url_path, std::string save_to_dis
         payload.label = label;
         payload.saved_path = save_to_disk_path;
 
-        const auto r = http_.get(url_path, 120000);
-        if (!r.ok()) {
-            ev.error = extract_http_error(r, "export download failed");
-            post_event_with_id(req_id, std::move(ev));
-            return;
-        }
-        std::string write_err;
-        if (!write_file_atomic(save_to_disk_path, r.body, write_err)) {
-            ev.error = std::move(write_err);
-            post_event_with_id(req_id, std::move(ev));
-            return;
-        }
-        payload.bytes_written = r.body.size();
-        ev.ok = true;
+        const std::string_view signature = label == "PNG" ? std::string_view("\x89PNG\r\n\x1a\n", 8) :
+                                           label == "PSD" ? std::string_view("8BPS\0\1", 6) : std::string_view("PK\3\4", 4);
+        const auto r = download_export(http_, url_path, utf8_to_fs_path(save_to_disk_path), signature,
+                                       payload.bytes_written, ev.error);
+        payload.skipped_pages = r.skipped_pages;
+        payload.exported_pages = r.exported_pages;
+        payload.archive_entries = r.archive_entries;
+        ev.ok = ev.error.empty();
         post_event_with_id(req_id, std::move(ev));
     });
 }
 
-uint32_t DaemonBridge::batch_export_work_pngs(int64_t work_id, std::vector<PageSummary> pages, std::string target_dir) {
-    return enqueue([this, work_id, pages = std::move(pages), target_dir = std::move(target_dir)](uint32_t req_id) {
+uint32_t DaemonBridge::batch_export_work_pngs(int64_t work_id, std::string target_dir) {
+    return enqueue([this, work_id, target_dir = std::move(target_dir)](uint32_t req_id) {
         DaemonEvent ev;
         auto& payload = ev.payload.emplace<BatchExportedPayload>();
         payload.target_dir = target_dir;
-
-        std::vector<PageSummary> list = pages;
-        if (list.empty() && work_id > 0) {
-            const auto r_pg = http_.get("/api/v1/pages?work_id=" + std::to_string(work_id), 20000);
-            if (r_pg.ok()) {
-                if (auto parsed = parse_json(r_pg.body); parsed.ok) {
-                    list = parse_pages_response(parsed.value);
-                }
-            }
+        const auto catalog = http_.get("/api/v1/pages?work_id=" + std::to_string(work_id), 20000);
+        if (!catalog.ok()) {
+            ev.error = extract_http_error(catalog, "fetch work pages failed");
+            return post_event_with_id(req_id, std::move(ev));
         }
-        if (list.empty()) {
-            ev.error = "no pages available to export";
-            post_event_with_id(req_id, std::move(ev));
-            return;
+        const auto parsed = parse_json(catalog.body);
+        if (!parsed.ok || !parsed.value.at("pages").is_array()) {
+            ev.error = "Invalid work page list";
+            return post_event_with_id(req_id, std::move(ev));
         }
+        const auto list = parse_pages_response(parsed.value);
+        if (list.empty()) ev.error = "No pages in this work";
+        else if (std::any_of(list.begin(), list.end(), [work_id](const PageSummary& page) {
+            return page.id <= 0 || page.work_id != work_id;
+        })) ev.error = "Page list does not match the selected work";
+        if (!ev.error.empty()) return post_event_with_id(req_id, std::move(ev));
 
-        const std::filesystem::path dir_path = utf8_to_fs_path(target_dir);
-        std::error_code ec;
-        std::filesystem::create_directories(dir_path, ec);
-        if (ec) {
-            ev.error = "failed to create export directory: " + ec.message();
-            post_event_with_id(req_id, std::move(ev));
-            return;
-        }
-
-        for (size_t i = 0u; i < list.size(); ++i) {
-            if (stop_flag_.load(std::memory_order_acquire)) break;
-            const auto& pg = list[i];
-            const auto r = http_.get("/api/v1/pages/" + std::to_string(pg.id) + "/composite?download=1", 60000);
-            if (!r.ok() || r.body.empty()) {
+        const auto dir = utf8_to_fs_path(target_dir);
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (stop_flag_) { ev.error = "Export interrupted"; break; }
+            const auto& page = list[i];
+            const auto name = sanitize_export_stem(page.filename, static_cast<int>(i) + 1);
+            const auto url = "/api/v1/pages/" + std::to_string(page.id) + "/composite?download=1";
+            size_t written = 0;
+            std::string issue;
+            const auto r = download_export(http_, url, dir / utf8_to_fs_path(name), std::string_view("\x89PNG\r\n\x1a\n", 8), written, issue);
+            if (incomplete_composite(r)) {
                 ++payload.skipped_count;
-                continue;
+            } else if (!issue.empty()) {
+                ++payload.failed_count;
+                if (ev.error.empty()) ev.error = page.filename + ": " + issue;
+            } else {
+                ++payload.exported_count;
+                payload.total_bytes += written;
             }
-            const std::string out_name = sanitize_export_stem(pg.filename, static_cast<int>(i) + 1);
-            const std::string out_full = fs_path_to_utf8(dir_path / utf8_to_fs_path(out_name));
-            std::string write_err;
-            if (!write_file_atomic(out_full, r.body, write_err)) {
-                ev.error = std::move(write_err);
-                post_event_with_id(req_id, std::move(ev));
-                return;
-            }
-            ++payload.exported_count;
-            payload.total_bytes += r.body.size();
         }
-
-        if (payload.exported_count == 0) {
-            ev.error = "no completed composite pages were available to export";
-            post_event_with_id(req_id, std::move(ev));
-            return;
-        }
-        ev.ok = true;
+        ev.ok = ev.error.empty() && payload.exported_count > 0;
         post_event_with_id(req_id, std::move(ev));
     });
 }

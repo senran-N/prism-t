@@ -34,12 +34,13 @@ import (
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/math/fixed"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/config"
 	"prism-t/internal/dom"
 	"prism-t/internal/store"
 )
 
-var ErrNoTranslationBackend = errors.New("no LLM translation endpoint configured (set PRISM_T_LLM_BASE_URL and PRISM_T_LLM_API_KEY, or pass --analyze-only)")
+var ErrNoTranslationBackend = apperr.New(http.StatusUnprocessableEntity, "no_translation_backend", "no LLM translation endpoint configured (set PRISM_T_LLM_BASE_URL and PRISM_T_LLM_API_KEY, or pass --analyze-only)")
 
 var errTranslationBatchLimit = errors.New("translation request exceeded an upstream size or time limit")
 
@@ -1085,7 +1086,7 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 			if ctx.Err() == nil && transientRetries < maxTransientRetries {
 				transientRetries++
 				backoff := time.Duration(transientRetries*2) * time.Second
-				log.Printf("[narrative] transient LLM transport error (attempt %d/%d): %v; retrying in %s", transientRetries, maxTransientRetries, err, backoff)
+				log.Printf("[narrative] LLM transport error (attempt %d/%d); retrying in %s", transientRetries, maxTransientRetries, backoff)
 				select {
 				case <-ctx.Done():
 					return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), ctx.Err()
@@ -1094,10 +1095,14 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 				}
 			}
 			var networkErr net.Error
-			if errors.As(err, &networkErr) && networkErr.Timeout() {
-				err = fmt.Errorf("%w: %w", errTranslationBatchLimit, err)
+			if ctx.Err() != nil {
+				return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), ctx.Err()
 			}
-			return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), fmt.Errorf("LLM request (%d bytes): %w", len(reqBody), err)
+			var failure error = apperr.Wrap(http.StatusBadGateway, "upstream_error", "could not reach the translation endpoint; check its URL and proxy settings", err)
+			if errors.As(err, &networkErr) && networkErr.Timeout() {
+				failure = fmt.Errorf("%w: %w", errTranslationBatchLimit, apperr.Wrap(http.StatusGatewayTimeout, "timeout", "translation endpoint timed out", err))
+			}
+			return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), failure
 		}
 		if resp.StatusCode >= 300 {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
@@ -1124,16 +1129,28 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 					continue
 				}
 			}
-			err := fmt.Errorf("llm endpoint %s returned %d after %s (%d bytes, %d images): %s", endpoint, resp.StatusCode, time.Since(started).Round(time.Millisecond), len(reqBody), imageInputs, string(errBody))
+			message := fmt.Sprintf("translation endpoint returned HTTP %d", resp.StatusCode)
+			publicStatus, code := http.StatusBadGateway, "upstream_error"
+			switch resp.StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden:
+				message += "; check the API key and model access"
+			case http.StatusNotFound:
+				message += "; check the base URL and model name"
+			case http.StatusTooManyRequests:
+				publicStatus, code = http.StatusTooManyRequests, "rate_limited"
+			case http.StatusRequestTimeout, http.StatusGatewayTimeout, 524:
+				publicStatus, code = http.StatusGatewayTimeout, "timeout"
+			}
+			var err error = apperr.New(publicStatus, code, message)
 			switch resp.StatusCode {
 			case http.StatusRequestEntityTooLarge, http.StatusRequestTimeout, http.StatusGatewayTimeout, 524:
-				err = fmt.Errorf("%w: %v", errTranslationBatchLimit, err)
+				err = fmt.Errorf("%w: %w", errTranslationBatchLimit, err)
 			case http.StatusBadRequest:
 				var problem struct {
 					Error struct{ Code string } `json:"error"`
 				}
 				if json.Unmarshal(errBody, &problem) == nil && problem.Error.Code == "context_length_exceeded" {
-					err = fmt.Errorf("%w: %v", errTranslationBatchLimit, err)
+					err = fmt.Errorf("%w: %w", errTranslationBatchLimit, err)
 				}
 			}
 			return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), err
@@ -1305,7 +1322,7 @@ func readChatCompletionStream(input io.Reader, firstEvent func()) (chatStreamCom
 			firstEvent()
 		}
 		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			return result, fmt.Errorf("upstream stream error: %s", chunk.Error)
+			return result, apperr.New(http.StatusBadGateway, "upstream_error", "translation endpoint reported an error during streaming")
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Index != 0 || choice.Delta.Refusal != "" || (result.FinishReason != "" && choice.Delta.Content != "") {

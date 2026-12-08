@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/archive"
 	"prism-t/internal/config"
 	"prism-t/internal/engine"
@@ -57,14 +59,32 @@ func main() {
 		printUsage()
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		fmt.Fprintf(os.Stderr, "[invalid_request] unknown subcommand %q\n\n", sub)
 		printUsage()
 		os.Exit(1)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		failure := apperr.From(err, http.StatusInternalServerError)
+		fmt.Fprintf(os.Stderr, "[%s] %s\n", failure.Code, failure.Message)
 		os.Exit(1)
 	}
+}
+
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	var usage bytes.Buffer
+	fs.SetOutput(&usage)
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(os.Stdout, usage.String())
+		return err
+	}
+	if err != nil {
+		return apperr.Wrap(http.StatusBadRequest, "", err.Error()+"; run prismtd "+fs.Name()+" --help", err)
+	}
+	return nil
 }
 
 func printUsage() {
@@ -84,44 +104,20 @@ Commands:
 }
 
 func runServe(args []string) error {
-	cfg := config.Default()
+	cfg, err := config.LoadRuntimeConfig()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
 	fs.StringVar(&cfg.EngineURL, "engine-url", cfg.EngineURL, "Local prism-t-engine URL")
 	fs.StringVar(&cfg.EngineDir, "engine-dir", cfg.EngineDir, "Path to engine Python directory")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
-	fs.StringVar(&cfg.Device, "device", cfg.Device, "Compute device (auto, cpu, gpu, cuda, dml)")
-	fs.StringVar(&cfg.LLMBaseURL, "llm-url", cfg.LLMBaseURL, "OpenAI-compatible LLM base URL")
+	fs.Func("device", "Compute device (auto, cpu, gpu, cuda, dml)", func(raw string) error { var err error; cfg.Device, err = config.ValidateDevice(raw); return err })
+	fs.Func("llm-url", "OpenAI-compatible LLM base URL", cfg.SetLLMEndpoint)
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "LLM model identifier")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
-	}
-
-	visited := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
-	flagDevice := cfg.Device
-	flagLLMURL := cfg.LLMBaseURL
-	flagLLMModel := cfg.LLMModel
-
-	settingsPath := config.SettingsPath(cfg.DataDir)
-	if saved, exists, sErr := config.LoadSettingsFile(settingsPath); sErr != nil {
-		return fmt.Errorf("load settings %s: %w", settingsPath, sErr)
-	} else if exists {
-		if aErr := config.ApplyRuntimeSettings(&cfg, saved); aErr != nil {
-			return fmt.Errorf("apply settings %s: %w", settingsPath, aErr)
-		}
-		if visited["device"] {
-			cfg.Device = flagDevice
-		}
-		if visited["llm-url"] {
-			cfg.LLMBaseURL = flagLLMURL
-		}
-		if visited["llm-model"] {
-			cfg.LLMModel = flagLLMModel
-		}
-		log.Printf("[prismtd] loaded studio settings from %s (device=%s, llm=%s)", settingsPath, cfg.Device, cfg.LLMModel)
 	}
 
 	keyPath, err := config.EnsureAdminToken(&cfg)
@@ -142,10 +138,7 @@ func runServe(args []string) error {
 	defer stop()
 
 	engClient := engine.NewClient(cfg.EngineURL)
-	sup, engErr := engine.EnsureOrDefer(ctx, cfg, engClient)
-	if engErr != nil {
-		log.Printf("[prismtd] warning: local prism-t-engine deferred (first-run setup may be required): %v", engErr)
-	}
+	sup := engine.NewDeferredSupervisor(engClient)
 	defer sup.Stop()
 
 	comp := narrative.NewCompiler(cfg)
@@ -158,6 +151,12 @@ func runServe(args []string) error {
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 
+	srv.StartPreparedEngine(ctx)
+	defer func() {
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.StopSetup(cancelCtx)
+	}()
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -196,7 +195,10 @@ func browserHostPort(addr string) string {
 }
 
 func runTranslate(args []string) error {
-	cfg := config.Default()
+	cfg, err := config.LoadRuntimeConfig()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("translate", flag.ContinueOnError)
 	inPath := fs.String("in", "", "Input image, directory, or .cbz/.zip archive (required)")
 	refPath := fs.String("ref", "", "Optional reference edition image/directory/.cbz for cross-edition clean-plate fusion")
@@ -211,17 +213,17 @@ func runTranslate(args []string) error {
 	resume := fs.Bool("resume", false, "Resume directory translation by skipping pages already completed in DB (implies --stream)")
 	continueOnError := fs.Bool("continue-on-error", false, "Log per-page errors and continue translating remaining pages in stream mode")
 	fs.BoolVar(&cfg.PreserveArtText, "preserve-art-text", cfg.PreserveArtText, "Leave decorative body tattoos, clothing prints, and in-art pattern text untouched to preserve artwork aesthetics")
-	fs.StringVar(&cfg.Device, "device", cfg.Device, "Compute device (auto, cpu, gpu, cuda, dml)")
+	fs.Func("device", "Compute device (auto, cpu, gpu, cuda, dml)", func(raw string) error { var err error; cfg.Device, err = config.ValidateDevice(raw); return err })
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
 	fs.StringVar(&cfg.EngineURL, "engine-url", cfg.EngineURL, "Local prism-t-engine URL")
 	fs.StringVar(&cfg.EngineDir, "engine-dir", cfg.EngineDir, "Path to engine Python directory")
-	fs.StringVar(&cfg.LLMBaseURL, "llm-url", cfg.LLMBaseURL, "OpenAI-compatible LLM base URL")
+	fs.Func("llm-url", "OpenAI-compatible LLM base URL", cfg.SetLLMEndpoint)
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "LLM model identifier")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*inPath) == "" {
-		return fmt.Errorf("--in is required")
+		return apperr.New(http.StatusBadRequest, "", "--in is required")
 	}
 
 	comp := narrative.NewCompiler(cfg)
@@ -235,14 +237,14 @@ func runTranslate(args []string) error {
 			return statErr
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("--stream / --resume requires --in to be a directory")
+			return apperr.New(http.StatusBadRequest, "", "--stream / --resume requires --in to be a directory")
 		}
 		if strings.TrimSpace(*refPath) != "" {
-			return fmt.Errorf("--stream / --resume does not support --ref")
+			return apperr.New(http.StatusBadRequest, "", "--stream / --resume does not support --ref")
 		}
 		outExt := strings.ToLower(filepath.Ext(*outPath))
 		if outExt == ".cbz" || outExt == ".psd" {
-			return fmt.Errorf("--stream / --resume requires --out to be a directory (or empty), got %q", *outPath)
+			return apperr.New(http.StatusBadRequest, "", fmt.Sprintf("--stream / --resume requires --out to be a directory (or empty), got %q", *outPath))
 		}
 		return runTranslateStreamDirectory(cfg, comp, *inPath, *outPath, *workTitle, *chapterTitle, *profile, *targetLang, *analyzeOnly, *exportPSD, *resume, *continueOnError)
 	}
@@ -536,7 +538,10 @@ func runTranslateStreamDirectory(
 }
 
 func runRetry(args []string) error {
-	cfg := config.Default()
+	cfg, err := config.LoadRuntimeConfig()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("retry", flag.ContinueOnError)
 	pageID := fs.Int64("page-id", 0, "Stored page ID")
 	workID := fs.Int64("work-id", 0, "Resume all stored pages in narrative order")
@@ -545,11 +550,11 @@ func runRetry(args []string) error {
 	exportPSD := fs.Bool("psd", false, "Also export layered PSD")
 	retranslate := fs.Bool("retranslate", false, "Request a fresh translation even when a completed translation is stored")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if (*pageID > 0) == (*workID > 0) || *outPath == "" {
-		return fmt.Errorf("exactly one of --page-id or --work-id, plus --out, is required")
+		return apperr.New(http.StatusBadRequest, "", "exactly one of --page-id or --work-id, plus --out, is required")
 	}
 	comp := narrative.NewCompiler(cfg)
 	if !comp.HasBackend() {
@@ -598,7 +603,7 @@ func retryStoredPage(ctx context.Context, orch *engine.Orchestrator, pageID int6
 	var rec store.PageRecord
 	var err error
 	if retranslate {
-		rec, err = orch.RetranslateStoredPage(ctx, pageID, targetLang)
+		rec, err = orch.RetranslateStoredPage(ctx, pageID, targetLang, "")
 	} else {
 		rec, err = orch.ResumeStoredPage(ctx, pageID, targetLang)
 	}
@@ -641,11 +646,11 @@ func runExport(args []string) error {
 	workID := fs.Int64("work-id", 0, "Work ID to export all pages as .cbz or directory of .psd")
 	outPath := fs.String("out", "", "Destination file (.psd / .cbz) or directory (required)")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*outPath) == "" {
-		return fmt.Errorf("--out is required")
+		return apperr.New(http.StatusBadRequest, "", "--out is required")
 	}
 
 	st, err := store.Open(cfg.DBPath)
@@ -661,7 +666,7 @@ func runExport(args []string) error {
 			return err
 		}
 		if !rec.HasExportableComposite() {
-			return fmt.Errorf("page %d has no completed composite", *pageID)
+			return apperr.New(http.StatusConflict, "", fmt.Sprintf("page %d has no completed composite", *pageID))
 		}
 		doc, err := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
 		if err != nil {
@@ -678,7 +683,7 @@ func runExport(args []string) error {
 	}
 
 	if *workID <= 0 {
-		return fmt.Errorf("specify --page-id or --work-id")
+		return apperr.New(http.StatusBadRequest, "", "specify --page-id or --work-id")
 	}
 	summaries, err := st.ListPages(ctx, *workID, false)
 	if err != nil {
@@ -692,7 +697,7 @@ func runExport(args []string) error {
 				return fmt.Errorf("load page %d: %w", sm.ID, gErr)
 			}
 			if !rec.HasExportableComposite() {
-				return fmt.Errorf("page %d (%s) has no completed composite", sm.ID, sm.Filename)
+				return apperr.New(http.StatusConflict, "", fmt.Sprintf("page %d (%s) has no completed composite", sm.ID, sm.Filename))
 			}
 			if len(rec.DOM.SeamSlices) > 0 {
 				sliced, sErr := archive.SliceCompositePNG(rec.CompositePNG, rec.DOM.SeamSlices, sm.Filename)
@@ -722,7 +727,7 @@ func runExport(args []string) error {
 			return fmt.Errorf("load page %d: %w", sm.ID, gErr)
 		}
 		if !rec.HasExportableComposite() {
-			return fmt.Errorf("page %d (%s) has no completed composite", sm.ID, sm.Filename)
+			return apperr.New(http.StatusConflict, "", fmt.Sprintf("page %d (%s) has no completed composite", sm.ID, sm.Filename))
 		}
 		doc, bErr := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
 		if bErr != nil {
@@ -746,11 +751,11 @@ func runGlossary(args []string) error {
 	workTitle := fs.String("work", "", "Work title (required)")
 	importPath := fs.String("import", "", "JSON file of glossary entries [{source_term, target_term, ruby_override, notes}]")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*workTitle) == "" {
-		return fmt.Errorf("--work is required")
+		return apperr.New(http.StatusBadRequest, "", "--work is required")
 	}
 
 	st, err := store.Open(cfg.DBPath)
@@ -797,7 +802,7 @@ func runStats(args []string) error {
 	cfg := config.Default()
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	st, err := store.Open(cfg.DBPath)

@@ -421,6 +421,60 @@ void MangaCanvas::clear_images(etch::Context* ctx) noexcept {
     ++stage_rev_;
 }
 
+static etch::LoadedTexture upload_pixels(etch::Context* ctx, const etch::DecodedImage& image, const char* name) noexcept {
+    if (!ctx || !image.rgba || !image.width || !image.height) return {};
+    return etch::create_texture_rgba(ctx, {
+        .rgba_pixels = image.rgba,
+        .width = image.width,
+        .height = image.height,
+        .srgb = true,
+        .debug_name = name,
+        .generate_mipmaps = true,
+    });
+}
+
+static etch::LoadedTexture upload_encoded(etch::Context* ctx, const std::vector<uint8_t>& bytes, const char* name) noexcept {
+    etch::DecodedImage image{};
+    if (!bytes.empty()) etch::decode_image_memory(bytes.data(), bytes.size(), &image);
+    auto result = upload_pixels(ctx, image, name);
+    etch::free_decoded_image(&image);
+    return result;
+}
+
+bool MangaCanvas::has_layer(PageImageLayer layer) const noexcept {
+    switch (layer) {
+        case PageImageLayer::Raw: return static_cast<bool>(raw_tex_);
+        case PageImageLayer::Clean: return static_cast<bool>(clean_tex_);
+        case PageImageLayer::Composite: return static_cast<bool>(comp_tex_);
+    }
+    return false;
+}
+
+bool MangaCanvas::set_page_layer(etch::Context* ctx, PageImageLayer layer, const etch::DecodedImage& image) noexcept {
+    auto texture = upload_pixels(ctx, image, "prismt_page_layer");
+    if (!texture) return false;
+    auto& slot = layer == PageImageLayer::Raw ? raw_tex_ : layer == PageImageLayer::Clean ? clean_tex_ : comp_tex_;
+    if (slot) etch::destroy_texture(ctx, &slot);
+    slot = texture;
+    if (page_w_ != texture.width || page_h_ != texture.height) {
+        page_w_ = texture.width;
+        page_h_ = texture.height;
+        fit_pending_ = true;
+        snap_camera_next_ = true;
+    }
+    needs_upload_flush_ = true;
+    ++stage_rev_;
+    return true;
+}
+
+bool MangaCanvas::set_composite_image(etch::Context* ctx, const std::vector<uint8_t>& bytes) noexcept {
+    etch::DecodedImage image{};
+    const bool ok = etch::decode_image_memory(bytes.data(), bytes.size(), &image)
+        && set_page_layer(ctx, PageImageLayer::Composite, image);
+    etch::free_decoded_image(&image);
+    return ok;
+}
+
 bool MangaCanvas::set_page_images(
     etch::Context* ctx,
     const std::vector<uint8_t>& raw_png,
@@ -434,28 +488,9 @@ bool MangaCanvas::set_page_images(
     etch::LoadedTexture new_clean = {};
     etch::LoadedTexture new_comp = {};
 
-    auto upload_encoded = [&](const std::vector<uint8_t>& bytes, const char* name) noexcept -> etch::LoadedTexture {
-        if (bytes.empty()) return {};
-        etch::DecodedImage dec = {};
-        if (!etch::decode_image_memory(bytes.data(), bytes.size(), &dec) || !dec.rgba || dec.width == 0u || dec.height == 0u) {
-            etch::free_decoded_image(&dec);
-            return {};
-        }
-        etch::LoadedTexture tex = etch::create_texture_rgba(ctx, {
-            .rgba_pixels = dec.rgba,
-            .width = dec.width,
-            .height = dec.height,
-            .srgb = true,
-            .debug_name = name,
-            .generate_mipmaps = true,
-        });
-        etch::free_decoded_image(&dec);
-        return tex;
-    };
-
-    new_raw = upload_encoded(raw_png, "prismt_page_raw");
-    new_clean = upload_encoded(clean_png, "prismt_page_clean_z0");
-    new_comp = upload_encoded(comp_png, "prismt_page_comp");
+    new_raw = upload_encoded(ctx, raw_png, "prismt_page_raw");
+    new_clean = upload_encoded(ctx, clean_png, "prismt_page_clean_z0");
+    new_comp = upload_encoded(ctx, comp_png, "prismt_page_comp");
 
     if (!new_raw && !new_comp && !new_clean) {
         return false;
@@ -611,9 +646,7 @@ PageDomModel MangaCanvas::make_demo_dom() {
 
     m.nodes = {n0, n1, n2, n3};
 
-    m.metrics.unmasked_linf = 0;
-    m.metrics.protected_pixels = 694820;
-    m.metrics.bit_exact_unmasked_ratio = 1.0;
+    m.metrics.artwork = ArtworkMeasurement{0, 694820, 1.0};
     m.metrics.total_nodes = 4;
     m.metrics.halftone_restored_nodes = 2;
     m.metrics.deep_fusion_nodes = 1;

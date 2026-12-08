@@ -5,13 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/dom"
-	"prism-t/internal/engine"
 	"prism-t/internal/narrative"
 	"prism-t/internal/source"
 	"prism-t/internal/store"
@@ -40,7 +40,7 @@ func (s *Server) handleDeleteWork(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "work not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID})
@@ -65,7 +65,7 @@ func (s *Server) handleRenameWork(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "work not found")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, work)
@@ -83,7 +83,7 @@ func (s *Server) handleDeletePage(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "page not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "page_id": pageID, "work_id": workID})
@@ -97,7 +97,7 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !s.compiler.HasBackend() {
-		writeErr(w, http.StatusPreconditionFailed, narrative.ErrNoTranslationBackend.Error())
+		writeJSON(w, narrative.ErrNoTranslationBackend.Status, narrative.ErrNoTranslationBackend)
 		return
 	}
 	var req struct {
@@ -115,7 +115,7 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 	}
 	rec, err := s.store.GetPage(r.Context(), pageID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		writeFailure(w, http.StatusNotFound, err)
 		return
 	}
 	lang := strings.TrimSpace(req.TargetLang)
@@ -151,7 +151,7 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 		&tempDOM,
 		rec.RawPNG,
 	); err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeFailure(w, http.StatusBadGateway, err)
 		return
 	}
 	if len(tempDOM.Nodes) == 0 {
@@ -176,11 +176,14 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	saved, err := s.store.ListComicSources(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	if saved == nil {
 		saved = []store.ComicSource{}
+	}
+	for i := range saved {
+		saved[i] = publicSource(saved[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sources": saved,
@@ -195,7 +198,7 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 				"kind":        "opds",
 				"name":        "OPDS / JSON 自定义书源",
 				"base_url":    "",
-				"description": "兼容 Komga、Kavita、Suwayomi、LANraragi 或自定义 JSON 章节清单。",
+				"description": "浏览 OPDS 目录、CBZ 获取链接或包含章节和图片的 JSON 清单。",
 			},
 			{
 				"kind":        "direct_urls",
@@ -207,6 +210,56 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func publicSource(cs store.ComicSource) store.ComicSource {
+	cs.Headers = nil
+	// The daemon resolves the original URL from source_id, including a signed query if present.
+	cs.BaseURL = apperr.SafeMessage(cs.BaseURL)
+	return cs
+}
+
+func validSourceProfile(profile string) bool {
+	switch profile {
+	case "", "auto", "webtoon_vertical", "manga_rtl", "comic_ltr":
+		return true
+	}
+	return false
+}
+
+func (s *Server) sourceSession(ctx context.Context, id int64, requestHeaders map[string]string, entryURL string) (*source.Client, store.ComicSource, error) {
+	var cs store.ComicSource
+	if id < 0 {
+		return nil, cs, apperr.New(400, "invalid_request", "invalid source id")
+	}
+	client := s.sourceClient()
+	if id > 0 {
+		var err error
+		cs, err = s.store.GetComicSource(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, cs, apperr.New(404, "source_not_found", "saved source no longer exists")
+		}
+		if err != nil {
+			return nil, cs, err
+		}
+		if len(requestHeaders) == 0 {
+			requestHeaders = cs.Headers
+		}
+		entryURL = cs.BaseURL
+		// Relative links in an older catalog URL must not copy its Basic credentials.
+		if u, err := url.Parse(cs.BaseURL); err == nil && u.User != nil {
+			u.User = nil
+			cs.BaseURL = u.String()
+		}
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(entryURL), "\n")
+	if len(requestHeaders) > 0 {
+		if _, err := source.ValidateHTTPURL(first); err != nil {
+			return nil, cs, apperr.New(400, "invalid_request", "source headers require an HTTP source address")
+		}
+	}
+	client = client.WithOriginHeaders(first, requestHeaders)
+	return client, cs, nil
+}
+
 func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 	var req store.ComicSource
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -214,15 +267,26 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := source.ValidateHTTPURL(req.BaseURL); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
+		return
+	}
+	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
+	switch req.Kind {
+	case "", "opds", "json_manifest", "direct", "direct_urls", "mangadex":
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported saved source kind")
+		return
+	}
+	if !validSourceProfile(req.DefaultProfile) {
+		writeErr(w, http.StatusBadRequest, "unsupported source reading format")
 		return
 	}
 	created, err := s.store.CreateComicSource(r.Context(), req)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, created)
+	writeJSON(w, http.StatusOK, publicSource(created))
 }
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
@@ -236,7 +300,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "source not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
@@ -252,62 +316,78 @@ func (s *Server) handleProbeSource(w http.ResponseWriter, r *http.Request) {
 		Headers   map[string]string `json:"headers"`
 		SourceID  int64             `json:"source_id"`
 		DataSaver bool              `json:"data_saver"`
+		Offset    int               `json:"offset"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
 
-	headers := req.Headers
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	targetURL := strings.TrimSpace(req.URL)
-	if req.SourceID > 0 {
-		saved, err := s.store.ListComicSources(r.Context())
-		if err == nil {
-			for _, cs := range saved {
-				if cs.ID == req.SourceID {
-					if targetURL == "" {
-						targetURL = cs.BaseURL
-					}
-					if len(headers) == 0 && len(cs.Headers) > 0 {
-						headers = cs.Headers
-					}
-					break
-				}
-			}
-		}
+	entry := targetURL
+	if entry == "" {
+		entry = strings.TrimSpace(req.Query)
 	}
-
-	cl := s.sourceClient()
+	if kind == "mangadex_search" || kind == "mangadex_chapters" || kind == "mangadex" {
+		entry = source.DefaultMangaDexBase
+	}
+	cl, saved, err := s.sourceSession(r.Context(), req.SourceID, req.Headers, entry)
+	if err != nil {
+		writeFailure(w, 500, err)
+		return
+	}
+	if targetURL == "" {
+		targetURL = saved.BaseURL
+	}
+	if kind == "" {
+		kind = saved.Kind
+	}
+	if req.Offset < 0 {
+		writeErr(w, 400, "offset must be non-negative")
+		return
+	}
+	opts := source.BrowseOptions{Language: strings.TrimSpace(req.Language), DataSaver: req.DataSaver, Offset: req.Offset}
 	var res source.BrowseResult
-	var err error
-	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	switch kind {
 	case "mangadex_search", "mangadex":
 		q := strings.TrimSpace(req.Query)
 		if q == "" {
 			q = targetURL
 		}
-		res, err = cl.SearchMangaDex(r.Context(), q, 12)
+		opts.Limit = 12
+		res, err = cl.BrowseMangaDex(r.Context(), q, opts)
 	case "mangadex_chapters":
 		id := strings.TrimSpace(req.MangaID)
 		if id == "" {
 			id = targetURL
 		}
-		res, err = cl.ListMangaDexChapters(r.Context(), id, req.Language)
+		res, err = cl.BrowseMangaDexChapters(r.Context(), id, opts)
 	case "opds", "json_manifest":
-		if targetURL == "" {
-			writeErr(w, http.StatusBadRequest, "url is required")
+		if _, err := source.ValidateHTTPURL(targetURL); err != nil {
+			writeFailure(w, 400, err)
 			return
 		}
-		res, err = cl.BrowseOPDSOrJSON(r.Context(), targetURL, headers)
-	default:
-		input := strings.TrimSpace(req.Query)
+		res, err = cl.BrowseOPDSOrJSON(r.Context(), targetURL, nil)
+	case "", "direct", "direct_urls", "direct_archive", "direct_gallery", "webtoon", "xkcd":
+		input := strings.TrimSpace(req.URL)
 		if input == "" {
-			input = targetURL
+			input = strings.TrimSpace(req.Query)
 		}
-		res, err = cl.ResolveDirectInput(r.Context(), input, headers)
+		if input == "" {
+			input = saved.BaseURL
+		}
+		if input == "" {
+			writeErr(w, 400, "enter a chapter, catalog, archive or image URL")
+			return
+		}
+		res, err = cl.BrowseDirect(r.Context(), input, nil, opts)
+	default:
+		writeErr(w, 400, "unsupported source probe kind")
+		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeFailure(w, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -321,217 +401,11 @@ func (s *Server) handleProxyCover(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ct, err := s.sourceClient().ProxyImage(r.Context(), imgURL, nil)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeFailure(w, http.StatusBadGateway, err)
 		return
 	}
-	if ct == "" {
-		ct = "image/jpeg"
-	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	_, _ = w.Write(data)
-}
-
-// ==================== Streaming Download-While-Translating Job ====================
-
-func (s *Server) handleStartSourceTranslateJob(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SourceKind        string             `json:"source_kind"` // "mangadex" | "opds" | "json_manifest" | "direct_urls" | "direct_archive" | "direct_gallery" | "webtoon"
-		WorkTitle         string             `json:"work_title"`
-		ChapterTitle      string             `json:"chapter_title"`
-		FormatProfile     string             `json:"format_profile"`
-		TargetLang        string             `json:"target_lang"`
-		AnalyzeOnly       bool               `json:"analyze_only"`
-		MangaDexChapterID string             `json:"mangadex_chapter_id"`
-		DataSaver         bool               `json:"data_saver"`
-		ArchiveURL        string             `json:"archive_url"`
-		DirectInput       string             `json:"direct_input"`
-		Pages             []source.PageAsset `json:"pages"`
-		Headers           map[string]string  `json:"headers"`
-		SourceID          int64              `json:"source_id"`
-		MaxPages          int                `json:"max_pages"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	cfg := s.currentConfig()
-	if !req.AnalyzeOnly && !s.compiler.HasBackend() {
-		writeErr(w, http.StatusPreconditionFailed, narrative.ErrNoTranslationBackend.Error())
-		return
-	}
-	if strings.TrimSpace(req.WorkTitle) == "" {
-		req.WorkTitle = "在线漫源作品"
-	}
-	if strings.TrimSpace(req.ChapterTitle) == "" {
-		req.ChapterTitle = "Chapter 1"
-	}
-	if strings.TrimSpace(req.FormatProfile) == "" {
-		req.FormatProfile = "auto"
-	}
-	if strings.TrimSpace(req.TargetLang) == "" {
-		req.TargetLang = cfg.TargetLang
-	}
-
-	headers := req.Headers
-	if req.SourceID > 0 && len(headers) == 0 {
-		if saved, err := s.store.ListComicSources(r.Context()); err == nil {
-			for _, cs := range saved {
-				if cs.ID == req.SourceID {
-					headers = cs.Headers
-					break
-				}
-			}
-		}
-	}
-
-	cl := s.sourceClient()
-	pages := req.Pages
-	archiveURL := strings.TrimSpace(req.ArchiveURL)
-	srcKind := strings.TrimSpace(req.SourceKind)
-
-	// Resolve page URLs upfront (metadata-only, fast!) so we know exact total count before streaming downloads.
-	if len(pages) == 0 && archiveURL == "" {
-		switch {
-		case strings.TrimSpace(req.MangaDexChapterID) != "":
-			resolved, err := cl.ResolveMangaDexChapterPages(r.Context(), req.MangaDexChapterID, req.DataSaver)
-			if err != nil {
-				writeErr(w, http.StatusBadGateway, err.Error())
-				return
-			}
-			pages = resolved
-			if srcKind == "" {
-				srcKind = "mangadex"
-			}
-		case strings.TrimSpace(req.DirectInput) != "":
-			res, err := cl.ResolveDirectInput(r.Context(), req.DirectInput, headers)
-			if err != nil {
-				writeErr(w, http.StatusBadGateway, err.Error())
-				return
-			}
-			if res.ArchiveURL != "" {
-				archiveURL = res.ArchiveURL
-				srcKind = res.SourceKind
-			} else if len(res.Pages) > 0 {
-				pages = res.Pages
-				srcKind = res.SourceKind
-			} else {
-				writeErr(w, http.StatusBadRequest, "未能从该输入中解析出可下载的页面列表")
-				return
-			}
-		default:
-			writeErr(w, http.StatusBadRequest, "请提供章节 ID、图片列表或归档链接")
-			return
-		}
-	}
-
-	if req.MaxPages > 0 && len(pages) > req.MaxPages {
-		pages = pages[:req.MaxPages]
-	}
-	if srcKind == "webtoon" && req.FormatProfile == "auto" {
-		req.FormatProfile = "webtoon_vertical"
-	}
-
-	totalExpected := len(pages)
-	if totalExpected == 0 && archiveURL != "" {
-		totalExpected = 1
-	}
-
-	jobCtx, cancel := context.WithCancel(context.Background())
-	snap := s.jobs.Start(req.WorkTitle, req.ChapterTitle, totalExpected, cancel)
-	if srcKind == "" {
-		srcKind = "online_source"
-	}
-	s.jobs.SetSourceKind(snap.ID, srcKind)
-	if len(pages) > 0 {
-		names := make([]string, len(pages))
-		for i, p := range pages {
-			names[i] = p.Filename
-		}
-		s.jobs.SeedUnits(snap.ID, names)
-		if refreshed, ok := s.jobs.Get(snap.ID); ok {
-			snap = refreshed
-		}
-	}
-
-	go func() {
-		defer cancel()
-		var work store.Work
-		var results []engine.TranslatedUnitResult
-		var runErr error
-
-		if archiveURL != "" {
-			s.jobs.Update(snap.ID, engine.TranslateProgressEvent{
-				Stage:   "downloading",
-				Message: fmt.Sprintf("正在下载远程漫画包: %s", archiveURL),
-			})
-			inputPages, dlErr := cl.DownloadArchivePages(jobCtx, archiveURL, headers, req.MaxPages)
-			if dlErr != nil {
-				s.jobs.Finish(snap.ID, 0, nil, dlErr)
-				return
-			}
-			s.jobs.MarkDownloaded(snap.ID, len(inputPages), len(inputPages), inputPages[0].Filename)
-			seedNames := make([]string, len(inputPages))
-			for i, pg := range inputPages {
-				seedNames[i] = pg.Filename
-			}
-			s.jobs.SeedUnits(snap.ID, seedNames)
-			work, results, runErr = s.orch.TranslatePages(jobCtx, inputPages, engine.TranslateBatchOptions{
-				WorkTitle:     req.WorkTitle,
-				ChapterTitle:  req.ChapterTitle,
-				FormatProfile: req.FormatProfile,
-				TargetLang:    req.TargetLang,
-				AnalyzeOnly:   req.AnalyzeOnly,
-				OnProgress: func(ev engine.TranslateProgressEvent) {
-					s.jobs.Update(snap.ID, ev)
-				},
-				OnPageError: func(idx int, filename string, pageErr error) {
-					s.jobs.RecordUnitError(snap.ID, idx, filename, pageErr)
-				},
-			})
-		} else {
-			// True streaming download-while-translating: download up to 3 pages ahead while page 1
-			// enters layout detection, restoration, LLM translation, and rendering immediately!
-			rawStream := cl.StreamPages(jobCtx, pages, headers, 3, func(downloaded, total int, filename string) {
-				s.jobs.MarkDownloaded(snap.ID, downloaded, total, filename)
-			})
-			adapted := make(chan engine.StreamPageItem, 3)
-			go func() {
-				defer close(adapted)
-				for item := range rawStream {
-					select {
-					case <-jobCtx.Done():
-						return
-					case adapted <- engine.StreamPageItem{
-						Index: item.Index,
-						Total: item.Total,
-						Page:  item.Page,
-						Err:   item.Err,
-					}:
-					}
-				}
-			}()
-			work, results, runErr = s.orch.TranslatePageStream(jobCtx, len(pages), adapted, engine.TranslateBatchOptions{
-				WorkTitle:     req.WorkTitle,
-				ChapterTitle:  req.ChapterTitle,
-				FormatProfile: req.FormatProfile,
-				TargetLang:    req.TargetLang,
-				AnalyzeOnly:   req.AnalyzeOnly,
-				OnProgress: func(ev engine.TranslateProgressEvent) {
-					s.jobs.Update(snap.ID, ev)
-				},
-				OnPageError: func(idx int, filename string, pageErr error) {
-					s.jobs.RecordUnitError(snap.ID, idx, filename, pageErr)
-				},
-			})
-		}
-
-		pageIDs := make([]int64, 0, len(results))
-		for _, r := range results {
-			pageIDs = append(pageIDs, r.PageID)
-		}
-		s.jobs.Finish(snap.ID, work.ID, pageIDs, runErr)
-	}()
-
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": snap})
 }

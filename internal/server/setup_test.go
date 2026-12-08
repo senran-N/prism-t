@@ -250,13 +250,6 @@ func TestSetupMirrorURLResolutionAndFallback(t *testing.T) {
 	}
 
 	// PyPI index args.
-	if got := resolvePyPIIndexArgs("official"); len(got) != 0 {
-		t.Fatalf("official PyPI args: got %v, want empty", got)
-	}
-	wantCNPyPI := []string{"--default-index", "https://pypi.tuna.tsinghua.edu.cn/simple"}
-	if got := resolvePyPIIndexArgs("cn"); !reflect.DeepEqual(got, wantCNPyPI) {
-		t.Fatalf("cn PyPI args: got %v, want %v", got, wantCNPyPI)
-	}
 
 	// PyTorch wheel index URLs.
 	cases := []struct {
@@ -360,119 +353,19 @@ func TestSetupProgressFormattingAndClamping(t *testing.T) {
 		t.Fatalf("formatByteSize(1.03GB) = %q, want 1.03 GB", got)
 	}
 
-	// UV progress message formatting.
-	activeMsg := formatUVProgressMessage(
-		"正在安装 PyTorch CUDA (cu128)",
-		onePointZeroThreeGB,
-		2.4*1024*1024,
-		4*time.Minute+12*time.Second,
-		"",
-		false,
-	)
-	wantActive := "正在安装 PyTorch CUDA (cu128) · 已写入 1.03 GB · 2.4 MB/s · 已用 04:12"
-	if activeMsg != wantActive {
-		t.Fatalf("active UV message:\n got: %q\nwant: %q", activeMsg, wantActive)
+	if got := formatModelDownloadMessage("模型", 1, 2, 512, 1024); got != "正在下载 模型 (1/2) · 512 B / 1 KB" {
+		t.Fatal(got)
 	}
-
-	resolvingMsg := formatUVProgressMessage(
-		"正在安装 PyTorch CUDA (cu128)",
-		0,
-		0,
-		8*time.Second,
-		"",
-		false,
-	)
-	wantResolving := "正在安装 PyTorch CUDA (cu128) · 正在解析依赖... · 已用 00:08"
-	if resolvingMsg != wantResolving {
-		t.Fatalf("resolving UV message:\n got: %q\nwant: %q", resolvingMsg, wantResolving)
-	}
-
-	ansiLineMsg := formatUVProgressMessage(
-		"正在安装 PyTorch CUDA (cu128)",
-		0,
-		0,
-		12*time.Second,
-		"\x1b[1mResolved 18 packages\x1b[0m",
-		false,
-	)
-	wantANSI := "正在安装 PyTorch CUDA (cu128) · Resolved 18 packages · 已用 00:12"
-	if ansiLineMsg != wantANSI {
-		t.Fatalf("ANSI stripped UV message:\n got: %q\nwant: %q", ansiLineMsg, wantANSI)
-	}
-
-	slowMsg := formatUVProgressMessage(
-		"正在安装 PyTorch CUDA (cu128)",
-		512*1024,
-		5*1024,
-		45*time.Second,
-		"",
-		true,
-	)
-	if !strings.HasSuffix(slowMsg, setupSlowNetworkSuffix) {
-		t.Fatalf("expected slow network hint suffix, got %q", slowMsg)
-	}
-
-	// Model download message formatting.
-	written := int64((842 * 1024 * 1024) / 10)
-	total := int64((1964 * 1024 * 1024) / 10)
-	elapsed := time.Duration(float64(written) / (5.1 * 1024 * 1024) * float64(time.Second))
-	modelMsg := formatModelDownloadMessage("Anime/Manga Big-LaMa Inpainter", 2, 6, written, total, elapsed)
-	wantModel := "正在下载 Anime/Manga Big-LaMa Inpainter (2/6) · 84.2 / 196.4 MB · 5.1 MB/s"
-	if modelMsg != wantModel {
-		t.Fatalf("model download message:\n got: %q\nwant: %q", modelMsg, wantModel)
-	}
-
-	// Progress clamping & monotonicity.
-	const (
-		startProg     = 0.22
-		endProg       = 0.41
-		expectedBytes = 2850 * 1024 * 1024
-	)
-	p0 := computeUVStepProgress(startProg, endProg, 0, expectedBytes, 0)
-	pWait := computeUVStepProgress(startProg, endProg, 0, expectedBytes, 15*time.Second)
-	pMid := computeUVStepProgress(startProg, endProg, expectedBytes/2, expectedBytes, 60*time.Second)
-	pFull := computeUVStepProgress(startProg, endProg, expectedBytes, expectedBytes, 120*time.Second)
-	pHuge := computeUVStepProgress(startProg, endProg, expectedBytes*100, expectedBytes, 600*time.Second)
-
-	if p0 != startProg {
-		t.Fatalf("p0 = %v, want %v", p0, startProg)
-	}
-	if !(p0 < pWait && pWait < pMid && pMid < pFull && pFull <= pHuge) {
-		t.Fatalf("expected monotonic progress, got p0=%v pWait=%v pMid=%v pFull=%v pHuge=%v", p0, pWait, pMid, pFull, pHuge)
-	}
-	maxAllowed := endProg - 0.01
-	if pHuge > maxAllowed+1e-12 {
-		t.Fatalf("progress exceeded clamp ceiling: got %v, want <= %v", pHuge, maxAllowed)
+	if got := formatModelDownloadMessage("模型", 1, 2, 512, -1); got != "正在下载 模型 (1/2) · 512 B" {
+		t.Fatal(got)
 	}
 }
 
-func TestSetupWindowsProcessTreeAndIOCounters(t *testing.T) {
+func TestSetupWindowsProcessTreeAndCancellation(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows Job Object and Process I/O counters are Windows-only")
 	}
 
-	// 1. Current process I/O counter readout increases after writing bytes.
-	selfProc, err := os.FindProcess(os.Getpid())
-	if err != nil {
-		t.Fatalf("FindProcess(self): %v", err)
-	}
-	before, ok := readSetupProcessWriteBytes(selfProc)
-	if !ok {
-		t.Fatalf("readSetupProcessWriteBytes(self) returned ok=false")
-	}
-	tmpPath := filepath.Join(t.TempDir(), "io_probe.bin")
-	if err := os.WriteFile(tmpPath, bytes.Repeat([]byte("A"), 64*1024), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	after, ok := readSetupProcessWriteBytes(selfProc)
-	if !ok {
-		t.Fatalf("readSetupProcessWriteBytes(self after write) returned ok=false")
-	}
-	if after < before || after == 0 {
-		t.Fatalf("expected non-zero monotonic write bytes: before=%d after=%d", before, after)
-	}
-
-	// 2. Child process attached to setupProcessTree can be queried and is terminated cleanly on Close().
 	cmd := exec.Command("cmd.exe", "/C", fmt.Sprintf("echo prism-t-probe > %q && ping -n 30 127.0.0.1 >nul", filepath.Join(t.TempDir(), "child.txt")))
 	engine.HideCommandWindow(cmd)
 	if err := cmd.Start(); err != nil {
@@ -483,12 +376,6 @@ func TestSetupWindowsProcessTreeAndIOCounters(t *testing.T) {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 		t.Fatalf("attachSetupProcessTree failed: %v", err)
-	}
-
-	if _, childOK := readSetupProcessWriteBytes(cmd.Process); !childOK {
-		tree.Close()
-		_ = cmd.Wait()
-		t.Fatalf("readSetupProcessWriteBytes(child) returned ok=false")
 	}
 
 	// Closing tree must terminate cmd.exe + ping.exe immediately (well under 3s, not 30s).
@@ -509,17 +396,17 @@ func TestSetupWindowsProcessTreeAndIOCounters(t *testing.T) {
 		t.Fatalf("child process tree did not terminate promptly after setupProcessTree.Close()")
 	}
 
-	// 3. runUVCommandWithProgress streams live 1s progress ticks & aborts immediately on context cancellation via Job Object cleanup.
+	// 3. runSetupCommand streams live 1s progress ticks & aborts immediately on context cancellation via Job Object cleanup.
 	ctx, cancel := context.WithCancel(context.Background())
 	var tickCount atomic.Int32
 	var seenLine atomic.Value
-	runErr := runUVCommandWithProgress(
+	runErr := runSetupCommand(
 		ctx,
 		"cmd.exe",
 		t.TempDir(),
 		"",
 		[]string{"/C", "echo Downloading torch-2.9.0 && ping -n 30 127.0.0.1 >nul"},
-		func(_ uint64, _ float64, elapsed time.Duration, lastLine string) {
+		func(elapsed time.Duration, lastLine string) {
 			if elapsed > 0 {
 				tickCount.Add(1)
 			}
@@ -530,7 +417,7 @@ func TestSetupWindowsProcessTreeAndIOCounters(t *testing.T) {
 		},
 	)
 	if !errors.Is(runErr, context.Canceled) {
-		t.Fatalf("expected context.Canceled from runUVCommandWithProgress, got %v", runErr)
+		t.Fatalf("expected context.Canceled from runSetupCommand, got %v", runErr)
 	}
 	if tickCount.Load() < 1 {
 		t.Fatalf("expected at least 1 live progress tick, got %d", tickCount.Load())

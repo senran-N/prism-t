@@ -7,11 +7,14 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace prismt {
+
+enum class PageImageLayer { Raw, Composite, Clean };
 
 struct HealthInfo {
     bool engine_connected = false;
@@ -121,10 +124,16 @@ struct UncertaintyView {
     bool operator==(const UncertaintyView&) const noexcept = default;
 };
 
+struct ArtworkMeasurement {
+    int max_channel_difference;
+    int64_t protected_pixels;
+    double exact_ratio;
+
+    bool exact() const noexcept { return max_channel_difference == 0 && exact_ratio == 1.0; }
+};
+
 struct PageMetricsView {
-    int unmasked_linf = 0;
-    int protected_pixels = 0;
-    double bit_exact_unmasked_ratio = 1.0;
+    std::optional<ArtworkMeasurement> artwork;
     int total_nodes = 0;
     int halftone_restored_nodes = 0;
     int deep_fusion_nodes = 0;
@@ -162,17 +171,6 @@ constexpr SourceBrowseKind parse_source_browse_kind(std::string_view wire) noexc
     return SourceBrowseKind::Unknown;
 }
 
-constexpr const char* source_browse_kind_label(SourceBrowseKind kind) noexcept {
-    switch (kind) {
-        case SourceBrowseKind::Comics:   return "comics";
-        case SourceBrowseKind::Chapters: return "chapters";
-        case SourceBrowseKind::Pages:    return "pages";
-        case SourceBrowseKind::Archive:  return "archive";
-        case SourceBrowseKind::Unknown:  return "unknown";
-    }
-    return "unknown";
-}
-
 struct TextNodeView {
     std::string id;
     int reading_order = 0;
@@ -201,6 +199,7 @@ struct TextNodeView {
 
 struct PageDomModel {
     PageSummary summary;
+    std::string revision;
     JsonValue raw_dom = JsonValue::object();
     std::vector<TextNodeView> nodes;
     PageMetricsView metrics;
@@ -214,6 +213,8 @@ struct PageDomModel {
 
     static PageDomModel parse_from_page_dom_response(const JsonValue& resp);
 
+    std::set<std::string> duplicate_node_ids;
+    std::string bubble_key(size_t idx) const;
     bool apply_node_edit(size_t idx, const TextNodeView& updated);
 
     void add_manual_node(const TextNodeView& node);
@@ -280,18 +281,6 @@ struct SourcePageAsset {
     std::map<std::string, std::string> headers;
 };
 
-struct SourceComicEntry {
-    std::string id;
-    std::string title;
-    std::string description;
-    std::string cover_url;
-    std::string source_kind;
-    std::string url;
-    std::string format_profile;
-    std::vector<std::string> languages;
-    std::vector<std::string> tags;
-};
-
 struct SourceChapterEntry {
     std::string id;
     std::string title;
@@ -304,6 +293,20 @@ struct SourceChapterEntry {
     std::string archive_url;
     std::vector<SourcePageAsset> pages;
     std::string publish_at;
+    std::string unavailable_reason;
+};
+
+struct SourceComicEntry {
+    std::string id;
+    std::string title;
+    std::string description;
+    std::string cover_url;
+    std::string source_kind;
+    std::string url;
+    std::string format_profile;
+    std::vector<std::string> languages;
+    std::vector<std::string> tags;
+    std::vector<SourceChapterEntry> chapters;
 };
 
 struct SourceBrowseResult {
@@ -315,6 +318,10 @@ struct SourceBrowseResult {
     std::vector<SourcePageAsset> pages;
     std::string archive_url;
     std::string next_url;
+    int next_offset = 0;
+    std::string mangadex_chapter_id;
+    std::string work_title;
+    std::string chapter_title;
 };
 
 struct JobUnitState {
@@ -324,6 +331,7 @@ struct JobUnitState {
     std::string stage;
     std::string updated_at;
     std::string error;
+    std::string error_code;
 };
 
 struct JobLogEntry {
@@ -338,6 +346,7 @@ struct JobSnapshot {
     std::string id;
     uint64_t version = 0;
     std::string status;
+    bool cancel_requested = false;
     std::string source_kind;
     std::string work_title;
     std::string chapter_title;
@@ -354,6 +363,7 @@ struct JobSnapshot {
     int64_t avg_page_ms = 0;
     int64_t eta_ms = 0;
     std::string error;
+    std::string error_code;
     std::string started_at;
     std::string updated_at;
     int64_t elapsed_ms = 0;
@@ -440,6 +450,8 @@ struct SetupStatus {
     std::string message;
     double progress = 0.0;
     std::string error;
+    bool progress_known = true;
+    std::string error_code;
     std::vector<SetupModelStatus> models;
 
     int ready_model_count() const noexcept {
@@ -482,6 +494,7 @@ std::vector<PageSummary> parse_pages_response(const JsonValue& j);
 TextNodeView parse_text_node(const JsonValue& j);
 PageMetricsView parse_page_metrics(const JsonValue& j);
 WorkPersonas parse_personas(const JsonValue& j);
+ComicSource parse_comic_source(const JsonValue& item);
 void parse_sources_response(const JsonValue& j,
                             std::vector<ComicSource>& out_sources,
                             std::vector<BuiltinSourceKind>& out_builtin);
@@ -502,5 +515,6 @@ JsonValue serialize_glossary_term(const GlossaryTerm& term);
 JsonValue serialize_character(const Character& ch);
 JsonValue serialize_relation(const CharacterRelation& rel);
 JsonValue serialize_comic_source(const ComicSource& src);
+JsonValue serialize_source_page(const SourcePageAsset& page);
 
 }

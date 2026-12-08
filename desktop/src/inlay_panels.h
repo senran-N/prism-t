@@ -14,6 +14,12 @@
 
 namespace prismt {
 
+struct ReviewNodeSelection {
+    std::string page_id;
+    std::string node_id;
+    int index = -1;
+};
+
 class StudioInlayPanels {
 public:
     StudioInlayPanels() = default;
@@ -40,14 +46,10 @@ public:
 
     void sync_quality_state(
         const PageDomModel* page,
-        const HealthInfo& health,
-        const StoreStats& stats,
-        const SetupStatus& setup,
-        bool setup_loaded,
         const MangaPalette& palette,
-        UiLang lang = UiLang::Zh);
+        UiLang lang = UiLang::Zh, bool loading = false);
 
-    void render_quality_surface(
+    std::optional<ReviewNodeSelection> render_quality_surface(
         etch::Context* ctx,
         const MangaPalette& palette,
         const StudioFonts& fonts,
@@ -85,6 +87,9 @@ private:
 
     std::string last_narrative_md_;
     std::string last_quality_json_;
+    std::optional<ReviewNodeSelection> review_selection_;
+    int64_t quality_page_id_ = 0;
+    size_t review_offset_ = 0;
 };
 
 }

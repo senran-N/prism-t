@@ -18,6 +18,9 @@ struct HttpResponse {
     std::string body;
     std::string content_type;
     std::string error;
+    int exported_pages = -1;
+    int skipped_pages = -1;
+    int archive_entries = -1;
 
     bool ok() const noexcept { return error.empty() && status >= 200 && status < 300; }
 };
@@ -51,6 +54,9 @@ public:
     void set_timeouts_ms(int resolve_ms, int connect_ms, int send_ms, int receive_ms);
 
     HttpResponse get(std::string_view path, int receive_timeout_ms = 30000);
+    // Streams successful responses to the sink and retains error bodies for diagnostics.
+    using BodySink = std::function<bool(std::string_view)>;
+    HttpResponse download(std::string_view path, int receive_timeout_ms, const BodySink& sink);
     HttpResponse post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms = 120000);
     HttpResponse patch_json(std::string_view path, const std::string& json_body, int receive_timeout_ms = 30000);
     HttpResponse del(std::string_view path, int receive_timeout_ms = 30000);
@@ -71,13 +77,14 @@ public:
 
 private:
     using NativeHandle = uintptr_t;
+    using BodyWriter = std::function<bool(const BodySink&, std::string&)>;
     HttpResponse send_request(
         std::string_view method,
         std::string_view path,
         std::string_view content_type,
         const void* body_data,
-        size_t body_size,
-        int receive_timeout_ms);
+        uint64_t body_size,
+        int receive_timeout_ms, const BodySink& sink = {}, const BodyWriter& upload = {});
 
     mutable std::mutex cfg_mu_;
     std::string base_url_;

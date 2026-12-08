@@ -75,8 +75,14 @@ func TestRetryWorkKeepsNarrativeOrderAndEveryExport(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("PRISM_T_ENGINE_URL", server.URL)
-	t.Setenv("PRISM_T_LLM_BASE_URL", server.URL)
-	t.Setenv("PRISM_T_LLM_API_KEY", "test")
+	settingsDir := t.TempDir()
+	t.Setenv("PRISM_T_DATA_DIR", settingsDir)
+	t.Setenv("PRISM_T_LLM_BASE_URL", "")
+	t.Setenv("PRISM_T_LLM_API_KEY", "")
+	if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"),
+		[]byte(`{"llm_base_url":"`+server.URL+`","llm_api_key":"test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	out := t.TempDir()
 	if err := runRetry([]string{"--work-id", "1", "--db", dbPath, "--out", out, "--psd"}); err != nil {
 		t.Fatal(err)

@@ -1,13 +1,17 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"prism-t/internal/apperr"
 )
 
 // RuntimeSettings holds mutable server/engine/LLM configuration persisted under DataDir/settings.json.
@@ -91,8 +95,6 @@ func SettingsFromConfig(cfg Config) RuntimeSettings {
 	llmMaxConc := cfg.LLMMaxConcurrency
 	if llmMaxConc <= 0 {
 		llmMaxConc = 8
-	} else if llmMaxConc > 16 {
-		llmMaxConc = 16
 	}
 	targetLang := strings.TrimSpace(cfg.TargetLang)
 	if targetLang == "" {
@@ -131,26 +133,75 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 	if err != nil {
 		return err
 	}
+	baseURL, err := NormalizeLLMBaseURL(rs.LLMBaseURL)
+	if err != nil {
+		return err
+	}
+	for _, limit := range []struct {
+		field            string
+		value, low, high int
+	}{
+		{"max_concurrency", rs.MaxConcurrency, 1, 8},
+		{"llm_max_concurrency", rs.LLMMaxConcurrency, 1, 16},
+		{"llm_timeout_seconds", rs.LLMTimeoutSeconds, 15, 1800},
+		{"llm_batch_size", rs.LLMBatchSize, 1, 64},
+	} {
+		if limit.value < limit.low || limit.value > limit.high {
+			return fmt.Errorf("%s must be between %d and %d", limit.field, limit.low, limit.high)
+		}
+	}
+	if strings.TrimSpace(rs.TargetLang) == "" {
+		return fmt.Errorf("target_lang cannot be empty")
+	}
+	if baseURL != "" && strings.TrimSpace(rs.LLMModel) == "" {
+		return fmt.Errorf("llm_model cannot be empty for a configured endpoint")
+	}
 	cfg.Device = dev
-	cfg.MaxConcurrency = clampRange(rs.MaxConcurrency, 1, 8, cfg.MaxConcurrency, 1)
-	cfg.LLMMaxConcurrency = clampRange(rs.LLMMaxConcurrency, 1, 16, cfg.LLMMaxConcurrency, 8)
-	if lang := strings.TrimSpace(rs.TargetLang); lang != "" {
-		cfg.TargetLang = lang
-	}
+	cfg.MaxConcurrency = rs.MaxConcurrency
+	cfg.LLMMaxConcurrency = rs.LLMMaxConcurrency
+	cfg.TargetLang = strings.TrimSpace(rs.TargetLang)
 	cfg.ProxyURL = proxyURL
-	cfg.LLMBaseURL = strings.TrimRight(strings.TrimSpace(rs.LLMBaseURL), "/")
+	cfg.LLMBaseURL = baseURL
 	cfg.LLMAPIKey = strings.TrimSpace(rs.LLMAPIKey)
-	if model := strings.TrimSpace(rs.LLMModel); model != "" {
-		cfg.LLMModel = model
-	}
+	cfg.LLMModel = strings.TrimSpace(rs.LLMModel)
 	cfg.LLMReasoningEffort = NormalizeReasoningEffort(rs.LLMReasoningEffort)
-	timeoutSec := clampRange(rs.LLMTimeoutSeconds, 15, 1800, int(cfg.LLMRequestTimeout.Seconds()), 300)
-	cfg.LLMRequestTimeout = time.Duration(timeoutSec) * time.Second
+	cfg.LLMRequestTimeout = time.Duration(rs.LLMTimeoutSeconds) * time.Second
 	cfg.LLMVision = rs.LLMVision
 	cfg.LLMSourcePrepass = rs.LLMSourcePrepass
 	cfg.LLMVisionAudit = rs.LLMVisionAudit
 	cfg.PreserveArtText = rs.PreserveArtText
-	cfg.LLMBatchSize = clampRange(rs.LLMBatchSize, 1, 64, cfg.LLMBatchSize, 32)
+	cfg.LLMBatchSize = rs.LLMBatchSize
+	return nil
+}
+
+func NormalizeLLMBaseURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("llm_base_url must be an absolute HTTP(S) URL without credentials, query or fragment")
+	}
+	u.Host = strings.ToLower(u.Host)
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// SetLLMEndpoint applies an explicit CLI override without reusing another endpoint's saved key.
+func (cfg *Config) SetLLMEndpoint(raw string) error {
+	endpoint, err := NormalizeLLMBaseURL(raw)
+	if err != nil {
+		return err
+	}
+	if endpoint != cfg.LLMBaseURL {
+		cfg.LLMAPIKey = ""
+		envEndpoint, err := NormalizeLLMBaseURL(os.Getenv("PRISM_T_LLM_BASE_URL"))
+		if err == nil && (envEndpoint == endpoint || (envEndpoint == "" && cfg.LLMBaseURL == "")) {
+			cfg.LLMAPIKey = strings.TrimSpace(os.Getenv("PRISM_T_LLM_API_KEY"))
+		}
+	}
+	cfg.LLMBaseURL = endpoint
 	return nil
 }
 
@@ -163,31 +214,94 @@ func LoadSettingsFile(path string) (RuntimeSettings, bool, error) {
 		}
 		return RuntimeSettings{}, false, err
 	}
-	rs := RuntimeSettings{
-		Device:             "auto",
-		MaxConcurrency:     1,
-		LLMMaxConcurrency:  8,
-		TargetLang:         "zh-CN",
-		LLMModel:           "gpt-4o-mini",
-		LLMReasoningEffort: "none",
-		LLMTimeoutSeconds:  300,
-		LLMBatchSize:       32,
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		return RuntimeSettings{}, true, apperr.New(400, "invalid_settings", fmt.Sprintf("settings %s must contain a JSON object", path))
+	}
+	rs := SettingsFromConfig(Default())
+	var fields struct {
+		BaseURL *string `json:"llm_base_url"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return RuntimeSettings{}, true, apperr.Wrap(400, "invalid_settings", fmt.Sprintf("parse settings %s: %v", path, err), err)
+	}
+	if fields.BaseURL != nil {
+		// Earlier full snapshots omit an explicitly cleared API key.
+		rs.LLMAPIKey = ""
 	}
 	if err := json.Unmarshal(raw, &rs); err != nil {
-		return RuntimeSettings{}, true, fmt.Errorf("parse settings %s: %w", path, err)
+		return RuntimeSettings{}, true, apperr.Wrap(400, "invalid_settings", fmt.Sprintf("parse settings %s: %v", path, err), err)
 	}
 	return rs, true, nil
 }
 
+// LoadRuntimeConfig merges environment defaults and Studio settings before CLI flags.
+func LoadRuntimeConfig() (Config, error) {
+	cfg := Default()
+	path := SettingsPath(cfg.DataDir)
+	rs, found, err := LoadSettingsFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if !found {
+		rs = SettingsFromConfig(cfg)
+	}
+	if err := ApplyRuntimeSettings(&cfg, rs); err != nil {
+		return Config{}, apperr.Wrap(400, "invalid_settings", "runtime settings: "+err.Error(), err)
+	}
+	return cfg, nil
+}
+
 // SaveSettingsFile atomically persists RuntimeSettings with 0600 file permissions.
 func SaveSettingsFile(path string, rs RuntimeSettings) error {
+	rs.LLMReasoningEffort = FormatReasoningEffortSetting(rs.LLMReasoningEffort)
+	return writeSettingsFile(path, rs)
+}
+
+// SaveSettingsChanges preserves existing overrides. Values inherited from environment
+// variables or process flags, including credentials, stay out of unrelated edits.
+func SaveSettingsChanges(path string, before, after RuntimeSettings) error {
+	if before == after {
+		return nil
+	}
+	existing := make(map[string]json.RawMessage)
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(raw, &existing); err != nil || existing == nil {
+			return fmt.Errorf("cannot update invalid settings file %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	fields := func(rs RuntimeSettings) map[string]json.RawMessage {
+		// All fields in RuntimeSettings are JSON scalars.
+		raw, _ := json.Marshal(rs)
+		var values map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &values)
+		return values
+	}
+	oldFields, newFields := fields(before), fields(after)
+	for name, value := range newFields {
+		if !bytes.Equal(oldFields[name], value) {
+			existing[name] = value
+		}
+	}
+	if before.LLMBaseURL != after.LLMBaseURL || before.LLMAPIKey != after.LLMAPIKey {
+		existing["llm_base_url"] = newFields["llm_base_url"]
+		if after.LLMAPIKey == "" {
+			delete(existing, "llm_api_key")
+		} else {
+			existing["llm_api_key"] = newFields["llm_api_key"]
+		}
+	}
+	return writeSettingsFile(path, existing)
+}
+
+func writeSettingsFile(path string, settings any) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create settings dir: %w", err)
 	}
-	clean := rs
-	clean.LLMReasoningEffort = FormatReasoningEffortSetting(rs.LLMReasoningEffort)
-	data, err := json.MarshalIndent(clean, "", "  ")
+	data, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -427,20 +541,4 @@ func loadPiModelEntries(path string) ([]piModelEntry, error) {
 		return entries[i].preset.ModelID < entries[j].preset.ModelID
 	})
 	return entries, nil
-}
-
-func clampRange(val, lo, hi, current, fallback int) int {
-	if val <= 0 {
-		val = current
-	}
-	if val <= 0 {
-		val = fallback
-	}
-	if val < lo {
-		return lo
-	}
-	if val > hi {
-		return hi
-	}
-	return val
 }

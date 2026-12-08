@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/dom"
 )
 
@@ -22,13 +23,48 @@ import (
 var ErrEndpointNotFound = errors.New("engine endpoint not found")
 
 type httpStatusError struct {
-	Path       string
 	StatusCode int
-	Body       string
+	problem    *apperr.Error
 }
 
-func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("engine %s returned %d: %s", e.Path, e.StatusCode, e.Body)
+func (e *httpStatusError) Error() string { return e.problem.Message }
+func (e *httpStatusError) Unwrap() error { return e.problem }
+
+func engineResponseError(resp *http.Response) error {
+	status := resp.StatusCode
+	publicStatus := http.StatusBadGateway
+	if status >= 400 && status < 500 {
+		publicStatus = status
+	} else if status == http.StatusServiceUnavailable {
+		publicStatus = status
+	}
+	message := fmt.Sprintf("compute engine returned HTTP %d", status)
+	code := ""
+	var wire struct {
+		Code    string          `json:"code"`
+		Message string          `json:"error"`
+		Detail  json.RawMessage `json:"detail"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&wire) == nil {
+		if wire.Message != "" {
+			message = wire.Message
+			code = wire.Code
+		} else if status < 500 {
+			// Pre-contract engines returned a string detail or a Pydantic error list containing request inputs.
+			_ = json.Unmarshal(wire.Detail, &message)
+		}
+	}
+	if code == "internal_error" || (code == "" && publicStatus == http.StatusBadGateway) {
+		code = "engine_error"
+	}
+	return &httpStatusError{StatusCode: status, problem: apperr.New(publicStatus, code, message)}
+}
+
+func engineTransportError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return apperr.Wrap(http.StatusServiceUnavailable, "engine_unavailable", "compute engine is unavailable; check its setup and health", err)
 }
 
 // IsEndpointNotFound reports whether err indicates an unimplemented endpoint
@@ -133,15 +169,15 @@ func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return HealthStatus{}, err
+		return HealthStatus{}, engineTransportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return HealthStatus{}, fmt.Errorf("engine health status %d", resp.StatusCode)
+		return HealthStatus{}, engineResponseError(resp)
 	}
 	var hs HealthStatus
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
-		return HealthStatus{}, err
+		return HealthStatus{}, apperr.Wrap(http.StatusBadGateway, "engine_error", "compute engine returned invalid health JSON", err)
 	}
 	c.stagedAnalyze.Store(hs.StagedAnalyze)
 	return hs, nil
@@ -326,13 +362,13 @@ func (c *Client) Render(ctx context.Context, rawPNG []byte, pageDOM dom.PageDOM,
 	}
 	img, decodeErr := png.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(out.CompositePNGB64)))
 	if decodeErr != nil {
-		return RenderResponse{}, fmt.Errorf("render returned an invalid composite PNG: %w", decodeErr)
+		return RenderResponse{}, apperr.Wrap(http.StatusBadGateway, "engine_error", "render returned an invalid composite PNG", decodeErr)
 	}
 	if pageDOM.Width > 0 && pageDOM.Height > 0 && (img.Width != pageDOM.Width || img.Height != pageDOM.Height) {
-		return RenderResponse{}, fmt.Errorf("render returned %dx%d for a %dx%d canvas", img.Width, img.Height, pageDOM.Width, pageDOM.Height)
+		return RenderResponse{}, apperr.New(http.StatusBadGateway, "engine_error", fmt.Sprintf("render returned %dx%d for a %dx%d canvas", img.Width, img.Height, pageDOM.Width, pageDOM.Height))
 	}
 	if out.DOM.Metrics.UnmaskedLInf != 0 {
-		return RenderResponse{}, fmt.Errorf("render changed protected pixels (L_inf=%d)", out.DOM.Metrics.UnmaskedLInf)
+		return RenderResponse{}, apperr.New(http.StatusBadGateway, "engine_error", fmt.Sprintf("render changed protected pixels (L_inf=%d)", out.DOM.Metrics.UnmaskedLInf))
 	}
 	out.DOM.TargetLang = pageDOM.TargetLang
 	out.DOM.NameBindings = pageDOM.NameBindings
@@ -366,16 +402,14 @@ func (c *Client) postJSON(ctx context.Context, path string, reqBody any, respOut
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return engineTransportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return &httpStatusError{
-			Path:       path,
-			StatusCode: resp.StatusCode,
-			Body:       string(errBytes),
-		}
+		return engineResponseError(resp)
 	}
-	return json.NewDecoder(resp.Body).Decode(respOut)
+	if err := json.NewDecoder(resp.Body).Decode(respOut); err != nil {
+		return apperr.Wrap(http.StatusBadGateway, "engine_error", "compute engine returned an invalid JSON response", err)
+	}
+	return nil
 }

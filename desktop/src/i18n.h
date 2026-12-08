@@ -34,6 +34,20 @@ inline etch::Str str_sv(std::string_view sv) noexcept {
     return etch::Str{sv.data(), static_cast<uint32_t>(sv.size()), false};
 }
 
+inline std::string_view tr_review_reason(UiLang lang, std::string_view reason) noexcept {
+    if (reason == "budget_tight") return tr_cstr(lang, "气泡余量有限，检查断行", "Space in the bubble is tight. Check line breaks.");
+    if (reason == "budget_overflow") return tr_cstr(lang, "译文超出气泡容量，检查断行或缩短译文", "Text exceeds the bubble budget. Check line breaks or shorten it.");
+    if (reason == "z2_foreground_interleaving") return tr_cstr(lang, "文字与前景交叠，核对遮挡边缘", "Text crosses the foreground. Check the occlusion edges.");
+    if (reason == "complex_background_slit") return tr_cstr(lang, "文字穿过复杂背景，核对去字底图", "Check the restored background where the text crossed it.");
+    if (reason == "observed_source_ink_automatically_repaired") return tr_cstr(lang, "原字笔画已自动修补，核对修补区域", "Source strokes were repaired automatically. Inspect the repair.");
+    if (reason == "screened_sign_reconstruction_unverified") return tr_cstr(lang, "网点招牌的重建结果待核对", "Check the reconstructed screen tones on the sign.");
+    if (reason == "sparse_text_evidence" || reason == "low_confidence_candidate") return tr_cstr(lang, "文字检测证据不足，核对原图", "Check the original to confirm this is text.");
+    if (reason == "high_ocr_entropy") return tr_cstr(lang, "识别结果不确定，逐字核对原文", "OCR is uncertain. Compare the transcription with the original.");
+    if (reason == "gikun_ruby_dual_semantics") return tr_cstr(lang, "核对汉字与注音各自表达的含义", "Check the meanings of both the base text and the ruby.");
+    if (reason == "measured_hollow_ink") return tr_cstr(lang, "检测到空心笔画，核对字形", "Inspect the detected hollow lettering.");
+    return reason;
+}
+
 inline std::string_view tr_stage(UiLang lang, std::string_view stage) noexcept {
     if (stage.empty()) return (lang == UiLang::Zh) ? "运行中" : "running";
     if (stage == "queued")      return (lang == UiLang::Zh) ? "排队中" : "queued";
@@ -130,7 +144,8 @@ inline std::string_view tr_format_profile(UiLang lang, std::string_view prof) no
 }
 
 inline std::string_view tr_reasoning_effort(UiLang lang, std::string_view eff) noexcept {
-    if (eff == "omit" || eff == "none") return (lang == UiLang::Zh) ? "默认关闭" : "Off";
+    if (eff == "omit") return (lang == UiLang::Zh) ? "服务端默认" : "Provider default";
+    if (eff == "none") return (lang == UiLang::Zh) ? "关闭" : "Off";
     if (eff == "low")    return (lang == UiLang::Zh) ? "低" : "Low";
     if (eff == "medium") return (lang == UiLang::Zh) ? "中" : "Medium";
     if (eff == "high")   return (lang == UiLang::Zh) ? "高" : "High";

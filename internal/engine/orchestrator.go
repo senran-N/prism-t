@@ -44,17 +44,18 @@ type TranslateProgressEvent struct {
 }
 
 type TranslateBatchOptions struct {
-	WorkTitle       string
-	ChapterTitle    string
-	FormatProfile   string
-	TargetLang      string
-	AnalyzeOnly     bool
-	RefPages        []archive.InputPage
-	OnProgress      func(TranslateProgressEvent)
-	OnPageDone      func(TranslatedUnitResult) error
-	ContinueOnError bool
-	OnPageError     func(index int, filename string, err error)
-	Resume          bool
+	WorkTitle          string
+	ChapterTitle       string
+	FormatProfile      string
+	TargetLang         string
+	AnalyzeOnly        bool
+	RefPages           []archive.InputPage
+	OnProgress         func(TranslateProgressEvent)
+	OnPageDone         func(TranslatedUnitResult) error
+	ResultMetadataOnly bool // Keep only page IDs and filenames after delivering each result.
+	ContinueOnError    bool
+	OnPageError        func(index int, filename string, err error)
+	Resume             bool
 }
 
 type TranslatedUnitResult struct {
@@ -63,6 +64,13 @@ type TranslatedUnitResult struct {
 	CompositePNG []byte
 	SliceEntries []archive.OutputEntry
 	DOM          dom.PageDOM
+}
+
+func (opts TranslateBatchOptions) retainedResult(result TranslatedUnitResult) TranslatedUnitResult {
+	if opts.ResultMetadataOnly {
+		return TranslatedUnitResult{PageID: result.PageID, Filename: result.Filename}
+	}
+	return result
 }
 
 const renderPendingStatus = "render_pending"
@@ -427,13 +435,15 @@ func (o *Orchestrator) TranslatePages(
 			Message:        fmt.Sprintf("已完成 (%d/%d): %s", doneCount, len(units), unit.Name),
 		})
 
-		results = append(results, TranslatedUnitResult{
+		results = append(results, opts.retainedResult(TranslatedUnitResult{
 			PageID:       pageID,
 			Filename:     unit.Name,
 			CompositePNG: compBytes,
 			SliceEntries: sliceOutputs,
 			DOM:          pageDOM,
-		})
+		}))
+		states[idx] = nil
+		units[idx].PNGBytes = nil
 	}
 
 	return work, results, nil
@@ -668,7 +678,7 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 			return TranslatedUnitResult{}, cbErr
 		}
 	}
-	return res, nil
+	return opts.retainedResult(res), nil
 }
 
 // translatePagesWindowed decouples local GPU workers (DetectLayout / RestorePage)
@@ -1110,7 +1120,9 @@ func (o *Orchestrator) translatePagesWindowed(
 					return nil, cbErr
 				}
 			}
-			results = append(results, res)
+			results = append(results, opts.retainedResult(res))
+			states[li] = nil
+			units[idx].PNGBytes = nil
 		}
 
 		stage3Wg.Wait()
@@ -1122,12 +1134,7 @@ func (o *Orchestrator) translatePagesWindowed(
 }
 
 // StreamPageItem is fed into TranslatePageStream as pages finish downloading in the background.
-type StreamPageItem struct {
-	Index int
-	Total int
-	Page  archive.InputPage
-	Err   error
-}
+type StreamPageItem = archive.StreamedPage
 
 // TranslatePageStream runs a 3-stage causal pipeline over an upstream download stream:
 // Stage A aggregates consecutive Webtoon slices across active seams into virtual units,
@@ -1254,6 +1261,7 @@ func (o *Orchestrator) TranslatePageStream(
 			for i, g := range group {
 				pages[i] = g.page
 			}
+			clear(group)
 			group = group[:0]
 			totalH = 0
 
@@ -1658,14 +1666,10 @@ causalLoop:
 				}
 				continue
 			}
-			results = append(results, TranslatedUnitResult{
-				PageID:       pageID,
-				Filename:     u.Name,
-				SliceEntries: sliceOutputs,
-			})
-		} else {
-			results = append(results, res)
+			res.CompositePNG = nil
+			res.DOM = dom.PageDOM{}
 		}
+		results = append(results, opts.retainedResult(res))
 
 		doneNow := int(doneCount.Add(1))
 		emitProgress(opts, TranslateProgressEvent{
@@ -1706,7 +1710,9 @@ func (o *Orchestrator) RerenderStoredPage(
 	updatedDOM dom.PageDOM,
 	targetLang string,
 	markReviewed bool,
+	baseRevision string,
 ) (store.PageRecord, error) {
+	ctx = store.WithPageEdit(ctx, pageID, baseRevision)
 	cfg := o.Config()
 	existing, err := o.store.GetPage(ctx, pageID)
 	if err != nil {
@@ -1770,7 +1776,8 @@ func (o *Orchestrator) RerenderStoredPage(
 
 // MarkPageReviewed marks an existing stored page as reviewed without invoking the Python renderer,
 // clearing NeedsReview flags across all nodes while preserving the existing composite PNG verbatim.
-func (o *Orchestrator) MarkPageReviewed(ctx context.Context, pageID int64) (store.PageRecord, error) {
+func (o *Orchestrator) MarkPageReviewed(ctx context.Context, pageID int64, baseRevision string) (store.PageRecord, error) {
+	ctx = store.WithPageEdit(ctx, pageID, baseRevision)
 	if err := o.store.MarkPageReviewed(ctx, pageID); err != nil {
 		return store.PageRecord{}, err
 	}
@@ -1802,17 +1809,18 @@ func pageNeedsVisualRestoration(status string, pageDOM dom.PageDOM) bool {
 func (o *Orchestrator) RetranslateStoredPage(
 	ctx context.Context,
 	pageID int64,
-	targetLang string,
+	targetLang, baseRevision string,
 ) (store.PageRecord, error) {
-	return o.translateStoredPage(ctx, pageID, targetLang, true)
+	return o.translateStoredPage(ctx, pageID, targetLang, true, baseRevision)
 }
 
 // ResumeStoredPage continues stored analysis or rerenders a saved translation.
 func (o *Orchestrator) ResumeStoredPage(ctx context.Context, pageID int64, targetLang string) (store.PageRecord, error) {
-	return o.translateStoredPage(ctx, pageID, targetLang, false)
+	return o.translateStoredPage(ctx, pageID, targetLang, false, "")
 }
 
-func (o *Orchestrator) translateStoredPage(ctx context.Context, pageID int64, targetLang string, fresh bool) (store.PageRecord, error) {
+func (o *Orchestrator) translateStoredPage(ctx context.Context, pageID int64, targetLang string, fresh bool, baseRevision string) (store.PageRecord, error) {
+	ctx = store.WithPageEdit(ctx, pageID, baseRevision)
 	if !o.compiler.HasBackend() {
 		return store.PageRecord{}, narrative.ErrNoTranslationBackend
 	}
@@ -1831,7 +1839,7 @@ func (o *Orchestrator) translateStoredPage(ctx context.Context, pageID int64, ta
 		if rec.Summary.Status == renderPendingStatus || len(rec.CompositePNG) == 0 {
 			return o.renderCompiledPage(ctx, rec, lang)
 		}
-		return o.RerenderStoredPage(ctx, pageID, rec.DOM, lang, rec.Summary.Status == "reviewed")
+		return o.RerenderStoredPage(ctx, pageID, rec.DOM, lang, rec.Summary.Status == "reviewed", rec.Revision)
 	}
 	if pageNeedsVisualRestoration(rec.Summary.Status, rec.DOM) {
 		profile := rec.Summary.FormatProfile

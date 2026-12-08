@@ -103,7 +103,7 @@ bool is_supported_image_ext(const std::filesystem::path& p) {
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
     });
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp" || ext == ".gif" || ext == ".avif";
 }
 
 bool is_supported_drop_ext(const std::filesystem::path& p) {
@@ -429,6 +429,7 @@ void StudioState::remove_page_from_catalog(int64_t page_id) noexcept {
         }
     }
 
+    std::erase_if(bubble_drafts, [&](const auto& entry) { return entry.first.library == draft_library() && entry.first.page == page_id; });
     if (selected_page_id == page_id) {
         selected_page_id = 0;
         selected_node_idx = -1;
@@ -437,9 +438,6 @@ void StudioState::remove_page_from_catalog(int64_t page_id) noexcept {
     }
     if (active_dom.has_value() && active_dom->summary.id == page_id) {
         active_dom.reset();
-        active_raw_png.clear();
-        active_clean_png.clear();
-        active_comp_png.clear();
     }
 }
 
@@ -456,15 +454,13 @@ void StudioState::remove_work_from_catalog(int64_t work_id) noexcept {
         }
     }
 
+    std::erase_if(bubble_drafts, [&](const auto& entry) { return entry.first.library == draft_library() && entry.second.work_id == work_id; });
     if (selected_work_id == work_id) {
         selected_work_id = 0;
         selected_page_id = 0;
         selected_node_idx = -1;
         pages.clear();
         active_dom.reset();
-        active_raw_png.clear();
-        active_clean_png.clear();
-        active_comp_png.clear();
         node_draft.clear();
         undo_stack.clear();
         personas = WorkPersonas{};
@@ -730,14 +726,8 @@ void StudioApp::load_demo_workspace() {
         GlossaryTerm{.id = 4, .work_id = 1, .source_term = "残響斬", .target_term = "残响斩", .ruby_override = ""},
     };
 
-    state_.builtin_sources = {
-        BuiltinSourceKind{.kind = "mangadex", .name = "MangaDex", .base_url = "https://api.mangadex.org", .description = "MangaDex v5 Catalog"},
-        BuiltinSourceKind{.kind = "opds", .name = "OPDS / Komga", .base_url = "http://127.0.0.1:25600/opds", .description = "Self-hosted OPDS"},
-        BuiltinSourceKind{.kind = "direct", .name = "Direct URLs", .base_url = "", .description = "Direct gallery / CBZ URL"},
-    };
-    state_.sources = {
-        ComicSource{.id = 1, .name = "Local Komga Library", .kind = "opds", .base_url = "http://127.0.0.1:25600/opds/v1.2/catalog", .default_profile = "manga_rtl"},
-    };
+    state_.builtin_sources.clear();
+    state_.sources.clear();
 
     JobSnapshot running;
     running.id = "job_demo_active";
@@ -831,7 +821,7 @@ void StudioApp::load_demo_workspace() {
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
     if (inlay_panels_.quality_surface() != nullptr || state_.right_tab == RightDockTab::Quality) {
         inlay_panels_.ensure_quality_surface();
-        inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
+        inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, palette_, state_.ui_lang, state_.page_detail_request != 0);
     }
 }
 
@@ -878,6 +868,7 @@ void StudioApp::close_modal() noexcept {
 void StudioApp::set_view_mode(StageViewMode mode, bool trigger_fx) noexcept {
     if (state_.view_mode == mode) return;
     state_.view_mode = mode;
+    load_view_images_();
     if (trigger_fx) {
         const etch::Rect cb = etch::element_bounds(etch::id("prismt_manga_stage_canvas"));
         const etch::Vec2 center = (cb.w > 10.0f)
@@ -888,7 +879,7 @@ void StudioApp::set_view_mode(StageViewMode mode, bool trigger_fx) noexcept {
             canvas_.trigger_scan_sweep();
         } else if (mode == StageViewMode::OpticalDiff) {
             canvas_.trigger_scan_sweep();
-            fx_.trigger(SakugaBurstKind::ClickSpark, center, state_.viewport, palette_, "L∞=0");
+            fx_.trigger(SakugaBurstKind::ClickSpark, center, state_.viewport, palette_);
         }
     }
     if (ctx_) etch::request_redraw(ctx_);
@@ -957,7 +948,7 @@ const std::vector<StudioApp::BilingualCommandMeta>& StudioApp::command_catalog()
         {kCmdToggleRight,    "dock.right",       "显示 / 隐藏右侧检查器栏",         "视图",   "Toggle Right Inspector Dock",       "View",      etch::Mod_Primary, SDLK_I, true,  false},
         {kCmdToggleJobs,     "drawer.jobs",      "显示 / 隐藏任务管线与实时日志",    "视图",   "Toggle Jobs & Activity Drawer",     "View",      etch::Mod_Primary, SDLK_J, true,  false},
         {kCmdToggleTheme,    "theme.toggle",     "切换浅色作画纸 / 午夜墨黑主题",   "外观",   "Switch Sakuga Paper / Midnight Ink","Theme",     static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_L, true, false},
-        {kCmdCommitRerender, "node.commit",      "提交气泡修改并重渲 Z1",          "排版",   "Commit Bubble Edit & Re-Render Z1", "Typeset",   etch::Mod_Primary, SDLK_RETURN, true, false},
+        {kCmdCommitRerender, "node.commit",      "提交本页草稿并重渲",          "排版",   "Commit page drafts and render", "Typeset",   etch::Mod_Primary, SDLK_RETURN, true, false},
         {kCmdUndo,           "edit.undo",        "撤销页面编辑",                  "编辑",   "Undo Page Edit",                    "Edit",      etch::Mod_Primary, SDLK_Z, false, false},
         {kCmdRedo,           "edit.redo",        "重做页面编辑",                  "编辑",   "Redo Page Edit",                    "Edit",      static_cast<uint16_t>(etch::Mod_Primary | etch::Mod_Shift), SDLK_Z, false, false},
         {kCmdRedoAlt,        "edit.redo_alt",    "重做页面编辑",                  "编辑",   "Redo Page Edit",                    "Edit",      etch::Mod_Primary, SDLK_Y, false, true},
@@ -1230,9 +1221,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 state_.setup_status = std::move(*p.setup_status);
                 state_.setup_loaded = true;
                 state_.setup_was_installing = state_.setup_status.installing;
-                state_.setup_profile_idx = find_cstr_index(
-                    kSetupProfiles.data(), kSetupProfiles.size(),
-                    state_.setup_status.recommended_profile, 0);
+
             }
             update_window_progress_();
 
@@ -1252,11 +1241,10 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
         },
         [&](PagesLoadedPayload& p) {
+            if ((p.work_id > 0 && p.work_id != state_.selected_work_id) ||
+                p.review_only != state_.pages_review_only) return;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "页面列表加载失败", "Pages Fetch Failed"), ev.error, ToastLevel::Error);
-                return;
-            }
-            if (p.work_id > 0 && state_.selected_work_id > 0 && p.work_id != state_.selected_work_id) {
                 return;
             }
             state_.pages = std::move(p.pages);
@@ -1274,24 +1262,30 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 select_page_(state_.pages[0].id);
             } else if (state_.pages.empty()) {
                 state_.selected_page_id = 0;
-                state_.active_dom.reset();
-                state_.selected_node_idx = -1;
-                state_.node_draft.clear();
-                canvas_.clear_images(ctx_);
+                clear_page_view_();
             }
         },
-        [&](PageFullLoadedPayload& p) {
+        [&](PageImageLoadedPayload& p) {
+            if (p.page_id != state_.selected_page_id || ev.request_id != state_.page_image_request) return;
+            if (p.last) state_.page_image_request = 0;
+            if (!ev.ok || !p.pixels || !canvas_.set_page_layer(ctx_, p.layer, *p.pixels)) {
+                state_.page_image_error = ev.error.empty() ? tr_cstr(lang, "图层显示失败", "Could not display layer") : ev.error;
+                return;
+            }
+            const auto key = "page:" + std::to_string(p.page_id);
+            if (!p.thumbnail_source.empty() && (p.layer == PageImageLayer::Composite ||
+                inlay_panels_.thumb_status(key) == INLAY_IMAGE_STATUS_IDLE)) {
+                inlay_panels_.request_thumb_memory(key, p.thumbnail_source, true);
+            }
+        },
+        [&](PageDetailsLoadedPayload& p) {
+            if (p.page_id != state_.selected_page_id ||
+                (!state_.demo_mode && ev.request_id != state_.page_detail_request)) return;
             if (!ev.ok) {
+                state_.page_detail_request = 0;
                 push_toast_(tr_cstr(lang, "页面加载失败", "Page Load Failed"), ev.error, ToastLevel::Error);
                 return;
             }
-            if (!state_.previewing_job_id.empty() && state_.selected_page_id == 0) {
-                return;
-            }
-            if (state_.selected_page_id > 0 && p.page_id != state_.selected_page_id) {
-                return;
-            }
-            state_.selected_page_id = p.page_id;
             if (p.dom_model.summary.id <= 0 && p.page_id > 0) {
                 p.dom_model.summary.id = p.page_id;
             }
@@ -1299,24 +1293,16 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 p.dom_model.summary.work_id = p.work_id;
             }
             state_.sync_page_summary_into_catalog(p.dom_model.summary);
-            state_.active_dom = std::move(p.dom_model);
-            state_.active_raw_png = std::move(p.raw_png);
-            state_.active_clean_png = std::move(p.clean_png);
-            state_.active_comp_png = std::move(p.composite_png);
+            replace_editor_page_(std::move(p.dom_model));
             state_.undo_stack.clear();
-            state_.personas = std::move(p.personas);
-            state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : 0;
-            state_.node_draft.synced_page_id = -1;
-            sync_node_draft_if_needed_();
 
-            if (!state_.active_raw_png.empty() || !state_.active_comp_png.empty() || !state_.active_clean_png.empty()) {
-                canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
-                inlay_panels_.request_thumb_memory(
-                    "page:" + std::to_string(p.page_id),
-                    !state_.active_comp_png.empty() ? state_.active_comp_png : state_.active_raw_png,
-                    true);
-            }
             inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
+        },
+        [&](WorkPersonasLoadedPayload& p) {
+            if (p.work_id != state_.selected_work_id || ev.request_id != state_.page_detail_request) return;
+            state_.personas = std::move(p.personas);
+            inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &*state_.active_dom : nullptr,
+                                              &state_.personas, lang);
         },
         [&](SettingsLoadedPayload& p) {
             if (!ev.ok) {
@@ -1358,13 +1344,21 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
         },
         [&](JobStartedPayload& p) {
-            state_.import_draft.submitting = false;
+            if (ev.request_id && ev.request_id == state_.source_draft.job_request) {
+                state_.source_draft.job_request = 0;
+                if (!ev.ok) state_.source_draft.error = ev.error;
+            } else {
+                state_.import_draft.submitting = false;
+            }
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "任务启动失败", "Job Launch Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 return;
             }
             state_.active_job = p.job;
+            state_.inspected_job_id = p.job.id;
+            state_.job_detail_tab = JobDetailTab::Pages;
+            state_.job_unit_offset = 0;
             state_.jobs_drawer_open = true;
             state_.last_active_job_id = p.job.id;
             state_.last_active_job_status = p.job.status;
@@ -1376,10 +1370,8 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 state_.previewing_job_id = p.job.id;
                 state_.previewing_work_title = p.job.work_title;
                 state_.previewing_filename = p.preview_filename;
+                state_.stage_active_bubble();
                 state_.active_dom.reset();
-                state_.active_raw_png.clear();
-                state_.active_clean_png.clear();
-                state_.active_comp_png.clear();
                 state_.selected_page_id = 0;
                 state_.selected_node_idx = -1;
                 state_.node_draft.clear();
@@ -1389,7 +1381,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 state_.clear_preview();
             }
             close_modal();
-            push_toast_(tr_cstr(lang, "翻译任务已启动", "Translation Job Started"), p.job.work_title + " · " + p.job.chapter_title, ToastLevel::Info);
+            push_toast_(tr_cstr(lang, "任务已启动", "Job started"), p.job.work_title + " · " + p.job.chapter_title, ToastLevel::Info);
             fx_.trigger(SakugaBurstKind::SlashSwitch, vp_center, state_.viewport, palette_, "開始!");
             update_window_progress_();
         },
@@ -1398,19 +1390,10 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 push_toast_(tr_cstr(lang, "取消任务失败", "Cancel Job Failed"), ev.error, ToastLevel::Error);
                 return;
             }
-            if (!state_.previewing_job_id.empty() &&
-                (p.job.id.empty() || state_.previewing_job_id == p.job.id)) {
-                state_.clear_preview();
-                if (state_.selected_work_id > 0) {
-                    bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
-                } else if (!state_.works.empty()) {
-                    select_work_(state_.works[0].id, true);
-                } else {
-                    canvas_.clear_images(ctx_);
-                }
-            }
-            push_toast_(tr_cstr(lang, "任务已取消", "Job Canceled"), p.job.id, ToastLevel::Warn);
-            bridge_.refresh_bootstrap();
+            const bool running = p.job.status == "running" || p.job.status == "queued";
+            push_toast_(running ? tr_cstr(lang, "已请求取消", "Cancellation requested")
+                                : tr_cstr(lang, "任务已结束", "Job already finished"), p.job.id, ToastLevel::Info);
+            bridge_.fetch_jobs();
         },
         [&](JobsUpdatedPayload& p) {
             if (!ev.ok) {
@@ -1477,7 +1460,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                             const std::string detail = (lang == UiLang::Zh)
                                 ? (j.work_title + "（共 " + std::to_string(j.completed_units) + " 页）")
                                 : (j.work_title + " (" + std::to_string(j.completed_units) + " pages)");
-                            push_toast_(tr_cstr(lang, "翻译任务已完成", "Translation Complete"), detail, ToastLevel::Success, 5.5f);
+                            push_toast_(tr_cstr(lang, "任务已完成", "Job completed"), detail, ToastLevel::Success, 5.5f);
                             fx_.trigger(SakugaBurstKind::JobComplete, vp_center, state_.viewport, palette_, "完了!");
                             if (window_) etch::flash_window(window_, etch::WindowFlashKind::Brief);
                             if (j.work_id > 0) {
@@ -1489,14 +1472,13 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                                 bridge_.fetch_pages(j.work_id, false);
                             }
                             if (!j.page_ids.empty()) {
-                                state_.selected_page_id = j.page_ids[0];
                                 state_.last_auto_loaded_page_id = j.page_ids[0];
                                 state_.view_mode = StageViewMode::Split;
-                                bridge_.fetch_page_full(j.page_ids[0]);
+                                select_page_(j.page_ids[0], true);
                             }
                         } else if (j.status == "failed" || j.status == "canceled") {
                             if (j.status == "failed") {
-                                push_toast_(tr_cstr(lang, "翻译任务失败", "Job Failed"), j.error.empty() ? j.message : j.error, ToastLevel::Error, 6.0f);
+                                push_toast_(tr_cstr(lang, "任务失败", "Job failed"), j.error.empty() ? j.message : j.error, ToastLevel::Error, 6.0f);
                                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                             }
                             if (!state_.previewing_job_id.empty() && state_.previewing_job_id == j.id) {
@@ -1525,16 +1507,33 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
         },
         [&](PageRerenderedPayload& p) {
-            state_.busy_rerender = false;
+            state_.stage_active_bubble();
+            for (auto it = state_.bubble_drafts.begin(); it != state_.bubble_drafts.end();) {
+                if (it->first.page == p.page_id && ev.request_id && it->second.submitted == ev.request_id) {
+                    it->second.finish(ev.ok);
+                    if (!it->second.dirty) { it = state_.bubble_drafts.erase(it); continue; }
+                }
+                ++it;
+            }
+            if (auto write = state_.page_writes.find(p.page_id); write != state_.page_writes.end()) {
+                if (write->second != ev.request_id) return;
+                state_.page_writes.erase(write);
+            } else if (!state_.demo_mode) {
+                return;
+            }
             if (!ev.ok) {
-                push_toast_(p.review_only
+                const bool conflict = ev.error_code == "page_conflict";
+                push_toast_(conflict ? tr_cstr(lang, "本页已有其他修改", "Page changed elsewhere") : p.review_only
                                 ? tr_cstr(lang, "标记已审失败", "Mark Reviewed Failed")
                                 : tr_cstr(lang, "Z1 重渲失败", "Z1 Re-Render Failed"),
-                            ev.error, ToastLevel::Error);
+                            state_.unsaved_bubbles(p.page_id) ? ev.error + tr_cstr(lang, " · 草稿已保留，可重新提交", " · Draft retained; retry the save") : ev.error,
+                            ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 if (!state_.demo_mode) {
-                    if (p.page_id > 0) {
-                        bridge_.fetch_page_full(p.page_id);
+                    if (conflict) {
+                        reload_conflicted_page_(p.page_id);
+                    } else if (p.page_id > 0 && p.page_id == state_.selected_page_id) {
+                        state_.page_detail_request = bridge_.fetch_page_details(p.page_id);
                     }
                     if (state_.selected_work_id > 0) {
                         bridge_.fetch_pages(state_.selected_work_id, state_.pages_review_only);
@@ -1551,26 +1550,17 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
             state_.sync_page_summary_into_catalog(p.dom_model.summary);
 
-            const bool is_active_page = (state_.selected_page_id == 0 || p.page_id <= 0 || p.page_id == state_.selected_page_id);
+            const bool is_active_page = (p.page_id > 0 && p.page_id == state_.selected_page_id);
             const std::string filename = p.dom_model.summary.filename;
             const double render_ms = p.dom_model.metrics.render_ms;
-            const int unmasked_linf = p.dom_model.metrics.unmasked_linf;
 
             if (is_active_page) {
-                state_.active_dom = std::move(p.dom_model);
+                replace_editor_page_(std::move(p.dom_model));
                 if (!p.composite_png.empty()) {
-                    state_.active_comp_png = std::move(p.composite_png);
-                    canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
-                    inlay_panels_.request_thumb_memory("page:" + std::to_string(p.page_id), state_.active_comp_png, true);
+                    canvas_.set_composite_image(ctx_, p.composite_png);
+                    load_view_images_();
+                    inlay_panels_.request_thumb_memory("page:" + std::to_string(p.page_id), p.composite_png, true);
                 }
-                if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
-                    state_.selected_node_idx = state_.active_dom->nodes.empty()
-                        ? -1
-                        : static_cast<int>(state_.active_dom->nodes.size()) - 1;
-                }
-                state_.node_draft.dirty = false;
-                state_.node_draft.synced_page_id = -1;
-                sync_node_draft_if_needed_();
                 inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
             }
 
@@ -1587,19 +1577,21 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                 fx_.trigger(SakugaBurstKind::CommitImpact, vp_center, state_.viewport, palette_, "ドン!");
                 char ms_buf[80] = {};
                 if (lang == UiLang::Zh) {
-                    std::snprintf(ms_buf, sizeof(ms_buf), "Z1 排版耗时 %.1f ms · L_inf == %d",
-                                  render_ms, unmasked_linf);
+                    std::snprintf(ms_buf, sizeof(ms_buf), "Z1 排版耗时 %.1f ms", render_ms);
                 } else {
-                    std::snprintf(ms_buf, sizeof(ms_buf), "Z1 rendered in %.1f ms · L_inf == %d",
-                                  render_ms, unmasked_linf);
+                    std::snprintf(ms_buf, sizeof(ms_buf), "Z1 rendered in %.1f ms", render_ms);
                 }
                 push_toast_(tr_cstr(lang, "Z1 排版已提交", "Z1 Typeset Committed"), ms_buf, ToastLevel::Success);
             }
         },
         [&](PageRetranslatedPayload& p) {
-            state_.busy_retranslate = false;
+            if (!state_.demo_mode && ev.request_id != state_.retranslate_request) return;
+            state_.retranslate_request = 0;
             if (!ev.ok) {
-                push_toast_(tr_cstr(lang, "整页重译失败", "Retranslate Failed"), ev.error, ToastLevel::Error);
+                const bool conflict = ev.error_code == "page_conflict";
+                if (conflict) reload_conflicted_page_(p.page_id);
+                push_toast_(conflict ? tr_cstr(lang, "本页已有其他修改", "Page changed elsewhere") :
+                            tr_cstr(lang, "整页重译失败", "Retranslate Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 return;
             }
@@ -1611,21 +1603,14 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
             state_.sync_page_summary_into_catalog(p.dom_model.summary);
 
-            const bool is_active_page = (state_.selected_page_id == 0 || p.page_id <= 0 || p.page_id == state_.selected_page_id);
+            const bool is_active_page = (p.page_id > 0 && p.page_id == state_.selected_page_id);
             const std::string filename = p.dom_model.summary.filename;
             if (is_active_page) {
-                state_.active_dom = std::move(p.dom_model);
+                replace_editor_page_(std::move(p.dom_model));
                 if (!p.composite_png.empty()) {
-                    state_.active_comp_png = std::move(p.composite_png);
-                    canvas_.set_page_images(ctx_, state_.active_raw_png, state_.active_comp_png, state_.active_clean_png);
+                    canvas_.set_composite_image(ctx_, p.composite_png);
+                    load_view_images_();
                 }
-                if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
-                    state_.selected_node_idx = state_.active_dom->nodes.empty()
-                        ? -1
-                        : static_cast<int>(state_.active_dom->nodes.size()) - 1;
-                }
-                state_.node_draft.synced_page_id = -1;
-                sync_node_draft_if_needed_();
                 canvas_.trigger_scan_sweep();
                 inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, lang);
             }
@@ -1633,31 +1618,37 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             push_toast_(tr_cstr(lang, "当前页已重新翻译", "Page Retranslated"), filename, ToastLevel::Success);
         },
         [&](BoxTranslatedPayload& p) {
-            state_.busy_translate_box = false;
-            const int target_idx = state_.pending_box_node_idx;
-            state_.pending_box_node_idx = -1;
+            const auto it = state_.ocr_targets.find(ev.request_id);
+            if (it == state_.ocr_targets.end()) return;
+            const auto target = it->second;
+            state_.ocr_targets.erase(it);
+            state_.busy_translate_box = !state_.ocr_targets.empty();
+            if (!state_.active_dom || p.page_id != state_.active_dom->summary.id || target.page != p.page_id || target.library != state_.draft_library()) return;
+            for (const auto& [request, key] : state_.ocr_targets)
+                if (key == target && request > ev.request_id) return;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "视觉识字失败", "Vision Box OCR Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 return;
             }
-            if (state_.active_dom && target_idx >= 0 && static_cast<size_t>(target_idx) < state_.active_dom->nodes.size()) {
-                TextNodeView updated = state_.active_dom->nodes[static_cast<size_t>(target_idx)];
+            for (size_t idx = 0; idx < state_.active_dom->nodes.size(); ++idx) {
+                if (state_.active_dom->bubble_key(idx) != target.node || state_.active_dom->nodes[idx].bbox != p.bbox) continue;
+                state_.stage_active_bubble();
+                TextNodeView updated = state_.active_dom->nodes[idx];
                 updated.source_text = p.result.source_text;
                 updated.ocr_text = p.result.source_text;
                 updated.target_text = p.result.target_text;
                 updated.target_segments = p.result.target_segments;
-                state_.active_dom->apply_node_edit(static_cast<size_t>(target_idx), updated);
-                state_.selected_node_idx = target_idx;
-                state_.node_draft.synced_page_id = -1;
-                sync_node_draft_if_needed_();
+                state_.active_dom->apply_node_edit(idx, updated);
+                sync_node_draft_if_needed_(true);
                 push_toast_(tr_cstr(lang, "视觉识字完成", "Vision OCR Complete"),
                             updated.target_text.empty() ? tr_cstr(lang, "未检测到有效文本", "No text detected") : updated.target_text,
                             ToastLevel::Success);
                 fx_.trigger(SakugaBurstKind::SlashSwitch, vp_center, state_.viewport, palette_, "読取!");
                 if (p.result.is_text && !updated.target_text.empty()) {
-                    commit_node_edit_(false, false);
+                    submit_page_write_();
                 }
+                break;
             }
         },
         [&](PageDeletedPayload& p) {
@@ -1742,59 +1733,89 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
         },
         [&](SourcesUpdatedPayload& p) {
+            auto& sd = state_.source_draft;
+            const bool submitted = sd.save_request && ev.request_id == sd.save_request;
+            if (submitted) sd.save_request = 0;
             if (!ev.ok) {
-                push_toast_(tr_cstr(lang, "更新在线源失败", "Source Update Failed"), ev.error, ToastLevel::Error);
+                sd.error = ev.error;
+                push_toast_(tr_cstr(lang, "更新在线源失败", "Source update failed"), ev.error, ToastLevel::Error);
                 return;
             }
-            state_.sources = std::move(p.sources);
-            state_.builtin_sources = std::move(p.builtin_sources);
-            push_toast_(tr_cstr(lang, "在线源已更新", "Sources Updated"), p.label, ToastLevel::Success);
+            if (p.created) {
+                const auto& source = *p.created;
+                std::erase_if(state_.sources, [&](const ComicSource& old) { return old.id == source.id; });
+                state_.sources.insert(state_.sources.begin(), source);
+                if (submitted && sd.path.empty() && sd.show_bookmark && source.base_url == sd.link) {
+                    sd.bookmark_name[0] = 0;
+                    std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
+                    SourceView view;
+                    view.label = source.name;
+                    view.source_id = source.id;
+                    view.profile = source.default_profile.empty() ? "auto" : source.default_profile;
+                    view.request = JsonValue::object();
+                    open_source_view_(std::move(view));
+                }
+            } else if (p.deleted_id > 0) {
+                std::erase_if(state_.sources, [&](const ComicSource& old) { return old.id == p.deleted_id; });
+            }
         },
         [&](SourceProbedPayload& p) {
-            state_.source_draft.probing = false;
+            auto& sd = state_.source_draft;
+            if (!sd.probe_request || ev.request_id != sd.probe_request || sd.path.empty()) return;
+            sd.probe_request = 0;
             if (!ev.ok) {
-                push_toast_(tr_cstr(lang, "图源探测失败", "Source Probe Failed"), ev.error, ToastLevel::Error);
-                fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
+                sd.error = ev.error;
                 return;
             }
-            state_.source_draft.result = std::move(p.browse_result);
-            push_toast_(tr_cstr(lang, "图源探测成功", "Source Probed"),
-                        state_.source_draft.result.title.empty()
-                            ? std::string(source_browse_kind_label(state_.source_draft.result.kind))
-                            : state_.source_draft.result.title,
-                        ToastLevel::Success);
+            auto& view = sd.path.back();
+            view.result = std::move(p.browse_result);
+            if (!view.result.title.empty()) view.label = view.result.title;
+            sync_source_titles_();
+        },
+        [&](SourcePreviewPayload& p) {
+            for (auto& view : state_.source_draft.path) {
+                if (!view.preview_request || view.preview_request != ev.request_id) continue;
+                view.preview_request = 0;
+                if (!ev.ok) {
+                    view.preview_error = ev.error;
+                    return;
+                }
+                const std::string key = "source-preview:" + std::to_string(ev.request_id);
+                if (inlay_panels_.request_thumb_memory(key, p.png, true)) {
+                    view.preview_key = key;
+                } else {
+                    view.preview_error = tr_cstr(lang, "无法显示这张预览图", "Could not display the preview image");
+                }
+                return;
+            }
         },
         [&](FileExportedPayload& p) {
-            state_.busy_export = false;
+            if (state_.exports_in_flight) --state_.exports_in_flight;
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "文件导出失败", "Export Failed"), ev.error, ToastLevel::Error);
                 fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
                 return;
             }
-            char sz_buf[64] = {};
-            std::snprintf(sz_buf, sizeof(sz_buf), "%.1f KB -> %s",
-                          static_cast<double>(p.bytes_written) / 1024.0,
-                          fs_path_to_utf8(utf8_to_fs_path(p.saved_path).filename()).c_str());
-            push_toast_(p.label + tr_cstr(lang, " 已导出", " Exported"), sz_buf, ToastLevel::Success, 5.0f);
-            fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "ピカッ!");
+            std::string detail = fs_path_to_utf8(utf8_to_fs_path(p.saved_path).filename());
+            if (p.exported_pages >= 0) detail += " · " + std::to_string(p.exported_pages) + tr_cstr(lang, " 页已导出", " pages exported");
+            if (p.archive_entries >= 0 && p.archive_entries != p.exported_pages)
+                detail += " · " + std::to_string(p.archive_entries) + tr_cstr(lang, " 张图片", " images");
+            if (p.skipped_pages > 0) detail += " · " + std::to_string(p.skipped_pages) + tr_cstr(lang, " 页尚未完成，已跳过", " incomplete pages skipped");
+            push_toast_(p.label + tr_cstr(lang, " 已导出", " exported"), detail,
+                        p.skipped_pages > 0 ? ToastLevel::Warn : ToastLevel::Success, 6.0f);
+            if (p.skipped_pages <= 0) fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "OK");
         },
         [&](BatchExportedPayload& p) {
-            state_.busy_export = false;
-            if (!ev.ok) {
-                push_toast_(tr_cstr(lang, "批量导出失败", "Batch Export Failed"), ev.error, ToastLevel::Error);
-                fx_.trigger(SakugaBurstKind::ErrorShake, vp_center, state_.viewport, palette_);
-                return;
-            }
-            char detail[128] = {};
-            if (lang == UiLang::Zh) {
-                std::snprintf(detail, sizeof(detail), "已导出 %d 页 PNG（跳过 %d 页，共 %.1f MB）",
-                              p.exported_count, p.skipped_count, static_cast<double>(p.total_bytes) / (1024.0 * 1024.0));
-            } else {
-                std::snprintf(detail, sizeof(detail), "Exported %d PNGs (%d skipped, %.1f MB)",
-                              p.exported_count, p.skipped_count, static_cast<double>(p.total_bytes) / (1024.0 * 1024.0));
-            }
-            push_toast_(tr_cstr(lang, "批量导出完成", "Batch Export Complete"), detail, ToastLevel::Success, 5.5f);
-            fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "完了!");
+            if (state_.exports_in_flight) --state_.exports_in_flight;
+            std::string detail = std::to_string(p.exported_count) + tr_cstr(lang, " 页已保存", " pages saved");
+            if (p.skipped_count) detail += " · " + std::to_string(p.skipped_count) + tr_cstr(lang, " 页尚未完成", " incomplete");
+            if (p.failed_count) detail += " · " + std::to_string(p.failed_count) + tr_cstr(lang, " 页失败", " failed");
+            if (!ev.error.empty()) detail += " · " + ev.error;
+            const bool partial = p.exported_count > 0 && (!ev.ok || p.skipped_count);
+            const char* title = partial ? tr_cstr(lang, "部分页面已导出", "Partial PNG export") :
+                ev.ok ? tr_cstr(lang, "批量导出完成", "PNG export complete") : tr_cstr(lang, "未导出 PNG", "No PNGs exported");
+            push_toast_(title, detail, partial ? ToastLevel::Warn : ev.ok ? ToastLevel::Success : ToastLevel::Error, 7.0f);
+            if (ev.ok && !partial) fx_.trigger(SakugaBurstKind::ExportFlash, vp_center, state_.viewport, palette_, "OK");
         },
         [&](SetupStatusLoadedPayload& p) {
             if (!ev.ok) {
@@ -1811,9 +1832,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             state_.setup_status = std::move(p.status);
             state_.setup_loaded = true;
             state_.setup_was_installing = state_.setup_status.installing;
-            if (p.from_install_start) {
-                state_.setup_status.installing = true;
-                state_.setup_was_installing = true;
+            if (p.from_install_start && state_.setup_status.installing) {
                 state_.setup_poll_accum_s = 0.0f;
                 push_toast_(tr_cstr(lang, "正在初始化运行环境与模型", "Initializing Engine & Models"),
                             state_.setup_status.message.empty()
@@ -1827,7 +1846,7 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
                                 ? tr_cstr(lang, "已中止当前初始化任务", "Setup initialization canceled")
                                 : state_.setup_status.message,
                             ToastLevel::Info, 4.0f);
-            } else if (prev_installing && !state_.setup_status.installing) {
+            } else if ((prev_installing || p.from_install_start) && !state_.setup_status.installing) {
                 if (state_.setup_status.ready) {
                     push_toast_(tr_cstr(lang, "环境与模型初始化完成", "Setup Complete"),
                                 tr_cstr(lang, "视觉引擎与模型已全部就绪", "Visual runtime and models are ready"),
@@ -1877,8 +1896,15 @@ void StudioApp::poll_file_dialogs_() {
     if (!res.ready) return;
 
     const PendingDialogKind kind = static_cast<PendingDialogKind>(res.request_tag);
+    if (kind != state_.pending_dialog) return;
+    const int64_t export_id = state_.pending_export_id;
     state_.pending_dialog = PendingDialogKind::None;
-    if (res.cancelled || res.error || res.paths.empty()) return;
+    state_.pending_export_id = 0;
+    if (res.error) {
+        push_toast_(tr_cstr(state_.ui_lang, "文件选择器出错", "File dialog failed"), {}, ToastLevel::Error);
+        return;
+    }
+    if (res.cancelled || res.paths.empty()) return;
 
     switch (kind) {
         case PendingDialogKind::ImportFiles: {
@@ -1900,8 +1926,8 @@ void StudioApp::poll_file_dialogs_() {
             std::vector<std::string> found = collect_images_from_folder(dir_p, 2);
             if (found.empty()) {
                 push_toast_(tr_cstr(state_.ui_lang, "文件夹无可用图片", "No Images Found"),
-                            tr_cstr(state_.ui_lang, "所选文件夹中未找到 PNG / JPG / WebP / BMP 图片",
-                                    "Selected folder contains no PNG / JPG / WebP / BMP images"),
+                            tr_cstr(state_.ui_lang, "所选文件夹中未找到支持的图片",
+                                    "No supported images found in the selected folder"),
                             ToastLevel::Warn);
                 break;
             }
@@ -1924,51 +1950,21 @@ void StudioApp::poll_file_dialogs_() {
             }
             break;
         }
-        case PendingDialogKind::SavePsd: {
-            const std::string path(res.paths[0].chars, res.paths[0].length);
-            if (state_.demo_mode) {
-                push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "导入真实漫画后可导出原生分层 PSD", "Import a real manga page to export binary PSD layers"),
-                            ToastLevel::Info);
-            } else if (state_.selected_page_id > 0) {
-                state_.busy_export = true;
-                bridge_.export_file("/api/v1/pages/" + std::to_string(state_.selected_page_id) + "/export/psd", path, "PSD");
-            }
-            break;
-        }
-        case PendingDialogKind::SaveCbz: {
-            const std::string path(res.paths[0].chars, res.paths[0].length);
-            if (state_.demo_mode) {
-                push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "导入真实漫画后可导出整部作品 CBZ", "Import a real work to export a CBZ archive"),
-                            ToastLevel::Info);
-            } else if (state_.selected_work_id > 0) {
-                state_.busy_export = true;
-                bridge_.export_file("/api/v1/works/" + std::to_string(state_.selected_work_id) + "/export/cbz?skip_incomplete=1", path, "CBZ");
-            }
-            break;
-        }
-        case PendingDialogKind::SaveCompositePng: {
-            const std::string path(res.paths[0].chars, res.paths[0].length);
-            if (state_.demo_mode) {
-                push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "导入真实漫画后可保存合成 PNG", "Import a real manga page to save composite PNG"),
-                            ToastLevel::Info);
-            } else if (state_.selected_page_id > 0) {
-                state_.busy_export = true;
-                bridge_.export_file("/api/v1/pages/" + std::to_string(state_.selected_page_id) + "/composite?download=1", path, "PNG");
-            }
-            break;
-        }
+        case PendingDialogKind::SavePsd:
+        case PendingDialogKind::SaveCompositePng:
+        case PendingDialogKind::SaveCbz:
         case PendingDialogKind::BatchExportFolder: {
-            const std::string dir_utf8(res.paths[0].chars, res.paths[0].length);
-            if (state_.demo_mode) {
-                push_toast_(tr_cstr(state_.ui_lang, "演示模式", "Demo Mode"),
-                            tr_cstr(state_.ui_lang, "导入真实漫画后可批量导出整部作品 PNG", "Import a real work to batch export PNGs"),
-                            ToastLevel::Info);
-            } else if (state_.selected_work_id > 0) {
-                state_.busy_export = true;
-                bridge_.batch_export_work_pngs(state_.selected_work_id, state_.pages, dir_utf8);
+            if (export_id <= 0) break;
+            const std::string path(res.paths[0].chars, res.paths[0].length);
+            ++state_.exports_in_flight;
+            if (kind == PendingDialogKind::BatchExportFolder) {
+                bridge_.batch_export_work_pngs(export_id, path);
+            } else if (kind == PendingDialogKind::SaveCbz) {
+                bridge_.export_file("/api/v1/works/" + std::to_string(export_id) + "/export/cbz?skip_incomplete=1", path, "CBZ");
+            } else {
+                const bool psd = kind == PendingDialogKind::SavePsd;
+                bridge_.export_file("/api/v1/pages/" + std::to_string(export_id) +
+                                    (psd ? "/export/psd" : "/composite?download=1"), path, psd ? "PSD" : "PNG");
             }
             break;
         }
@@ -2002,8 +1998,8 @@ void StudioApp::poll_dropped_files_() {
     }
     if (accepted.empty()) {
         push_toast_(tr_cstr(state_.ui_lang, "不支持的文件格式", "Unsupported Drop"),
-                    tr_cstr(state_.ui_lang, "请拖入图片文件夹或 PNG、JPG、WebP、CBZ、ZIP 文件",
-                            "Drop an image folder or PNG, JPG, WebP, CBZ, ZIP files"),
+                    tr_cstr(state_.ui_lang, "请拖入图片、图片文件夹或 CBZ / ZIP 漫画包",
+                            "Drop images, an image folder, or a CBZ / ZIP archive"),
                     ToastLevel::Warn);
         return;
     }
@@ -2079,19 +2075,98 @@ void StudioApp::tick_toasts_(float dt) noexcept {
     }
 }
 
-void StudioApp::sync_node_draft_if_needed_() noexcept {
-    if (!state_.active_dom || state_.selected_node_idx < 0 ||
-        static_cast<size_t>(state_.selected_node_idx) >= state_.active_dom->nodes.size()) {
+void StudioState::stage_active_bubble() {
+    if (!node_draft.dirty || node_draft.synced_page_id <= 0 || node_draft.synced_node_key.empty()) return;
+    const DraftKey key{node_draft.synced_library, node_draft.synced_page_id, node_draft.synced_node_key};
+    auto [it, inserted] = bubble_drafts.try_emplace(key);
+    auto& slot = it->second;
+    if (node_draft.record_changes(slot.edits)) {
+        slot.work_id = node_draft.synced_work_id;
+        slot.dirty = true;
+        slot.edits.apply_to(node_draft.baseline);
+    } else if (inserted) {
+        bubble_drafts.erase(it);
+    }
+    node_draft.dirty = false;
+}
+
+void StudioState::supersede_submitted_edits() {
+    for (auto it = bubble_drafts.begin(); it != bubble_drafts.end();) {
+        auto& [key, slot] = *it;
+        if (key.library == draft_library() && key.page == selected_page_id && slot.submitted) {
+            slot.finish(true);
+            if (!slot.dirty) { it = bubble_drafts.erase(it); continue; }
+        }
+        ++it;
+    }
+}
+
+size_t StudioState::unsaved_bubbles(int64_t page_id) const {
+    const bool active = node_draft.dirty && node_draft.synced_library == draft_library() && node_draft.synced_page_id == page_id;
+    size_t count = active ? 1 : 0;
+    if (bubble_drafts.empty()) return count;
+    for (auto it = bubble_drafts.lower_bound({std::string(draft_library()), page_id, {}}); it != bubble_drafts.end(); ++it) {
+        const auto& key = it->first;
+        if (key.page != page_id || key.library != draft_library()) break;
+        if (it->second.dirty && !(active && key.node == node_draft.synced_node_key)) ++count;
+    }
+    return count;
+}
+
+void StudioApp::sync_node_draft_if_needed_(bool force) {
+    const auto* node = current_node_();
+    if (!node) {
         if (state_.node_draft.synced_node_idx != -1) {
+            state_.stage_active_bubble();
             state_.node_draft.clear();
         }
         return;
     }
-    const int64_t pid = state_.active_dom->summary.id;
-    if (state_.node_draft.synced_page_id != pid || state_.node_draft.synced_node_idx != state_.selected_node_idx) {
-        state_.node_draft.sync_from(pid, state_.selected_node_idx,
-                                    state_.active_dom->nodes[static_cast<size_t>(state_.selected_node_idx)]);
+    const auto page_id = state_.active_dom->summary.id;
+    const int idx = state_.selected_node_idx;
+    auto& form = state_.node_draft;
+    if (!force && form.synced_library == state_.draft_library() && form.synced_page_id == page_id && form.synced_node_idx == idx && form.baseline.id == node->id) return;
+    state_.stage_active_bubble();
+    const auto key = state_.draft_key(static_cast<size_t>(idx));
+    TextNodeView shown = *node;
+    if (auto it = state_.bubble_drafts.find(key); it != state_.bubble_drafts.end()) it->second.apply_to(shown);
+    form.sync_from(page_id, idx, shown);
+    form.synced_node_key = key.node;
+    form.synced_library = key.library;
+    form.synced_work_id = state_.active_dom->summary.work_id;
+}
+
+void StudioApp::replace_editor_page_(PageDomModel page) {
+    state_.stage_active_bubble();
+    const bool same_page = state_.active_dom && state_.active_dom->summary.id == page.summary.id;
+    const auto key = same_page ? state_.node_draft.synced_node_key : std::string{};
+    const bool deselected = same_page && state_.selected_node_idx < 0;
+    state_.active_dom = std::move(page);
+    state_.selected_node_idx = deselected || state_.active_dom->nodes.empty() ? -1 : 0;
+    if (!key.empty()) {
+        for (size_t i = 0; i < state_.active_dom->nodes.size(); ++i) {
+            if (state_.active_dom->bubble_key(i) == key) { state_.selected_node_idx = static_cast<int>(i); break; }
+        }
     }
+    sync_node_draft_if_needed_(true);
+}
+
+void StudioApp::reload_conflicted_page_(int64_t page_id) {
+    if (page_id <= 0 || page_id != state_.selected_page_id) return;
+    state_.undo_stack.clear();
+    canvas_.clear_images(ctx_);
+    load_view_images_();
+    state_.page_detail_request = bridge_.fetch_page_details(page_id);
+}
+
+uint32_t StudioApp::submit_page_write_(bool review_only, bool mark_reviewed) {
+    auto& page = *state_.active_dom;
+    const auto id = page.summary.id;
+    const auto previous = state_.page_writes.find(id);
+    const auto request = bridge_.save_page(page, review_only, mark_reviewed,
+        previous == state_.page_writes.end() ? 0 : previous->second);
+    state_.page_writes[id] = request;
+    return request;
 }
 
 const Work* StudioApp::current_work_() const noexcept {
@@ -2124,6 +2199,10 @@ const TextNodeView* StudioApp::current_node_() const noexcept {
 
 void StudioApp::select_work_(int64_t work_id, bool auto_load_first_page) {
     state_.clear_preview();
+    if (!state_.demo_mode && work_id != state_.selected_work_id) {
+        state_.pages.clear();
+        state_.personas = {};
+    }
     state_.selected_work_id = work_id;
     if (state_.demo_mode) {
         for (auto& p : state_.pages) p.work_id = work_id;
@@ -2132,15 +2211,17 @@ void StudioApp::select_work_(int64_t work_id, bool auto_load_first_page) {
     }
     if (auto_load_first_page) {
         state_.selected_page_id = 0;
+        clear_page_view_();
     }
     bridge_.fetch_pages(work_id, state_.pages_review_only);
 }
 
-void StudioApp::select_page_(int64_t page_id) {
+void StudioApp::select_page_(int64_t page_id, bool reload) {
     state_.clear_preview();
+    const bool changed = reload || state_.selected_page_id != page_id;
     state_.selected_page_id = page_id;
-    state_.undo_stack.clear();
     if (state_.demo_mode) {
+        state_.undo_stack.clear();
         if (state_.active_dom) {
             for (const auto& p : state_.pages) {
                 if (p.id == page_id) {
@@ -2153,7 +2234,44 @@ void StudioApp::select_page_(int64_t page_id) {
         }
         return;
     }
-    bridge_.fetch_page_full(page_id);
+    if (changed) clear_page_view_();
+    if (!changed && state_.page_image_error.empty() &&
+        (state_.active_dom || state_.page_detail_request)) return;
+    load_view_images_();
+    if (!state_.active_dom) state_.page_detail_request = bridge_.fetch_page_details(page_id);
+}
+
+void StudioApp::clear_page_view_() {
+    state_.stage_active_bubble();
+    state_.active_dom.reset();
+    state_.undo_stack.clear();
+    state_.selected_node_idx = -1;
+    state_.node_draft.clear();
+    state_.page_image_request = 0;
+    state_.page_detail_request = 0;
+    state_.page_image_error.clear();
+    canvas_.clear_images(ctx_);
+    inlay_panels_.sync_narrative_doc(current_work_(), nullptr, &state_.personas, state_.ui_lang);
+}
+
+void StudioApp::load_view_images_() {
+    if (state_.demo_mode || state_.selected_page_id <= 0) return;
+    std::vector<PageImageLayer> missing;
+    auto need = [&](PageImageLayer layer) {
+        if (!canvas_.has_layer(layer)) missing.push_back(layer);
+    };
+    switch (state_.view_mode) {
+        case StageViewMode::Final: need(PageImageLayer::Composite); break;
+        case StageViewMode::Raw: need(PageImageLayer::Raw); break;
+        case StageViewMode::CleanZ0: need(PageImageLayer::Clean); break;
+        case StageViewMode::Split:
+        case StageViewMode::OpticalDiff:
+            need(PageImageLayer::Raw);
+            need(PageImageLayer::Composite);
+            break;
+    }
+    state_.page_image_error.clear();
+    state_.page_image_request = missing.empty() ? 0 : bridge_.fetch_page_images(state_.selected_page_id, std::move(missing));
 }
 
 void StudioApp::step_page_(int delta) {
@@ -2172,13 +2290,8 @@ void StudioApp::step_page_(int delta) {
 }
 
 void StudioApp::select_node_(int node_idx) noexcept {
-    if (!state_.active_dom || node_idx < 0 || static_cast<size_t>(node_idx) >= state_.active_dom->nodes.size()) {
-        state_.selected_node_idx = -1;
-        state_.node_draft.clear();
-        return;
-    }
-    state_.selected_node_idx = node_idx;
-    state_.node_draft.synced_node_idx = -1;
+    state_.selected_node_idx = state_.active_dom && node_idx >= 0 &&
+        static_cast<size_t>(node_idx) < state_.active_dom->nodes.size() ? node_idx : -1;
     sync_node_draft_if_needed_();
 }
 
@@ -2193,8 +2306,9 @@ void StudioApp::undo_page_edit_() {
     if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
         state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : static_cast<int>(state_.active_dom->nodes.size()) - 1;
     }
-    state_.node_draft.synced_page_id = -1;
-    sync_node_draft_if_needed_();
+    state_.stage_active_bubble();
+    state_.supersede_submitted_edits();
+    sync_node_draft_if_needed_(true);
     state_.sync_page_summary_into_catalog(state_.active_dom->summary);
     inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
     if (state_.demo_mode) {
@@ -2204,9 +2318,7 @@ void StudioApp::undo_page_edit_() {
                     ToastLevel::Info, 2.2f);
         return;
     }
-    state_.busy_rerender = true;
-    bridge_.rerender_page(state_.active_dom->summary.id,
-                          state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+    submit_page_write_();
 }
 
 void StudioApp::redo_page_edit_() {
@@ -2215,8 +2327,9 @@ void StudioApp::redo_page_edit_() {
     if (state_.selected_node_idx >= static_cast<int>(state_.active_dom->nodes.size())) {
         state_.selected_node_idx = state_.active_dom->nodes.empty() ? -1 : static_cast<int>(state_.active_dom->nodes.size()) - 1;
     }
-    state_.node_draft.synced_page_id = -1;
-    sync_node_draft_if_needed_();
+    state_.stage_active_bubble();
+    state_.supersede_submitted_edits();
+    sync_node_draft_if_needed_(true);
     state_.sync_page_summary_into_catalog(state_.active_dom->summary);
     inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
     if (state_.demo_mode) {
@@ -2226,9 +2339,7 @@ void StudioApp::redo_page_edit_() {
                     ToastLevel::Info, 2.2f);
         return;
     }
-    state_.busy_rerender = true;
-    bridge_.rerender_page(state_.active_dom->summary.id,
-                          state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+    submit_page_write_();
 }
 
 void StudioApp::move_selected_node_order_(int delta) {
@@ -2274,44 +2385,39 @@ void StudioApp::move_selected_node_order_(int delta) {
     inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
 
     if (!state_.demo_mode) {
-        state_.busy_rerender = true;
-        bridge_.rerender_page(state_.active_dom->summary.id,
-                              state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+        submit_page_write_();
     }
 }
 
 void StudioApp::commit_node_edit_(bool mark_reviewed, bool push_undo) {
     if (!state_.active_dom) return;
 
-    const bool has_valid_node = (state_.selected_node_idx >= 0 &&
-                                 static_cast<size_t>(state_.selected_node_idx) < state_.active_dom->nodes.size());
-    if (!mark_reviewed && !has_valid_node) return;
+    auto& page = *state_.active_dom;
+    state_.stage_active_bubble();
+    const bool had_dirty_draft = state_.unsaved_bubbles(page.summary.id) != 0;
+    if (!mark_reviewed && !current_node_() && !had_dirty_draft) return;
+    if (push_undo && (!mark_reviewed || had_dirty_draft)) push_undo_snapshot_();
 
-    const bool had_dirty_draft = has_valid_node && state_.node_draft.dirty;
-    if (push_undo && (!mark_reviewed || had_dirty_draft)) {
-        push_undo_snapshot_();
-    }
-
-    std::string detail_text;
-    if (has_valid_node) {
-        const size_t idx = static_cast<size_t>(state_.selected_node_idx);
-        TextNodeView updated = state_.active_dom->nodes[idx];
-        if (!mark_reviewed || had_dirty_draft) {
-            state_.node_draft.apply_to(updated);
-            state_.active_dom->apply_node_edit(idx, updated);
+    std::vector<StudioState::DraftKey> applied;
+    if (!state_.bubble_drafts.empty()) {
+        for (size_t i = 0; i < page.nodes.size(); ++i) {
+            auto key = state_.draft_key(i);
+            const auto it = state_.bubble_drafts.find(key);
+            if (it == state_.bubble_drafts.end()) continue;
+            TextNodeView updated = page.nodes[i];
+            it->second.apply_to(updated);
+            if (page.apply_node_edit(i, updated)) applied.push_back(std::move(key));
         }
-        detail_text = updated.target_text.empty() ? updated.id : updated.target_text;
-    } else {
-        detail_text = state_.active_dom->summary.filename;
     }
-    state_.node_draft.dirty = false;
-
+    const auto detail_text = current_node_() ? current_node_()->target_text : page.summary.filename;
     if (mark_reviewed) {
         state_.mark_active_page_reviewed_optimistic();
     }
     inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
 
     if (state_.demo_mode) {
+        for (const auto& key : applied) state_.bubble_drafts.erase(key);
+        sync_node_draft_if_needed_(true);
         if (!mark_reviewed || had_dirty_draft) {
             canvas_.trigger_scan_sweep();
             canvas_.trigger_border_flash();
@@ -2325,25 +2431,21 @@ void StudioApp::commit_node_edit_(bool mark_reviewed, bool push_undo) {
         return;
     }
 
-    const int64_t page_id = (state_.active_dom->summary.id > 0)
-        ? state_.active_dom->summary.id
-        : state_.selected_page_id;
-    if (page_id <= 0) return;
-
-    state_.busy_rerender = true;
-    if (mark_reviewed && !had_dirty_draft) {
-        bridge_.mark_page_reviewed(page_id);
-    } else {
-        const JsonValue payload = state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, mark_reviewed);
-        bridge_.rerender_page(page_id, payload);
-    }
+    const auto request = submit_page_write_(mark_reviewed && applied.empty(), mark_reviewed);
+    for (const auto& key : applied) state_.bubble_drafts.at(key).sent(request);
+    sync_node_draft_if_needed_(true);
 }
 
 void StudioApp::delete_selected_node_() {
     if (!state_.active_dom || state_.selected_node_idx < 0) return;
     const size_t idx = static_cast<size_t>(state_.selected_node_idx);
     push_undo_snapshot_();
+    const auto key = state_.draft_key(idx);
     if (!state_.active_dom->delete_node(idx)) return;
+    state_.bubble_drafts.erase(key);
+    std::erase_if(state_.ocr_targets, [&](const auto& item) { return item.second == key; });
+    state_.busy_translate_box = !state_.ocr_targets.empty();
+    state_.node_draft.clear();
 
     if (state_.active_dom->nodes.empty()) {
         state_.selected_node_idx = -1;
@@ -2359,9 +2461,7 @@ void StudioApp::delete_selected_node_() {
         inlay_panels_.sync_narrative_doc(current_work_(), &(*state_.active_dom), &state_.personas, state_.ui_lang);
         return;
     }
-    state_.busy_rerender = true;
-    bridge_.rerender_page(state_.active_dom->summary.id,
-                          state_.active_dom->build_rerender_payload(state_.active_dom->target_lang, false));
+    submit_page_write_();
 }
 
 void StudioApp::vision_ocr_selected_node_() {
@@ -2377,8 +2477,9 @@ void StudioApp::vision_ocr_selected_node_() {
         return;
     }
     state_.busy_translate_box = true;
-    state_.pending_box_node_idx = state_.selected_node_idx;
-    bridge_.translate_box(state_.active_dom->summary.id, n->bbox, n->style.orientation, state_.active_dom->target_lang);
+    const auto page_id = state_.active_dom->summary.id;
+    const auto request = bridge_.translate_box(page_id, n->bbox, n->style.orientation, state_.active_dom->target_lang);
+    state_.ocr_targets.emplace(request, state_.draft_key(state_.selected_node_idx));
 }
 
 void StudioApp::retranslate_active_page_() {
@@ -2390,57 +2491,45 @@ void StudioApp::retranslate_active_page_() {
                     ToastLevel::Info);
         return;
     }
-    state_.busy_retranslate = true;
-    bridge_.retranslate_page(state_.active_dom->summary.id, state_.active_dom->target_lang);
+    const auto& page = *state_.active_dom;
+    state_.retranslate_request = bridge_.retranslate_page(page.summary.id, page.target_lang, page.revision);
 }
 
 void StudioApp::open_folder_import_dialog_() {
-    if (!ctx_) return;
-    state_.pending_dialog = PendingDialogKind::ImportFolder;
-    etch::open_folder_dialog(ctx_, window_, nullptr, static_cast<uint32_t>(PendingDialogKind::ImportFolder), false);
+    if (!ctx_ || state_.pending_dialog != PendingDialogKind::None) return;
+    if (etch::open_folder_dialog(ctx_, window_, nullptr, static_cast<uint32_t>(PendingDialogKind::ImportFolder), false))
+        state_.pending_dialog = PendingDialogKind::ImportFolder;
+    else push_toast_(tr_cstr(state_.ui_lang, "无法打开文件夹选择器", "Could not open folder picker"), {}, ToastLevel::Error);
 }
 
 void StudioApp::start_export_dialog_(PendingDialogKind kind) {
-    if (!ctx_) return;
-    if (kind == PendingDialogKind::SavePsd) {
-        if (!state_.active_dom) {
-            push_toast_(tr_cstr(state_.ui_lang, "未选择页面", "No Page Selected"),
-                        tr_cstr(state_.ui_lang, "请先选择漫画页面再导出 PSD", "Select a manga page before exporting PSD"),
-                        ToastLevel::Warn);
-            return;
-        }
-        static constexpr etch::FileDialogFilter kPsdFilter[] = {{"Adobe Photoshop", "psd"}};
+    if (!ctx_ || state_.pending_dialog != PendingDialogKind::None) return;
+    const auto lang = state_.ui_lang;
+    if (state_.demo_mode) {
+        push_toast_(tr_cstr(lang, "演示模式", "Demo mode"),
+                    tr_cstr(lang, "请在普通工作台打开书架中的作品后导出。", "Open a library work in live Studio to export it."), ToastLevel::Info);
+        return;
+    }
+    const bool work_export = kind == PendingDialogKind::SaveCbz || kind == PendingDialogKind::BatchExportFolder;
+    const int64_t id = work_export ? state_.selected_work_id : state_.selected_page_id;
+    if (id <= 0) {
+        push_toast_(work_export ? tr_cstr(lang, "请先选择作品", "Select a work to export") :
+                                  tr_cstr(lang, "请先选择页面", "Select a page to export"), {}, ToastLevel::Warn);
+        return;
+    }
+    static constexpr etch::FileDialogFilter psd[] = {{"Adobe Photoshop", "psd"}};
+    static constexpr etch::FileDialogFilter png[] = {{"PNG Image", "png"}};
+    static constexpr etch::FileDialogFilter cbz[] = {{"Comic Book Archive", "cbz"}};
+    const auto tag = static_cast<uint32_t>(kind);
+    const bool opened = kind == PendingDialogKind::BatchExportFolder
+        ? etch::open_folder_dialog(ctx_, window_, nullptr, tag, false)
+        : etch::open_save_file_dialog(ctx_, window_, kind == PendingDialogKind::SavePsd ? std::span(psd) :
+                                      kind == PendingDialogKind::SaveCbz ? std::span(cbz) : std::span(png), nullptr, tag);
+    if (opened) {
+        state_.pending_export_id = id;
         state_.pending_dialog = kind;
-        etch::open_save_file_dialog(ctx_, window_, kPsdFilter, nullptr, static_cast<uint32_t>(kind));
-    } else if (kind == PendingDialogKind::SaveCbz) {
-        if (state_.selected_work_id <= 0) {
-            push_toast_(tr_cstr(state_.ui_lang, "未选择作品", "No Work Selected"),
-                        tr_cstr(state_.ui_lang, "请先选择作品再导出 CBZ 归档", "Select a work before exporting CBZ archive"),
-                        ToastLevel::Warn);
-            return;
-        }
-        static constexpr etch::FileDialogFilter kCbzFilter[] = {{"Comic Book Archive", "cbz"}};
-        state_.pending_dialog = kind;
-        etch::open_save_file_dialog(ctx_, window_, kCbzFilter, nullptr, static_cast<uint32_t>(kind));
-    } else if (kind == PendingDialogKind::SaveCompositePng) {
-        if (!state_.active_dom) {
-            push_toast_(tr_cstr(state_.ui_lang, "未选择页面", "No Page Selected"),
-                        tr_cstr(state_.ui_lang, "请先选择漫画页面再导出 PNG", "Select a manga page before exporting PNG"),
-                        ToastLevel::Warn);
-            return;
-        }
-        static constexpr etch::FileDialogFilter kPngFilter[] = {{"PNG Image", "png"}};
-        state_.pending_dialog = kind;
-        etch::open_save_file_dialog(ctx_, window_, kPngFilter, nullptr, static_cast<uint32_t>(kind));
-    } else if (kind == PendingDialogKind::BatchExportFolder) {
-        if (state_.selected_work_id <= 0) {
-            push_toast_(tr_cstr(state_.ui_lang, "未选择作品", "No Work Selected"),
-                        tr_cstr(state_.ui_lang, "请先选择作品再批量导出 PNG", "Select a work before batch exporting PNGs"),
-                        ToastLevel::Warn);
-            return;
-        }
-        state_.pending_dialog = kind;
-        etch::open_folder_dialog(ctx_, window_, nullptr, static_cast<uint32_t>(kind), false);
+    } else {
+        push_toast_(tr_cstr(lang, "无法打开保存位置", "Could not open save dialog"), {}, ToastLevel::Error);
     }
 }
 
@@ -2477,10 +2566,8 @@ void StudioApp::trigger_setup_install_() {
     }
     refresh_local_token_if_needed_();
     const char* profile = kSetupProfiles[static_cast<size_t>(std::clamp(state_.setup_profile_idx, 0, static_cast<int>(kSetupProfiles.size()) - 1))];
-    const bool need_runtime = !state_.setup_status.runtime_ready;
-    const bool need_models = !state_.setup_status.models_ready;
     const char* mirror = state_.setup_use_cn_mirror ? "cn" : "official";
-    bridge_.start_setup_install(profile, need_runtime || !need_models, need_models || !need_runtime, mirror);
+    bridge_.start_setup_install(profile, true, true, mirror);
 }
 
 void StudioApp::trigger_setup_cancel_() {
@@ -2509,67 +2596,67 @@ void StudioApp::trigger_update_check_(bool open_about_modal) {
     bridge_.check_for_updates();
 }
 
-void StudioApp::trigger_source_probe_(const std::string& manga_id_override) {
+void StudioApp::open_source_view_(SourceView view) {
     auto& sd = state_.source_draft;
-    if (state_.demo_mode) {
-        sd.result = SourceBrowseResult{};
-        if (manga_id_override.empty()) {
-            sd.result.kind = SourceBrowseKind::Comics;
-            sd.result.title = tr_cstr(state_.ui_lang, "MangaDex 搜索（演示）", "MangaDex Search (Demo)");
-            sd.result.source_kind = "mangadex";
-            sd.result.comics = {
-                SourceComicEntry{.id = "demo_md_1", .title = "Prism Frontline (RAW)", .source_kind = "mangadex", .format_profile = "manga_rtl", .languages = {"ja"}},
-                SourceComicEntry{.id = "demo_md_2", .title = "Stardust Chronicle", .source_kind = "mangadex", .format_profile = "manga_rtl", .languages = {"ja"}},
-            };
-        } else {
-            sd.result.kind = SourceBrowseKind::Chapters;
-            sd.result.title = sd.selected_manga_title.empty() ? tr_cstr(state_.ui_lang, "已选漫画", "Selected Manga") : sd.selected_manga_title;
-            sd.result.source_kind = "mangadex";
-            sd.result.chapters = {
-                SourceChapterEntry{.id = "ch_demo_1", .title = "Ch.01 Awakening", .chapter_num = "1", .language = "ja", .page_count = 18, .source_kind = "mangadex"},
-                SourceChapterEntry{.id = "ch_demo_2", .title = "Ch.02 Halftone Barrier", .chapter_num = "2", .language = "ja", .page_count = 20, .source_kind = "mangadex"},
-            };
-        }
-        push_toast_(tr_cstr(state_.ui_lang, "图源探测完成（演示）", "Source Probed (Demo)"), sd.result.title, ToastLevel::Success);
-        return;
+    if (state_.demo_mode || !state_.daemon_online) return;
+    sd.error.clear();
+    sd.visible_pages = 8;
+    sd.show_bookmark = false;
+    std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
+    if (view.request.is_object()) {
+        if (view.source_id > 0) view.request.set("source_id", view.source_id);
+        view.request.set("data_saver", sd.data_saver);
+        if (sd.language[0]) view.request.set("language", sd.language);
+        sd.probe_request = bridge_.probe_source(view.request);
+    } else {
+        sd.probe_request = 0;
     }
-
-    JsonValue payload = JsonValue::object();
-    const char* kind = kSourceProbeKinds[static_cast<size_t>(std::clamp(sd.kind_idx, 0, static_cast<int>(kSourceProbeKinds.size()) - 1))];
-    payload.set("kind", kind);
-    if (sd.query[0] != '\0') payload.set("query", std::string(sd.query));
-    if (sd.url[0] != '\0') payload.set("url", std::string(sd.url));
-    if (!manga_id_override.empty()) payload.set("manga_id", manga_id_override);
-    if (sd.language[0] != '\0') payload.set("language", std::string(sd.language));
-    payload.set("data_saver", sd.data_saver);
-
-    sd.probing = true;
-    bridge_.probe_source(payload);
+    sd.path.push_back(std::move(view));
+    sync_source_titles_();
 }
 
-void StudioApp::start_source_chapter_translate_(const SourceChapterEntry& ch) {
-    if (state_.demo_mode) {
-        push_toast_(tr_cstr(state_.ui_lang, "在线源翻译（演示）", "Demo Source Job"),
-                    (state_.ui_lang == UiLang::Zh) ? ("连接 prismtd 后可拉取并翻译 " + ch.title) : ("Connect prismtd to download & translate " + ch.title),
-                    ToastLevel::Info);
+void StudioApp::sync_source_titles_() {
+    auto& sd = state_.source_draft;
+    if (sd.path.empty()) return;
+    const auto& view = sd.path.back();
+    const auto& result = view.result;
+    const auto& title = result.title.empty() ? view.label : result.title;
+    copy_str_to_buf(!result.work_title.empty() ? result.work_title : view.work_title.empty() ? title : view.work_title,
+                    sd.work_title, sizeof(sd.work_title));
+    copy_str_to_buf(!result.chapter_title.empty() ? result.chapter_title : view.chapter_title.empty() ? title : view.chapter_title,
+                    sd.chapter_title, sizeof(sd.chapter_title));
+}
+
+void StudioApp::start_source_import_(bool analyze_only) {
+    auto& sd = state_.source_draft;
+    if (sd.path.empty() || sd.job_request || sd.probe_request || state_.demo_mode || !state_.daemon_online) return;
+    if (!analyze_only && !state_.health.llm_configured) return;
+    const auto& view = sd.path.back();
+    const auto& result = view.result;
+    JsonValue payload = JsonValue::object();
+    if (!result.mangadex_chapter_id.empty()) {
+        payload.set("mangadex_chapter_id", result.mangadex_chapter_id);
+    } else if (result.kind == SourceBrowseKind::Archive && !result.archive_url.empty()) {
+        payload.set("archive_url", result.archive_url);
+    } else if (result.kind == SourceBrowseKind::Pages && !result.pages.empty()) {
+        auto pages = JsonValue::array();
+        for (const auto& page : result.pages) {
+            pages.push_back(serialize_source_page(page));
+        }
+        payload.set("pages", std::move(pages));
+    } else {
         return;
     }
-    JsonValue payload = JsonValue::object();
-    payload.set("source_kind", ch.source_kind.empty() ? std::string("mangadex") : ch.source_kind);
-    payload.set("work_title", state_.source_draft.selected_manga_title.empty() ? ch.title : state_.source_draft.selected_manga_title);
-    payload.set("chapter_title", ch.title.empty() ? ("Ch." + ch.chapter_num) : ch.title);
-    payload.set("format_profile", "auto");
-    payload.set("target_lang", state_.health.default_target_lang.empty() ? std::string("zh-CN") : state_.health.default_target_lang);
-    payload.set("data_saver", state_.source_draft.data_saver);
-    if (ch.source_kind == "mangadex" && !ch.id.empty()) {
-        payload.set("mangadex_chapter_id", ch.id);
-    }
-    if (!ch.archive_url.empty()) {
-        payload.set("archive_url", ch.archive_url);
-    } else if (!ch.url.empty()) {
-        payload.set("direct_input", ch.url);
-    }
-    bridge_.start_source_translate_job(payload);
+    if (view.source_id > 0) payload.set("source_id", view.source_id);
+    payload.set("work_title", std::string(sd.work_title));
+    payload.set("chapter_title", std::string(sd.chapter_title));
+    payload.set("source_kind", result.source_kind);
+    payload.set("format_profile", view.profile);
+    payload.set("data_saver", sd.data_saver);
+    payload.set("analyze_only", analyze_only);
+    payload.set("target_lang", state_.health.default_target_lang);
+    sd.error.clear();
+    sd.job_request = bridge_.start_source_translate_job(payload);
 }
 
 void StudioApp::push_toast_(std::string title, std::string detail, ToastLevel level, float life) {
@@ -2626,7 +2713,7 @@ void StudioApp::tick_and_render(float dt, etch::Vec2 viewport_size) {
     inlay_panels_.sync_narrative_doc(current_work_(), state_.active_dom ? &(*state_.active_dom) : nullptr, &state_.personas, state_.ui_lang);
     if (inlay_panels_.quality_surface() != nullptr || state_.right_tab == RightDockTab::Quality) {
         inlay_panels_.ensure_quality_surface();
-        inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, state_.health, state_.stats, state_.setup_status, state_.setup_loaded, palette_, state_.ui_lang);
+        inlay_panels_.sync_quality_state(state_.active_dom ? &(*state_.active_dom) : nullptr, palette_, state_.ui_lang, state_.page_detail_request != 0);
     }
 
     const etch::Vec2 shake = fx_.shake_offset();
@@ -3085,6 +3172,22 @@ void StudioApp::render_center_column_() {
     render_stage_toolbar_();
 
     auto render_stage_area = [&]() {
+        if (state_.selected_page_id > 0 && (state_.page_image_request || !state_.page_image_error.empty())) {
+            etch::begin_box({.id = etch::id("prismt_stage_loading"), .axis = etch::Axis::Col,
+                .width = etch::Sizing::grow(), .height = etch::Sizing::grow(), .gap = 8.0f,
+                .align_x = etch::AlignX::Center, .align_y = etch::AlignY::Center});
+            const auto* page = current_page_summary_();
+            if (page) etch::text(to_etch_str(page->filename), {.color = palette_.ink, .font_id = fonts_.bold});
+            if (state_.page_image_error.empty()) {
+                etch::text(tr(state_.ui_lang, "正在加载图层…", "Loading page layers…"), {.color = palette_.ink_muted});
+            } else {
+                etch::text(to_etch_str(state_.page_image_error), {.color = palette_.danger, .wrap = true});
+                if (comic_button(etch::id("prismt_retry_page_image"), tr(state_.ui_lang, "重试", "Retry"),
+                                 icons_.refresh, ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport)) load_view_images_();
+            }
+            etch::end_box();
+            return;
+        }
         if (canvas_.has_images() || state_.active_dom.has_value()) {
             const etch::Rect prev_b = etch::element_bounds(etch::id("prismt_manga_stage_canvas"));
             const float est_w = std::max(320.0f, state_.viewport.x - (state_.left_dock_open ? state_.left_dock_width : 0.0f) - (state_.right_dock_open ? state_.right_dock_width : 0.0f));
@@ -3102,7 +3205,7 @@ void StudioApp::render_center_column_() {
                 state_.last_canvas_size = {prev_b.w, prev_b.h};
             }
 
-            const bool busy = state_.busy_rerender || state_.busy_retranslate || state_.busy_translate_box ||
+            const bool busy = state_.writing_page() || state_.retranslate_request || state_.busy_translate_box ||
                               is_canvas_busy_for_active_job(state_);
             const MangaCanvasInteraction inter = canvas_.render({
                 .ctx = ctx_,
@@ -3135,7 +3238,7 @@ void StudioApp::render_center_column_() {
             if (inter.node_double_clicked && inter.selected_node_index >= 0) {
                 state_.right_dock_open = true;
                 state_.right_tab = RightDockTab::Bubble;
-                etch::request_focus(etch::id("prismt_bubble_target_input"));
+                etch::request_focus(state_.node_draft.input_id());
             }
             if (inter.node_bbox_committed && state_.active_dom && inter.edited_index < state_.active_dom->nodes.size()) {
                 push_undo_snapshot_();
@@ -3143,7 +3246,7 @@ void StudioApp::render_center_column_() {
                 updated.bbox = inter.new_bbox;
                 state_.active_dom->apply_node_edit(inter.edited_index, updated);
                 select_node_(static_cast<int>(inter.edited_index));
-                commit_node_edit_(false, false);
+                if (!state_.demo_mode) submit_page_write_();
             }
             if (inter.new_box_drawn && state_.active_dom) {
                 push_undo_snapshot_();
@@ -3304,8 +3407,8 @@ void StudioApp::render_status_bar_() {
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
 
     if (state_.active_dom) {
-        const bool exact_ok = (state_.active_dom->metrics.unmasked_linf == 0);
-        const etch::Color seal_col = exact_ok ? palette_.cyan : palette_.danger;
+        const auto& measurement = state_.active_dom->metrics.artwork;
+        const etch::Color seal_col = !measurement ? palette_.ink_muted : measurement->exact() ? palette_.cyan : palette_.danger;
         etch::begin_box({
             .axis = etch::Axis::Row,
             .height = etch::Sizing::fixed(17.0f),
@@ -3318,7 +3421,8 @@ void StudioApp::render_status_bar_() {
             .radius = etch::Corners::all(999.0f),
         });
         etch::icon({.icon_id = icons_.shield_exact, .size_px = 10.0f, .color = seal_col});
-        etch::text(exact_ok ? etch::str_lit("L_inf == 0") : etch::str_lit("L_inf > 0"), {
+        etch::text(!measurement ? tr(lang, "未验证", "Unverified") :
+                   measurement->exact() ? etch::str_lit("L_inf == 0") : tr(lang, "像素差异", "Pixel difference"), {
             .color = seal_col,
             .font_size_px = 10.0f,
             .font_id = fonts_.mono,
@@ -3553,8 +3657,8 @@ void StudioApp::render_drag_drop_overlay_() {
         .letter_spacing = 0.6f,
         .wrap = false,
     });
-    etch::text(tr(lang, "文件夹 · PNG · JPG · WebP · CBZ · ZIP  ->  立即加入 Prism-T 翻译队列",
-                  "Folder · PNG · JPG · WebP · CBZ · ZIP  ->  Instant Prism-T Queue"), {
+    etch::text(tr(lang, "松开后核对文件和导入选项",
+                  "Release to review the files and import options"), {
         .color = palette_.ink_muted,
         .font_size_px = 11.5f,
         .font_id = fonts_.mono,

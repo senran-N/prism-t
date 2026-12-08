@@ -4,14 +4,15 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import threading
 from typing import Callable, Sequence, TypeVar
-import urllib.request
+
+from .downloads import download_file
+
 
 def models_root() -> Path:
     models_dir = os.environ.get("PRISM_T_MODELS_DIR", "").strip()
@@ -24,21 +25,9 @@ def models_root() -> Path:
 
 
 ROOT = models_root()
-ASSETS = {
-    "comic_text": ("comictextdetector.onnx", "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.2.1/comictextdetector.pt.onnx"),
-    "lama": ("anime-manga-big-lama.pt", "https://github.com/Sanster/models/releases/download/AnimeMangaInpainting/anime-manga-big-lama.pt"),
-    "source_ocr": ("manga_ocr_nar_small/onnx/mangaocr_nar_small_fp32.onnx", "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/onnx/mangaocr_nar_small_fp32.onnx"),
-    "source_vocabulary": ("manga_ocr_nar_small/nar_vocabulary_6817.json", "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/nar_vocabulary_6817.json"),
-    "source_license": ("manga_ocr_nar_small/LICENSE_MODEL", "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/LICENSE_MODEL"),
-    "source_notice": ("manga_ocr_nar_small/NOTICE.md", "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/81ff4f3313263d1da349946a9dd20d14e0fb0e66/NOTICE.md"),
-}
-ASSET_DIGESTS = {
-    "lama": "479d3afdcb7ed2fd944ed4ebcc39ca45b33491f0f2e43eb1000bd623cfb41823",
-    "source_ocr": "5ee628dfd40c59c522022d87c31f8f903104198877b9ba4cf795603dc540dcf5",
-    "source_vocabulary": "9f1059427b54216c869dbf1244157f86bef74b1a0061c46a6001402c6f0c1dbf",
-    "source_license": "e66c269d4819aaab34b49ef5220c4ddab6756f21bb5180761a4eb8561f2b7bbd",
-    "source_notice": "2ac6cbd920832dd5c7038866a3e36c4bb9174d074c2a492ba0e5165948cd173f",
-}
+_manifest = json.loads(Path(__file__).with_name("model_assets.json").read_text(encoding="utf-8"))
+ASSETS = {m["name"]: (m["filename"], m["url"]) for m in _manifest}
+ASSET_DIGESTS = {m["name"]: m["sha256"] for m in _manifest}
 
 
 def inference_threads() -> int:
@@ -349,51 +338,29 @@ def warmup_models(blocking: bool = False) -> None:
         t.start()
 
 
-def _build_url_opener() -> urllib.request.OpenerDirector:
-    proxy_url = os.environ.get("PRISM_T_PROXY_URL", "").strip()
-    if proxy_url:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        )
-    return urllib.request.build_opener()
-
-
 def download(name: str) -> dict:
     target = model_path(name)
-    target.parent.mkdir(parents=True, exist_ok=True)
     url = ASSETS[name][1]
-    if not target.is_file():
-        partial = target.with_name(target.name + ".download")
-        opener = _build_url_opener()
-        try:
-            with opener.open(url, timeout=120) as source, partial.open("wb") as dest:
-                while chunk := source.read(1024 * 1024):
-                    dest.write(chunk)
-            with partial.open("rb") as source:
-                digest = hashlib.file_digest(source, "sha256").hexdigest()
-            if name in ASSET_DIGESTS and digest != ASSET_DIGESTS[name]:
-                raise ValueError(f"{name}: downloaded model differs from the pinned publisher digest")
-            partial.replace(target)
-        except Exception:
-            partial.unlink(missing_ok=True)
-            raise
-    else:
-        with target.open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        if name in ASSET_DIGESTS and digest != ASSET_DIGESTS[name]:
-            raise ValueError(f"{name}: installed model differs from the pinned publisher digest")
-    provenance = {"name": name, "source": url, "sha256": digest, "bytes": target.stat().st_size}
-    prov_target = target.with_name(target.name + ".provenance.json")
-    prov_tmp = target.with_name(target.name + ".provenance.json.tmp")
-    prov_tmp.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
-    prov_tmp.replace(prov_target)
-    return provenance
+    digest = download_file(target, url, ASSET_DIGESTS[name], asset_name=name)
+    return {"name": name, "source": url, "sha256": digest, "bytes": target.stat().st_size}
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Install and verify pretrained Prism-T assets")
+    parser.add_argument("models", nargs="*", metavar="MODEL", help="defaults to all: " + ", ".join(ASSETS))
+    args = parser.parse_args(argv)
+    names = list(dict.fromkeys(args.models or ASSETS))
+    for name in names:
+        if name not in ASSETS:
+            parser.error(f"[invalid_request] unknown model {name!r} (choose from {', '.join(ASSETS)})")
+    try:
+        for name in names:
+            print(json.dumps(download(name)), flush=True)
+    except KeyboardInterrupt:
+        parser.exit(130, "[canceled] Model download interrupted. Downloaded bytes are retained.\n")
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"[model_download_failed] {name}: {exc}\n")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Install pretrained comic segmentation, source recognition and native FFT restoration assets")
-    parser.add_argument("models", nargs="*", choices=list(ASSETS), default=list(ASSETS))
-    args = parser.parse_args()
-    with ThreadPoolExecutor() as pool:
-        for result in pool.map(download, args.models):
-            print(json.dumps(result), flush=True)
+    main()

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/image/bmp"
 	"prism-t/internal/config"
 	"prism-t/internal/dom"
 	"prism-t/internal/engine"
@@ -204,7 +206,8 @@ func TestEndToEndRouterTranslateRerenderAndPSDExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	var domPayload struct {
-		DOM dom.PageDOM `json:"dom"`
+		DOM      dom.PageDOM `json:"dom"`
+		Revision string      `json:"revision"`
 	}
 	_ = json.NewDecoder(domResp.Body).Decode(&domPayload)
 	domResp.Body.Close()
@@ -215,6 +218,7 @@ func TestEndToEndRouterTranslateRerenderAndPSDExport(t *testing.T) {
 	domPayload.DOM.Nodes[0].TargetText = "精修台词！"
 	rerenderBody, _ := json.Marshal(map[string]any{
 		"dom":           domPayload.DOM,
+		"base_revision": domPayload.Revision,
 		"target_lang":   "zh-CN",
 		"mark_reviewed": true,
 	})
@@ -849,5 +853,77 @@ func TestReviewCannotPromoteAnUnfinishedPreview(t *testing.T) {
 				t.Fatalf("status changed: %+v, %v", stored.Summary, err)
 			}
 		})
+	}
+}
+func TestRequestCancelKeepsJobRunningUntilWorkerReturns(t *testing.T) {
+	jobs := newJobManager()
+	calls := 0
+	job := jobs.Start("book", "chapter", 2, func() { calls++ })
+	first, ok := jobs.Cancel(job.ID)
+	if !ok || !first.CancelRequested || first.Status != "running" {
+		t.Fatalf("unexpected cancellation acknowledgement: %+v", first)
+	}
+	second, _ := jobs.Cancel(job.ID)
+	if calls != 1 || second.Version != first.Version || len(second.Logs) != len(first.Logs) {
+		t.Fatalf("duplicate cancel changed the job: calls=%d version=%d", calls, second.Version)
+	}
+	jobs.Finish(job.ID, 23, []int64{101}, context.Canceled)
+	terminal, _ := jobs.Get(job.ID)
+	if terminal.Status != "canceled" || len(terminal.PageIDs) != 1 || terminal.PageIDs[0] != 101 {
+		t.Fatalf("lost terminal state or saved page: %+v", terminal)
+	}
+}
+
+func TestUploadReadsMultipartArchiveAndBMPInReadingOrder(t *testing.T) {
+	var bitmap bytes.Buffer
+	if err := bmp.Encode(&bitmap, image.NewNRGBA(image.Rect(0, 0, 3, 2))); err != nil {
+		t.Fatal(err)
+	}
+	for _, memory := range []int64{0, 1 << 20} {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		part, err := form.CreateFormFile("files", "volume.cbz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		z := zip.NewWriter(part)
+		for _, filename := range []string{"chapter/10.bmp", "chapter/2.bmp"} {
+			entry, err := z.Create(filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := entry.Write(bitmap.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		empty, err := form.CreateFormFile("files", "empty.cbz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := zip.NewWriter(empty).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/", &body)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		if err := req.ParseMultipartForm(memory); err != nil {
+			t.Fatal(err)
+		}
+		files := req.MultipartForm.File["files"]
+		pages, err := extractUploadedPages(req.Context(), files[:1])
+		if err != nil || len(pages) != 2 || pages[0].Filename != "2.bmp" || pages[1].Filename != "10.bmp" || pages[0].Width != 3 || pages[0].Height != 2 {
+			t.Fatalf("unexpected BMP archive pages (%d bytes in memory): %v, %v", memory, pages, err)
+		}
+		if _, err := extractUploadedPages(req.Context(), files); err == nil || !strings.Contains(err.Error(), "empty.cbz") {
+			t.Fatalf("missing diagnostic for empty selected archive: %v", err)
+		}
+		if err := req.MultipartForm.RemoveAll(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

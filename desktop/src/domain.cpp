@@ -1,6 +1,8 @@
 #include "domain.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace prismt {
 
@@ -291,9 +293,14 @@ std::vector<PageSummary> parse_pages_response(const JsonValue& j) {
 PageMetricsView parse_page_metrics(const JsonValue& j) {
     PageMetricsView m;
     if (!j.is_object()) return m;
-    m.unmasked_linf = j.get_int("unmasked_linf", 0);
-    m.protected_pixels = j.get_int("protected_pixels", 0);
-    m.bit_exact_unmasked_ratio = j.get_double("bit_exact_unmasked_ratio", 1.0);
+    const double linf = j.get_double("unmasked_linf", -1);
+    const double pixels = j.get_double("protected_pixels", -1);
+    const double ratio = j.get_double("bit_exact_unmasked_ratio", -1);
+    if (pixels > 0 && pixels < static_cast<double>(std::numeric_limits<int64_t>::max()) &&
+        pixels == std::trunc(pixels) && linf >= 0 && linf <= 255 && linf == std::trunc(linf) &&
+        ratio >= 0 && ratio <= 1) {
+        m.artwork = ArtworkMeasurement{static_cast<int>(linf), static_cast<int64_t>(pixels), ratio};
+    }
     m.total_nodes = j.get_int("total_nodes", 0);
     m.halftone_restored_nodes = j.get_int("halftone_restored_nodes", 0);
     m.deep_fusion_nodes = j.get_int("deep_fusion_nodes", 0);
@@ -344,6 +351,7 @@ PageDomModel PageDomModel::parse_from_page_dom_response(const JsonValue& resp) {
 
     if (const JsonValue* dom_ptr = resp.find("dom"); dom_ptr && dom_ptr->is_object()) {
         model.summary = parse_page_summary(resp.at("summary"));
+        model.revision = resp.get_string("revision");
         model.raw_dom = *dom_ptr;
     } else {
         model.raw_dom = resp;
@@ -361,8 +369,13 @@ PageDomModel PageDomModel::parse_from_page_dom_response(const JsonValue& resp) {
     const JsonValue& nodes_arr = d.at("nodes");
     if (nodes_arr.is_array()) {
         model.nodes.reserve(nodes_arr.size());
+        model.metrics.needs_review_nodes = 0;
+        std::set<std::string> ids;
         for (const auto& item : nodes_arr.as_array()) {
             model.nodes.push_back(parse_text_node(item));
+            const auto& id = model.nodes.back().id;
+            if (!id.empty() && !ids.insert(id).second) model.duplicate_node_ids.insert(id);
+            if (model.nodes.back().uncertainty.needs_review) ++model.metrics.needs_review_nodes;
             if (model.nodes.back().reading_order == 0) {
                 model.zero_based_reading_order = true;
             }
@@ -372,6 +385,22 @@ PageDomModel PageDomModel::parse_from_page_dom_response(const JsonValue& resp) {
         model.metrics.total_nodes = static_cast<int>(model.nodes.size());
     }
     return model;
+}
+
+std::string PageDomModel::bubble_key(size_t idx) const {
+    const auto& n = nodes[idx];
+    if (!n.id.empty() && !duplicate_node_ids.contains(n.id))
+        return "id:" + n.id;
+    // Older pages can lack IDs or contain duplicate manual IDs. Prefer the original box
+    // to the array position, which changes on deletion.
+    auto source_box = [&](size_t i) {
+        return parse_int4(raw_dom.at("nodes").at(i).at("source_bbox"), nodes[i].bbox);
+    };
+    const auto box = source_box(idx);
+    size_t occurrence = 0;
+    for (size_t i = 0; i < idx; ++i)
+        if (nodes[i].id == n.id && source_box(i) == box) ++occurrence;
+    return "box:" + n.id + "/" + make_int4(box).dump() + "/" + std::to_string(occurrence);
 }
 
 bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
@@ -495,8 +524,12 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
 void PageDomModel::add_manual_node(const TextNodeView& node) {
     TextNodeView added = node;
     if (added.id.empty()) {
-        added.id = "manual_" + std::to_string(nodes.size() + 1);
+        size_t sequence = nodes.size() + 1;
+        do {
+            added.id = "manual_" + std::to_string(sequence++);
+        } while (std::any_of(nodes.begin(), nodes.end(), [&](const auto& n) { return n.id == added.id; }));
     }
+    if (std::any_of(nodes.begin(), nodes.end(), [&](const auto& n) { return n.id == added.id; })) duplicate_node_ids.insert(added.id);
     if (added.reading_order <= 0) {
         added.reading_order = static_cast<int>(nodes.size());
     }
@@ -579,6 +612,7 @@ bool PageDomModel::delete_node(size_t idx) {
 JsonValue PageDomModel::build_rerender_payload(const std::string& target_lang_override, bool mark_reviewed) const {
     JsonValue payload = JsonValue::object();
     payload.set("dom", raw_dom);
+    if (!revision.empty()) payload.set("base_revision", revision);
     const std::string lang = !target_lang_override.empty()
                                  ? target_lang_override
                                  : (!target_lang.empty() ? target_lang : std::string("zh-CN"));
@@ -650,6 +684,17 @@ WorkPersonas parse_personas(const JsonValue& j) {
     return wp;
 }
 
+ComicSource parse_comic_source(const JsonValue& item) {
+    ComicSource cs;
+    cs.id = item.get_int64("id", 0);
+    cs.name = item.get_string("name");
+    cs.kind = item.get_string("kind");
+    cs.base_url = item.get_string("base_url");
+    cs.default_profile = item.get_string("default_profile");
+    cs.created_at = item.get_string("created_at");
+    return cs;
+}
+
 void parse_sources_response(const JsonValue& j,
                             std::vector<ComicSource>& out_sources,
                             std::vector<BuiltinSourceKind>& out_builtin) {
@@ -661,15 +706,7 @@ void parse_sources_response(const JsonValue& j,
         out_sources.reserve(srcs->size());
         for (const auto& item : srcs->as_array()) {
             if (!item.is_object()) continue;
-            ComicSource cs;
-            cs.id = item.get_int64("id", 0);
-            cs.name = item.get_string("name");
-            cs.kind = item.get_string("kind");
-            cs.base_url = item.get_string("base_url");
-            cs.headers = parse_string_map(item.at("headers"));
-            cs.default_profile = item.get_string("default_profile");
-            cs.created_at = item.get_string("created_at");
-            out_sources.push_back(std::move(cs));
+            out_sources.push_back(parse_comic_source(item));
         }
     }
 
@@ -687,6 +724,35 @@ void parse_sources_response(const JsonValue& j,
     }
 }
 
+static std::vector<SourceChapterEntry> parse_source_chapters(const JsonValue& chapters) {
+    std::vector<SourceChapterEntry> result;
+    if (!chapters.is_array()) return result;
+    result.reserve(chapters.size());
+    for (const auto& item : chapters.as_array()) {
+        if (!item.is_object()) continue;
+        SourceChapterEntry ch;
+        ch.id = item.get_string("id");
+        ch.title = item.get_string("title");
+        ch.chapter_num = item.get_string("chapter_num");
+        ch.volume = item.get_string("volume");
+        ch.language = item.get_string("language");
+        ch.page_count = item.get_int("page_count", 0);
+        ch.source_kind = item.get_string("source_kind");
+        ch.url = item.get_string("url");
+        ch.archive_url = item.get_string("archive_url");
+        ch.publish_at = item.get_string("publish_at");
+        if (const JsonValue* pgs = item.find("pages"); pgs && pgs->is_array()) {
+            ch.pages.reserve(pgs->size());
+            for (const auto& pi : pgs->as_array()) {
+                ch.pages.push_back(parse_source_page_asset(pi));
+            }
+        }
+        ch.unavailable_reason = item.get_string("unavailable_reason");
+        result.push_back(std::move(ch));
+    }
+    return result;
+}
+
 SourceBrowseResult parse_source_browse_result(const JsonValue& j) {
     SourceBrowseResult r;
     if (!j.is_object()) return r;
@@ -695,6 +761,10 @@ SourceBrowseResult parse_source_browse_result(const JsonValue& j) {
     r.source_kind = j.get_string("source_kind");
     r.archive_url = j.get_string("archive_url");
     r.next_url = j.get_string("next_url");
+    r.next_offset = j.get_int("next_offset", 0);
+    r.work_title = j.get_string("work_title");
+    r.chapter_title = j.get_string("chapter_title");
+    r.mangadex_chapter_id = j.get_string("mangadex_chapter_id");
 
     if (const JsonValue* comics = j.find("comics"); comics && comics->is_array()) {
         r.comics.reserve(comics->size());
@@ -710,34 +780,12 @@ SourceBrowseResult parse_source_browse_result(const JsonValue& j) {
             c.format_profile = item.get_string("format_profile");
             c.languages = parse_string_list(item.at("languages"));
             c.tags = parse_string_list(item.at("tags"));
+            c.chapters = parse_source_chapters(item.at("chapters"));
             r.comics.push_back(std::move(c));
         }
     }
 
-    if (const JsonValue* chapters = j.find("chapters"); chapters && chapters->is_array()) {
-        r.chapters.reserve(chapters->size());
-        for (const auto& item : chapters->as_array()) {
-            if (!item.is_object()) continue;
-            SourceChapterEntry ch;
-            ch.id = item.get_string("id");
-            ch.title = item.get_string("title");
-            ch.chapter_num = item.get_string("chapter_num");
-            ch.volume = item.get_string("volume");
-            ch.language = item.get_string("language");
-            ch.page_count = item.get_int("page_count", 0);
-            ch.source_kind = item.get_string("source_kind");
-            ch.url = item.get_string("url");
-            ch.archive_url = item.get_string("archive_url");
-            ch.publish_at = item.get_string("publish_at");
-            if (const JsonValue* pgs = item.find("pages"); pgs && pgs->is_array()) {
-                ch.pages.reserve(pgs->size());
-                for (const auto& pi : pgs->as_array()) {
-                    ch.pages.push_back(parse_source_page_asset(pi));
-                }
-            }
-            r.chapters.push_back(std::move(ch));
-        }
-    }
+    r.chapters = parse_source_chapters(j.at("chapters"));
 
     if (const JsonValue* pages = j.find("pages"); pages && pages->is_array()) {
         r.pages.reserve(pages->size());
@@ -754,6 +802,7 @@ JobSnapshot parse_job_snapshot(const JsonValue& j) {
     s.id = j.get_string("id");
     s.version = static_cast<uint64_t>(std::max<int64_t>(0, j.get_int64("version", 0)));
     s.status = j.get_string("status");
+    s.cancel_requested = j.get_bool("cancel_requested");
     s.source_kind = j.get_string("source_kind");
     s.work_title = j.get_string("work_title");
     s.chapter_title = j.get_string("chapter_title");
@@ -767,6 +816,7 @@ JobSnapshot parse_job_snapshot(const JsonValue& j) {
     s.avg_page_ms = j.get_int64("avg_page_ms", 0);
     s.eta_ms = j.get_int64("eta_ms", 0);
     s.error = j.get_string("error");
+    s.error_code = j.get_string("error_code");
     s.started_at = j.get_string("started_at");
     s.updated_at = j.get_string("updated_at");
     s.elapsed_ms = j.get_int64("elapsed_ms", 0);
@@ -789,6 +839,7 @@ JobSnapshot parse_job_snapshot(const JsonValue& j) {
             u.stage = item.get_string("stage");
             u.updated_at = item.get_string("updated_at");
             u.error = item.get_string("error");
+            u.error_code = item.get_string("error_code");
             s.units.push_back(std::move(u));
         }
     }
@@ -924,6 +975,8 @@ SetupStatus parse_setup_status(const JsonValue& j) {
         prog /= 100.0;
     }
     s.progress = std::clamp(prog, 0.0, 1.0);
+    s.progress_known = obj.get_bool("progress_known", true);
+    s.error_code = obj.get_string("error_code");
     s.error = obj.get_string("error", obj.get_string("last_error"));
 
     if (const JsonValue* models = obj.find("models"); models && models->is_array()) {
@@ -1000,6 +1053,19 @@ JsonValue serialize_relation(const CharacterRelation& rel) {
     j.set("honorific_target", rel.honorific_target);
     j.set("register_note", rel.register_note);
     return j;
+}
+
+JsonValue serialize_source_page(const SourcePageAsset& page) {
+    JsonValue item = JsonValue::object();
+    item.set("url", page.url);
+    item.set("index", page.index);
+    item.set("filename", page.filename);
+    if (!page.headers.empty()) {
+        auto headers = JsonValue::object();
+        for (const auto& [name, value] : page.headers) headers.set(name, value);
+        item.set("headers", std::move(headers));
+    }
+    return item;
 }
 
 JsonValue serialize_comic_source(const ComicSource& src) {

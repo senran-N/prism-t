@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -14,6 +15,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/archive"
 	"prism-t/internal/config"
 	"prism-t/internal/dom"
@@ -35,16 +38,17 @@ import (
 )
 
 type Server struct {
-	mu        sync.RWMutex
-	cfg       config.Config
-	store     *store.Store
-	client    *engine.Client
-	sup       *engine.Supervisor
-	orch      *engine.Orchestrator
-	compiler  *narrative.Compiler
-	jobs      *jobManager
-	srcClient *source.Client
-	setup     *setupManager
+	settingsMu sync.Mutex
+	mu         sync.RWMutex
+	cfg        config.Config
+	store      *store.Store
+	client     *engine.Client
+	sup        *engine.Supervisor
+	orch       *engine.Orchestrator
+	compiler   *narrative.Compiler
+	jobs       *jobManager
+	srcClient  *source.Client
+	setup      *setupManager
 }
 
 func New(cfg config.Config, st *store.Store, client *engine.Client, orch *engine.Orchestrator, comp *narrative.Compiler) *Server {
@@ -113,6 +117,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/setup/cancel", s.requireAuth(s.handleSetupCancel))
 	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("POST /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
+	mux.HandleFunc("PATCH /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
 	mux.HandleFunc("POST /api/v1/settings/test-llm", s.requireAuth(s.handleTestLLM))
 	mux.HandleFunc("POST /api/v1/translate", s.requireAuth(s.handleTranslateUpload))
 	mux.HandleFunc("POST /api/v1/jobs/translate", s.requireAuth(s.handleStartTranslateJob))
@@ -134,29 +139,38 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sources", s.requireAuth(s.handleCreateSource))
 	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.requireAuth(s.handleDeleteSource))
 	mux.HandleFunc("POST /api/v1/sources/probe", s.requireAuth(s.handleProbeSource))
+	mux.HandleFunc("POST /api/v1/sources/preview", s.requireAuth(s.handleSourcePreview))
 
-	mux.HandleFunc("/", s.handleServiceInfo)
-	return s.withCORS(mux)
+	mux.HandleFunc("GET /{$}", s.handleServiceInfo)
+	return s.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fallback, pattern := mux.Handler(r); pattern == "" {
+			fallback.ServeHTTP(&routeErrorWriter{ResponseWriter: w}, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cfg := s.currentConfig()
 	compCfg := s.compiler.Config()
-	engHealth, err := s.client.Health(r.Context())
+	probe, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	engHealth, err := s.client.Health(probe)
 	engOK := err == nil
 	llmReady := s.compiler.HasBackend()
 	llmModel := ""
 	if llmReady {
 		llmModel = compCfg.LLMModel
 	}
-	setupStatus := s.setup.Status(cfg)
+	setupStatus := s.setupStatus(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":               "ok",
 		"version":              version.Version,
 		"repo_url":             version.RepoURL,
 		"releases_url":         version.ReleasesURL,
 		"setup_required":       !setupStatus.Ready,
-		"proxy_url":            cfg.ProxyURL,
+		"proxy_url":            apperr.SafeMessage(cfg.ProxyURL),
 		"engine_connected":     engOK,
 		"engine":               engHealth,
 		"device":               cfg.Device,
@@ -177,7 +191,7 @@ func (s *Server) handleAuthCheck(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.store.GetStats(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -186,7 +200,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListWorks(w http.ResponseWriter, r *http.Request) {
 	works, err := s.store.ListWorks(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	if works == nil {
@@ -200,7 +214,7 @@ func (s *Server) handleListPages(w http.ResponseWriter, r *http.Request) {
 	onlyRev := r.URL.Query().Get("needs_review") == "1" || r.URL.Query().Get("needs_review") == "true"
 	pages, err := s.store.ListPages(r.Context(), workID, onlyRev)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	if pages == nil {
@@ -220,10 +234,11 @@ func (s *Server) handleGetPageDOM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "page not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": rec.Summary,
-		"dom":     rec.DOM,
-	})
+	writePageDocument(w, rec)
+}
+
+func writePageDocument(w http.ResponseWriter, rec store.PageRecord) {
+	writeJSON(w, http.StatusOK, map[string]any{"summary": rec.Summary, "dom": rec.DOM, "revision": rec.Revision})
 }
 
 func (s *Server) handleGetPageRaw(w http.ResponseWriter, r *http.Request) {
@@ -232,14 +247,21 @@ func (s *Server) handleGetPageRaw(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid page id")
 		return
 	}
-	rec, err := s.store.GetPage(r.Context(), id)
+	s.writePageImage(w, r, id, false)
+}
+
+func (s *Server) writePageImage(w http.ResponseWriter, r *http.Request, id int64, composite bool) {
+	pixels, rawFallback, err := s.store.PageImage(r.Context(), id, composite)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "page not found")
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(rec.RawPNG)
+	if rawFallback && len(pixels) != 0 {
+		w.Header().Set("X-Prism-Image-State", "raw-fallback")
+	}
+	_, _ = w.Write(pixels)
 }
 
 func (s *Server) handleGetPageClean(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +277,7 @@ func (s *Server) handleGetPageClean(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanPNG, err := buildCleanPlatePNG(rec.RawPNG, rec.DOM)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
@@ -369,6 +391,10 @@ func (s *Server) handleGetPageComposite(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid page id")
 		return
 	}
+	if dl := r.URL.Query().Get("download"); dl != "1" && dl != "true" {
+		s.writePageImage(w, r, id, true)
+		return
+	}
 	rec, err := s.store.GetPage(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "page not found")
@@ -376,22 +402,13 @@ func (s *Server) handleGetPageComposite(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-cache")
-	if dl := r.URL.Query().Get("download"); dl == "1" || dl == "true" {
-		if !rec.HasExportableComposite() {
-			writeErr(w, http.StatusConflict, "page has no completed composite")
-			return
-		}
-		dlName := strings.TrimSuffix(rec.Summary.Filename, filepath.Ext(rec.Summary.Filename)) + "_translated.png"
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dlName))
-	}
-	if len(rec.CompositePNG) > 0 {
-		_, _ = w.Write(rec.CompositePNG)
+	if !rec.HasExportableComposite() {
+		writeFailure(w, http.StatusConflict, apperr.New(http.StatusConflict, "page_incomplete", "page has no completed composite"))
 		return
 	}
-	if len(rec.RawPNG) > 0 {
-		w.Header().Set("X-Prism-Image-State", "raw-fallback")
-		_, _ = w.Write(rec.RawPNG)
-	}
+	dlName := strings.TrimSuffix(rec.Summary.Filename, filepath.Ext(rec.Summary.Filename)) + "_translated.png"
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dlName))
+	_, _ = w.Write(rec.CompositePNG)
 }
 
 func (s *Server) handleExportPagePSD(w http.ResponseWriter, r *http.Request) {
@@ -406,17 +423,17 @@ func (s *Server) handleExportPagePSD(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !rec.HasExportableComposite() {
-		writeErr(w, http.StatusConflict, "page has no completed composite")
+		writeFailure(w, http.StatusConflict, apperr.New(http.StatusConflict, "page_incomplete", "page has no completed composite"))
 		return
 	}
 	doc, err := psd.BuildFromComicDOM(rec.RawPNG, rec.CompositePNG, rec.DOM)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	psdBytes, err := psd.Encode(doc)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	baseName := strings.TrimSuffix(rec.Summary.Filename, filepath.Ext(rec.Summary.Filename)) + ".psd"
@@ -438,20 +455,20 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpFile, err := os.CreateTemp("", "prism_t_export_*.cbz")
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	defer os.Remove(tmpPath)
+	defer os.Remove(tmpFile.Name())
+	defer tmpFile.Close()
 
 	skipIncomplete := r.URL.Query().Get("skip_incomplete") == "1" || strings.EqualFold(r.URL.Query().Get("skip_incomplete"), "true")
 	skippedPages := 0
-	entries := make([]archive.OutputEntry, 0, len(summaries))
+	zw := archive.NewCBZWriter(tmpFile)
+	entries := 0
 	for ordinal, sm := range summaries {
-		rec, gErr := s.store.GetPage(r.Context(), sm.ID)
-		if gErr != nil {
-			writeErr(w, http.StatusInternalServerError, gErr.Error())
+		rec, err := s.store.GetPage(r.Context(), sm.ID)
+		if err != nil {
+			writeFailure(w, http.StatusInternalServerError, err)
 			return
 		}
 		if !rec.HasExportableComposite() {
@@ -459,45 +476,48 @@ func (s *Server) handleExportWorkCBZ(w http.ResponseWriter, r *http.Request) {
 				skippedPages++
 				continue
 			}
-			writeErr(w, http.StatusConflict, fmt.Sprintf("page %d (%s) has no completed composite", sm.ID, sm.Filename))
+			writeFailure(w, http.StatusConflict, apperr.New(http.StatusConflict, "page_incomplete",
+				fmt.Sprintf("page %d (%s) has no completed composite", sm.ID, sm.Filename)))
 			return
 		}
 		if len(rec.DOM.SeamSlices) > 0 {
-			sliced, sErr := archive.SliceCompositePNG(rec.CompositePNG, rec.DOM.SeamSlices, sm.Filename)
-			if sErr != nil {
-				writeErr(w, http.StatusInternalServerError, sErr.Error())
+			slices, err := archive.SliceCompositePNG(rec.CompositePNG, rec.DOM.SeamSlices, sm.Filename)
+			if err != nil {
+				writeFailure(w, http.StatusInternalServerError, err)
 				return
 			}
-			for sIdx, sl := range sliced {
-				sl.Filename = fmt.Sprintf("%06d_%02d_%s", ordinal+1, sIdx+1, sl.Filename)
-				entries = append(entries, sl)
+			for idx, sl := range slices {
+				sl.Filename = fmt.Sprintf("%06d_%02d_%s", ordinal+1, idx+1, sl.Filename)
+				if err := zw.Add(sl); err != nil {
+					writeFailure(w, http.StatusInternalServerError, err)
+					return
+				}
 			}
+			entries += len(slices)
 		} else {
-			entries = append(entries, archive.OutputEntry{
-				Filename: fmt.Sprintf("%06d_%s.png", ordinal+1, strings.TrimSuffix(sm.Filename, filepath.Ext(sm.Filename))),
-				Data:     rec.CompositePNG,
-			})
+			name := fmt.Sprintf("%06d_%s.png", ordinal+1, strings.TrimSuffix(sm.Filename, filepath.Ext(sm.Filename)))
+			if err := zw.Add(archive.OutputEntry{Filename: name, Data: rec.CompositePNG}); err != nil {
+				writeFailure(w, http.StatusInternalServerError, err)
+				return
+			}
+			entries++
 		}
 	}
-	if len(entries) == 0 {
-		writeErr(w, http.StatusConflict, "no completed pages available to export")
+	if entries == 0 {
+		writeFailure(w, http.StatusConflict, apperr.New(http.StatusConflict, "page_incomplete", "no completed pages available to export"))
 		return
 	}
-	if err := archive.WriteCBZ(tmpPath, entries); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if err := zw.Close(); err != nil {
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
-	cbzBytes, err := os.ReadFile(tmpPath)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if skipIncomplete || skippedPages > 0 {
-		w.Header().Set("X-Prism-Skipped-Pages", strconv.Itoa(skippedPages))
-	}
+	w.Header().Set("X-Prism-Skipped-Pages", strconv.Itoa(skippedPages))
+	w.Header().Set("X-Prism-Exported-Pages", strconv.Itoa(len(summaries)-skippedPages))
+	w.Header().Set("X-Prism-Archive-Entries", strconv.Itoa(entries))
 	w.Header().Set("Content-Type", "application/vnd.comicbook+zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"work_%d_localized.cbz\"", workID))
-	_, _ = w.Write(cbzBytes)
+	name := fmt.Sprintf("work_%d_localized.cbz", workID)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	http.ServeContent(w, r, name, time.Time{}, tmpFile)
 }
 
 type parsedTranslateForm struct {
@@ -511,7 +531,7 @@ type parsedTranslateForm struct {
 }
 
 func (s *Server) parseTranslateUploadForm(w http.ResponseWriter, r *http.Request) (parsedTranslateForm, bool) {
-	if err := r.ParseMultipartForm(256 << 20); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
 		return parsedTranslateForm{}, false
 	}
@@ -523,7 +543,7 @@ func (s *Server) parseTranslateUploadForm(w http.ResponseWriter, r *http.Request
 
 	// If no LLM backend is configured and user didn't pass analyze_only, return a clear actionable 422!
 	if !analyzeOnly && !s.compiler.HasBackend() {
-		writeErr(w, http.StatusUnprocessableEntity, narrative.ErrNoTranslationBackend.Error())
+		writeFailure(w, http.StatusUnprocessableEntity, narrative.ErrNoTranslationBackend)
 		return parsedTranslateForm{}, false
 	}
 
@@ -533,14 +553,14 @@ func (s *Server) parseTranslateUploadForm(w http.ResponseWriter, r *http.Request
 		return parsedTranslateForm{}, false
 	}
 
-	pages, err := extractUploadedPages(files)
+	pages, err := extractUploadedPages(r.Context(), files)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
 		return parsedTranslateForm{}, false
 	}
 	var refPages []archive.InputPage
 	if refFiles := r.MultipartForm.File["ref_files"]; len(refFiles) > 0 {
-		refPages, err = extractUploadedPages(refFiles)
+		refPages, err = extractUploadedPages(r.Context(), refFiles)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "reference files: "+err.Error())
 			return parsedTranslateForm{}, false
@@ -571,11 +591,7 @@ func (s *Server) handleTranslateUpload(w http.ResponseWriter, r *http.Request) {
 		RefPages:      form.refPages,
 	})
 	if err != nil {
-		if errors.Is(err, narrative.ErrNoTranslationBackend) {
-			writeErr(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -715,7 +731,8 @@ func (s *Server) handleRetranslatePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TargetLang string `json:"target_lang"`
+		TargetLang   string `json:"target_lang"`
+		BaseRevision string `json:"base_revision"`
 	}
 	if r.Body != nil {
 		if dErr := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); dErr != nil && !errors.Is(dErr, io.EOF) {
@@ -723,19 +740,12 @@ func (s *Server) handleRetranslatePage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	updated, err := s.orch.RetranslateStoredPage(r.Context(), id, req.TargetLang)
+	updated, err := s.orch.RetranslateStoredPage(r.Context(), id, req.TargetLang, req.BaseRevision)
 	if err != nil {
-		if errors.Is(err, narrative.ErrNoTranslationBackend) {
-			writeErr(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": updated.Summary,
-		"dom":     updated.DOM,
-	})
+	writePageDocument(w, updated)
 }
 
 type settingsUpdateRequest struct {
@@ -745,37 +755,70 @@ type settingsUpdateRequest struct {
 	ClearAPIKey    bool   `json:"clear_api_key"`
 }
 
-func resolveCandidateSettings(curCfg config.Config, req settingsUpdateRequest) (config.Config, error) {
-	rs := req.RuntimeSettings
-	if strings.TrimSpace(rs.Device) == "" {
-		rs.Device = curCfg.Device
+func readCandidateSettings(curCfg config.Config, body io.Reader) (config.Config, error) {
+	const maxSize = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(body, maxSize+1))
+	if err != nil {
+		return curCfg, err
 	}
-	if strings.TrimSpace(req.PresetProvider) != "" && strings.TrimSpace(req.PresetModel) != "" {
-		url, key, model, _, err := config.ResolveLocalPresetCredentials(req.PresetProvider, req.PresetModel)
-		if err != nil {
-			return config.Config{}, err
-		}
-		if strings.TrimSpace(rs.LLMBaseURL) == "" {
-			rs.LLMBaseURL = url
-		}
-		if strings.TrimSpace(rs.LLMModel) == "" {
-			rs.LLMModel = model
-		}
-		if !req.ClearAPIKey && strings.TrimSpace(rs.LLMAPIKey) == "" {
-			rs.LLMAPIKey = key
-		}
+	if len(raw) > maxSize {
+		return curCfg, errors.New("settings payload exceeds 1 MiB")
 	}
-	if req.ClearAPIKey {
-		rs.LLMAPIKey = ""
-	} else if strings.TrimSpace(rs.LLMAPIKey) == "" {
-		rs.LLMAPIKey = curCfg.LLMAPIKey
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return curCfg, errors.New("settings must contain a single JSON object")
+	}
+	for field, value := range fields {
+		if bytes.Equal(value, []byte("null")) {
+			return curCfg, fmt.Errorf("setting %s cannot be null", field)
+		}
 	}
 
-	nextCfg := curCfg
-	if err := config.ApplyRuntimeSettings(&nextCfg, rs); err != nil {
-		return config.Config{}, err
+	req := settingsUpdateRequest{RuntimeSettings: config.SettingsFromConfig(curCfg)}
+	req.LLMAPIKey = ""
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return curCfg, fmt.Errorf("invalid setting: %w", err)
 	}
-	return nextCfg, nil
+	provider, preset := strings.TrimSpace(req.PresetProvider), strings.TrimSpace(req.PresetModel)
+	if (provider == "") != (preset == "") {
+		return curCfg, errors.New("preset_provider and preset_model must be specified together")
+	}
+	if preset != "" {
+		base, key, model, vision, err := config.ResolveLocalPresetCredentials(provider, preset)
+		if err != nil {
+			return curCfg, err
+		}
+		if _, ok := fields["llm_base_url"]; ok {
+			url, err := config.NormalizeLLMBaseURL(req.LLMBaseURL)
+			presetURL, presetErr := config.NormalizeLLMBaseURL(base)
+			if err != nil || presetErr != nil || url != presetURL {
+				return curCfg, errors.New("llm_base_url does not match the selected model preset")
+			}
+		}
+		req.LLMBaseURL = base
+		if _, ok := fields["llm_model"]; !ok {
+			req.LLMModel = model
+		}
+		if _, ok := fields["llm_vision"]; !ok {
+			req.LLMVision = vision
+		}
+		if req.LLMAPIKey == "" {
+			req.LLMAPIKey = key
+		}
+	}
+	next := curCfg
+	if err := config.ApplyRuntimeSettings(&next, req.RuntimeSettings); err != nil {
+		return curCfg, err
+	}
+	currentEndpoint, _ := config.NormalizeLLMBaseURL(curCfg.LLMBaseURL)
+	if req.ClearAPIKey {
+		next.LLMAPIKey = ""
+	} else if next.LLMAPIKey == "" && next.LLMBaseURL == currentEndpoint {
+		next.LLMAPIKey = curCfg.LLMAPIKey
+	}
+	return next, nil
 }
 
 func (s *Server) buildSettingsPayload(cfg config.Config, warning string) map[string]any {
@@ -800,15 +843,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var req settingsUpdateRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid settings JSON: "+err.Error())
-		return
-	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	curCfg := s.currentConfig()
-	nextCfg, err := resolveCandidateSettings(curCfg, req)
+	nextCfg, err := readCandidateSettings(curCfg, r.Body)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, apperr.Wrap(http.StatusBadRequest, "invalid_settings", err.Error(), err))
 		return
 	}
 
@@ -818,24 +858,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	warning := ""
-	if needsEngineRestart {
-		if sup := s.supervisor(); sup != nil {
-			if rErr := sup.Restart(r.Context(), nextCfg); rErr != nil {
-				switch {
-				case errors.Is(rErr, engine.ErrExternalEngineNotManaged):
-					warning = "计算引擎由外部进程托管，配置已保存，但需手动重启外部引擎后设备切换才生效。"
-				case errors.Is(rErr, engine.ErrRuntimeNotInstalled):
-					warning = "配置已保存；本地 Python 计算环境尚未安装，完成初始化后将自动按新配置启动。"
-				default:
-					writeErr(w, http.StatusInternalServerError, "重启本地计算引擎失败: "+rErr.Error())
-					return
-				}
-			}
-		}
-	}
-
-	if err := config.SaveSettingsFile(config.SettingsPath(nextCfg.DataDir), config.SettingsFromConfig(nextCfg)); err != nil {
+	if err := config.SaveSettingsChanges(config.SettingsPath(nextCfg.DataDir), config.SettingsFromConfig(curCfg), config.SettingsFromConfig(nextCfg)); err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存配置文件失败: "+err.Error())
 		return
 	}
@@ -844,6 +867,21 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	s.orch.UpdateConfig(nextCfg)
 	if nextCfg.ProxyURL != curCfg.ProxyURL {
 		s.sourceClient().SetProxy(nextCfg.ProxyURL)
+	}
+
+	warning := ""
+	if needsEngineRestart {
+		sup := s.supervisor()
+		switch {
+		case sup.IsDeferred():
+			warning = "设置已保存，完成本地环境安装后生效。"
+		case !sup.IsManaged():
+			warning = "设置已保存，请在外部计算引擎应用相同的设备和并发配置并重启。"
+		default:
+			if err := sup.Restart(r.Context(), nextCfg); err != nil {
+				warning = "设置已保存，但重启计算引擎失败：" + apperr.SafeMessage(err.Error())
+			}
+		}
 	}
 
 	engHealth, engErr := s.client.Health(r.Context())
@@ -855,23 +893,20 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
-	var req settingsUpdateRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid settings JSON: "+err.Error())
-		return
-	}
-	candCfg, err := resolveCandidateSettings(s.currentConfig(), req)
+	candCfg, err := readCandidateSettings(s.currentConfig(), r.Body)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, apperr.Wrap(http.StatusBadRequest, "invalid_settings", err.Error(), err))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	latencyMS, usedEffort, probeErr := narrative.ProbeOpenAICompatibleEndpoint(ctx, candCfg)
 	if probeErr != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+		failure := apperr.From(probeErr, http.StatusBadGateway)
+		writeJSON(w, failure.Status, map[string]any{
 			"ok":         false,
-			"error":      probeErr.Error(),
+			"code":       failure.Code,
+			"error":      failure.Message,
 			"latency_ms": latencyMS,
 		})
 		return
@@ -884,7 +919,7 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func extractUploadedPages(headers []*multipart.FileHeader) ([]archive.InputPage, error) {
+func extractUploadedPages(ctx context.Context, headers []*multipart.FileHeader) ([]archive.InputPage, error) {
 	var out []archive.InputPage
 	for _, fh := range headers {
 		ext := strings.ToLower(filepath.Ext(fh.Filename))
@@ -892,26 +927,27 @@ func extractUploadedPages(headers []*multipart.FileHeader) ([]archive.InputPage,
 		if err != nil {
 			return nil, err
 		}
-		raw, rErr := io.ReadAll(f)
-		_ = f.Close()
-		if rErr != nil {
-			return nil, rErr
-		}
 		if ext == ".cbz" || ext == ".zip" {
-			tmp, tErr := os.CreateTemp("", "prism_upload_*"+ext)
-			if tErr != nil {
-				return nil, tErr
+			zr, err := zip.NewReader(f, fh.Size)
+			if err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("%s: %w", fh.Filename, err)
 			}
-			tPath := tmp.Name()
-			_, _ = tmp.Write(raw)
-			_ = tmp.Close()
-			zipPages, zErr := archive.ReadInputPages(tPath)
-			_ = os.Remove(tPath)
-			if zErr != nil {
-				return nil, zErr
+			pages, err := archive.ReadZIPPages(ctx, zr, 0, 0)
+			_ = f.Close()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", fh.Filename, err)
 			}
-			out = append(out, zipPages...)
+			if len(pages) == 0 {
+				return nil, fmt.Errorf("%s: archive contains no supported image pages", fh.Filename)
+			}
+			out = append(out, pages...)
 			continue
+		}
+		raw, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			return nil, err
 		}
 		pBytes, hash, w, h, err := archive.NormalizeToPNG(raw)
 		if err != nil {
@@ -938,24 +974,26 @@ func (s *Server) handleRerenderPage(w http.ResponseWriter, r *http.Request) {
 		DOM          dom.PageDOM `json:"dom"`
 		TargetLang   string      `json:"target_lang"`
 		MarkReviewed bool        `json:"mark_reviewed"`
+		BaseRevision string      `json:"base_revision"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
-	updated, err := s.orch.RerenderStoredPage(r.Context(), id, req.DOM, req.TargetLang, req.MarkReviewed)
-	if err != nil {
-		if errors.Is(err, store.ErrPageNotReviewable) {
-			writeErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if req.BaseRevision == "" {
+		writeFailure(w, http.StatusPreconditionRequired, apperr.New(http.StatusPreconditionRequired, "page_revision_required", "fetch the page DOM and include its revision as base_revision"))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": updated.Summary,
-		"dom":     updated.DOM,
-	})
+	updated, err := s.orch.RerenderStoredPage(r.Context(), id, req.DOM, req.TargetLang, req.MarkReviewed, req.BaseRevision)
+	if err != nil {
+		if errors.Is(err, store.ErrPageNotReviewable) {
+			writeFailure(w, http.StatusConflict, err)
+			return
+		}
+		writeFailure(w, http.StatusInternalServerError, err)
+		return
+	}
+	writePageDocument(w, updated)
 }
 
 func (s *Server) handleReviewPage(w http.ResponseWriter, r *http.Request) {
@@ -964,23 +1002,27 @@ func (s *Server) handleReviewPage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid page id")
 		return
 	}
-	updated, err := s.orch.MarkPageReviewed(r.Context(), id)
+	var req struct {
+		BaseRevision string `json:"base_revision"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	updated, err := s.orch.MarkPageReviewed(r.Context(), id, req.BaseRevision)
 	if err != nil {
 		if errors.Is(err, store.ErrPageNotReviewable) {
-			writeErr(w, http.StatusConflict, err.Error())
+			writeFailure(w, http.StatusConflict, err)
 			return
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "page not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": updated.Summary,
-		"dom":     updated.DOM,
-	})
+	writePageDocument(w, updated)
 }
 
 func (s *Server) handleGetPersonas(w http.ResponseWriter, r *http.Request) {
@@ -1016,7 +1058,7 @@ func (s *Server) handleUpsertGlossary(w http.ResponseWriter, r *http.Request) {
 	}
 	var term store.GlossaryTerm
 	if err := json.NewDecoder(r.Body).Decode(&term); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
 		return
 	}
 	term.WorkID = workID
@@ -1025,7 +1067,7 @@ func (s *Server) handleUpsertGlossary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.UpsertGlossaryTerm(r.Context(), term); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1047,7 +1089,7 @@ func (s *Server) handleDeleteGlossary(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "glossary term not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "term_id": termID})
@@ -1061,13 +1103,13 @@ func (s *Server) handleUpsertCharacter(w http.ResponseWriter, r *http.Request) {
 	}
 	var ch store.Character
 	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
 		return
 	}
 	ch.WorkID = workID
 	id, err := s.store.UpsertCharacter(r.Context(), ch)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
@@ -1089,7 +1131,7 @@ func (s *Server) handleDeleteCharacter(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "character not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "character_id": charID})
@@ -1103,12 +1145,12 @@ func (s *Server) handleUpsertRelation(w http.ResponseWriter, r *http.Request) {
 	}
 	var rel store.CharacterRelation
 	if err := json.NewDecoder(r.Body).Decode(&rel); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeFailure(w, http.StatusBadRequest, err)
 		return
 	}
 	rel.WorkID = workID
 	if err := s.store.UpsertRelation(r.Context(), rel); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1144,7 +1186,7 @@ func (s *Server) handleDeleteRelation(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "relation not found")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "from_char_id": fromID, "to_char_id": toID})
@@ -1162,7 +1204,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			tok = strings.TrimSpace(r.Header.Get("X-Prism-Token"))
 		}
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(cfg.AdminToken)) != 1 {
-			writeErr(w, http.StatusUnauthorized, "unauthorized: valid X-Prism-Token or Bearer token required")
+			writeErr(w, http.StatusUnauthorized, "unauthorized: supply a valid X-Prism-Token or Authorization header")
 			return
 		}
 		next(w, r)
@@ -1193,11 +1235,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) handleServiceInfo(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
+func (s *Server) handleServiceInfo(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"service": "Prism-T Control Plane",
 		"api":     "/api/v1/health",
@@ -1211,5 +1249,39 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	writeJSON(w, status, apperr.New(status, "", msg))
+}
+
+func writeFailure(w http.ResponseWriter, fallback int, err error) {
+	if errors.Is(err, store.ErrPageConflict) {
+		err = apperr.New(http.StatusConflict, "page_conflict", store.ErrPageConflict.Error())
+	}
+	failure := apperr.From(err, fallback)
+	if failure.Code == "internal_error" {
+		log.Printf("request failed: %s", apperr.SafeMessage(err.Error()))
+		failure = apperr.New(failure.Status, failure.Code, "internal operation failed; see the prismtd log")
+	}
+	writeJSON(w, failure.Status, failure)
+}
+
+// ServeMux owns method matching and sets Allow; only replace its plain-text error body.
+type routeErrorWriter struct {
+	http.ResponseWriter
+	errorWritten bool
+}
+
+func (w *routeErrorWriter) WriteHeader(status int) {
+	w.errorWritten = status >= 400
+	if w.errorWritten {
+		writeErr(w.ResponseWriter, status, http.StatusText(status))
+	} else {
+		w.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (w *routeErrorWriter) Write(p []byte) (int, error) {
+	if w.errorWritten {
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
 }

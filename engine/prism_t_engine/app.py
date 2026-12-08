@@ -3,6 +3,9 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Literal
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import __version__
 from .models import warmup_models
 from .pipeline import (
@@ -14,7 +17,7 @@ from .pipeline import (
 )
 from .preprocess import detect_seam_split_need
 from .ocr_tps import get_ocr_runtime_status
-from .codec import decode_image_b64
+from .codec import InvalidImageError, decode_image_b64
 from .schemas import (
     AnalyzeOperationRequest,
     AnalyzeResponse,
@@ -33,6 +36,34 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Prism-T Engine", version=__version__, lifespan=_lifespan, openapi_url=None)
+
+
+def error_response(status: int, code: str, message: str, headers=None, detail=None) -> JSONResponse:
+    return JSONResponse({"code": code, "error": message, "detail": message if detail is None else detail},
+                        status_code=status, headers=headers)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(_request, exc: StarletteHTTPException):
+    codes = {404: "not_found", 405: "method_not_allowed", 410: "layout_expired", 422: "invalid_request"}
+    return error_response(exc.status_code, codes.get(exc.status_code, "engine_error"), str(exc.detail), exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request, exc: RequestValidationError):
+    detail = [{key: item[key] for key in ("loc", "type", "msg")} for item in exc.errors()]
+    reasons = [".".join(map(str, item["loc"])) + ": " + item["msg"] for item in detail[:4]]
+    return error_response(422, "invalid_request", "; ".join(reasons) or "invalid request", detail=detail)
+
+
+@app.exception_handler(InvalidImageError)
+async def image_error(_request, exc: InvalidImageError):
+    return error_response(422, "invalid_request", str(exc))
+
+
+@app.exception_handler(Exception)
+async def internal_error(_request, _exc: Exception):
+    return error_response(500, "engine_error", "compute engine operation failed; see the engine log")
 
 
 class SeamCheckRequest(BaseModel):

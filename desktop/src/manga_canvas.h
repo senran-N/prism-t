@@ -72,6 +72,10 @@ public:
         const std::vector<uint8_t>& comp_png,
         const std::vector<uint8_t>& clean_png = {}) noexcept;
 
+    bool has_layer(PageImageLayer layer) const noexcept;
+    bool set_page_layer(etch::Context* ctx, PageImageLayer layer, const etch::DecodedImage& image) noexcept;
+    bool set_composite_image(etch::Context* ctx, const std::vector<uint8_t>& bytes) noexcept;
+
     void set_synthetic_demo_page(etch::Context* ctx) noexcept;
 
     static PageDomModel make_demo_dom();

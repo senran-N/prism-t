@@ -111,6 +111,7 @@ type PageSummary struct {
 }
 
 type PageRecord struct {
+	Revision     string
 	Summary      PageSummary
 	Blake3Hash   string
 	DOM          dom.PageDOM
@@ -256,6 +257,15 @@ func (s *Store) migrate() error {
 		updated_at TEXT NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_pages_work_chap ON pages(work_id, chapter_title, page_index);
+
+	CREATE TABLE IF NOT EXISTS page_revisions (
+		page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+		revision INTEGER NOT NULL
+	);
+	CREATE TRIGGER IF NOT EXISTS advance_page_revision AFTER UPDATE ON pages BEGIN
+		INSERT INTO page_revisions(page_id, revision) VALUES(NEW.id, 1)
+		ON CONFLICT(page_id) DO UPDATE SET revision = revision + 1;
+	END;
 
 	CREATE TABLE IF NOT EXISTS patch_blobs (
 		hash TEXT PRIMARY KEY,
@@ -424,35 +434,21 @@ func (s *Store) RenameWork(ctx context.Context, workID int64, title string) (Wor
 }
 
 func (s *Store) DeleteWork(ctx context.Context, workID int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM works WHERE id = ?`, workID)
+	_, err := s.deleteAndPrunePatchBlobs(ctx, `DELETE FROM works WHERE id = ? RETURNING id`, workID)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
 	s.syncedWorks.Delete(workID)
-	return s.pruneOrphanPatchBlobs(ctx)
+	return nil
 }
 
 func (s *Store) DeletePage(ctx context.Context, pageID int64) (int64, error) {
-	var workID int64
-	if err := s.readDB.QueryRowContext(ctx, `SELECT work_id FROM pages WHERE id = ?`, pageID).Scan(&workID); err != nil {
-		return 0, err
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM pages WHERE id = ?`, pageID); err != nil {
-		return 0, err
-	}
-	if err := s.pruneOrphanPatchBlobs(ctx); err != nil {
-		return 0, err
-	}
-	return workID, nil
+	return s.deleteAndPrunePatchBlobs(ctx, `DELETE FROM pages WHERE id = ? RETURNING work_id`, pageID)
 }
 
 func (s *Store) ListComicSources(ctx context.Context) ([]ComicSource, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, name, kind, base_url, headers_json, default_profile, created_at
+		SELECT id, name, kind, base_url, default_profile, created_at
 		FROM comic_sources ORDER BY id DESC
 	`)
 	if err != nil {
@@ -462,16 +458,26 @@ func (s *Store) ListComicSources(ctx context.Context) ([]ComicSource, error) {
 	var out []ComicSource
 	for rows.Next() {
 		var cs ComicSource
-		var hdrJSON string
-		if err := rows.Scan(&cs.ID, &cs.Name, &cs.Kind, &cs.BaseURL, &hdrJSON, &cs.DefaultProfile, &cs.CreatedAt); err != nil {
+		if err := rows.Scan(&cs.ID, &cs.Name, &cs.Kind, &cs.BaseURL, &cs.DefaultProfile, &cs.CreatedAt); err != nil {
 			return nil, err
-		}
-		if hdrJSON != "" && hdrJSON != "{}" {
-			_ = json.Unmarshal([]byte(hdrJSON), &cs.Headers)
 		}
 		out = append(out, cs)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) GetComicSource(ctx context.Context, id int64) (ComicSource, error) {
+	var cs ComicSource
+	var headerJSON string
+	err := s.readDB.QueryRowContext(ctx, `SELECT id, name, kind, base_url, headers_json, default_profile, created_at
+		FROM comic_sources WHERE id = ?`, id).Scan(&cs.ID, &cs.Name, &cs.Kind, &cs.BaseURL, &headerJSON, &cs.DefaultProfile, &cs.CreatedAt)
+	if err != nil {
+		return ComicSource{}, err
+	}
+	if err := json.Unmarshal([]byte(headerJSON), &cs.Headers); err != nil {
+		return ComicSource{}, fmt.Errorf("read saved source headers: %w", err)
+	}
+	return cs, nil
 }
 
 func (s *Store) CreateComicSource(ctx context.Context, cs ComicSource) (ComicSource, error) {
@@ -585,7 +591,7 @@ func dehydratePageDOM(pageDOM dom.PageDOM) (dom.PageDOM, []patchBlobEntry) {
 	return slim, blobs
 }
 
-func (s *Store) hydratePageDOM(ctx context.Context, pageDOM *dom.PageDOM) error {
+func hydratePageDOM(ctx context.Context, tx *sql.Tx, pageDOM *dom.PageDOM) error {
 	if pageDOM == nil || len(pageDOM.Nodes) == 0 {
 		return nil
 	}
@@ -620,7 +626,7 @@ func (s *Store) hydratePageDOM(ctx context.Context, pageDOM *dom.PageDOM) error 
 		for i, h := range chunk {
 			args[i] = h
 		}
-		rows, err := s.readDB.QueryContext(ctx, `SELECT hash, data FROM patch_blobs WHERE hash IN (`+placeholders+`)`, args...)
+		rows, err := tx.QueryContext(ctx, `SELECT hash, data FROM patch_blobs WHERE hash IN (`+placeholders+`)`, args...)
 		if err != nil {
 			return fmt.Errorf("query patch_blobs: %w", err)
 		}
@@ -724,88 +730,30 @@ func syncPageDialogueTurnsTx(ctx context.Context, tx *sql.Tx, pageID, workID int
 	return nil
 }
 
-func (s *Store) pruneOrphanPatchBlobs(ctx context.Context) error {
-	var pageCount int
-	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&pageCount); err != nil {
-		return err
-	}
-	if pageCount == 0 {
-		_, err := s.db.ExecContext(ctx, `DELETE FROM patch_blobs`)
-		return err
-	}
-	rows, err := s.readDB.QueryContext(ctx, `SELECT dom_json FROM pages`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	live := make(map[string]bool)
-	type slimPatchDOM struct {
-		Nodes []struct {
-			Patches dom.PatchLayers `json:"patches"`
-		} `json:"nodes"`
-	}
-	for rows.Next() {
-		var domStr string
-		if err := rows.Scan(&domStr); err != nil {
-			return err
-		}
-		if !strings.Contains(domStr, blobRefPrefix) {
-			continue
-		}
-		var sd slimPatchDOM
-		if err := json.Unmarshal([]byte(domStr), &sd); err != nil {
-			continue
-		}
-		for i := range sd.Nodes {
-			for _, fp := range patchLayerFieldPtrs(&sd.Nodes[i].Patches) {
-				if strings.HasPrefix(*fp, blobRefPrefix) {
-					live[strings.TrimPrefix(*fp, blobRefPrefix)] = true
-				}
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	blobRows, err := s.readDB.QueryContext(ctx, `SELECT hash FROM patch_blobs`)
-	if err != nil {
-		return err
-	}
-	defer blobRows.Close()
-	var dead []string
-	for blobRows.Next() {
-		var h string
-		if err := blobRows.Scan(&h); err != nil {
-			return err
-		}
-		if !live[h] {
-			dead = append(dead, h)
-		}
-	}
-	if err := blobRows.Err(); err != nil {
-		return err
-	}
-	if len(dead) == 0 {
-		return nil
-	}
+func (s *Store) deleteAndPrunePatchBlobs(ctx context.Context, deleteSQL string, id int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `DELETE FROM patch_blobs WHERE hash = ?`)
+	var workID int64
+	if err := tx.QueryRowContext(ctx, deleteSQL, id).Scan(&workID); err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `
+		DELETE FROM patch_blobs WHERE hash NOT IN (
+			SELECT substr(layer.atom, ?)
+			FROM pages, json_each(pages.dom_json, '$.nodes') AS node,
+			     json_tree(node.value, '$.patches') AS layer
+			WHERE layer.type = 'text' AND layer.atom GLOB ?
+		)`, len(blobRefPrefix)+1, blobRefPrefix+"*")
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("prune orphan patch blobs: %w", err)
 	}
-	defer stmt.Close()
-	for _, h := range dead {
-		if _, err := stmt.ExecContext(ctx, h); err != nil {
-			return err
-		}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
-	return tx.Commit()
+	return workID, nil
 }
 
 func (s *Store) SavePage(
@@ -900,9 +848,23 @@ func (s *Store) savePageProgress(ctx context.Context, workID int64, chapter stri
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE pages
-		SET dom_json=json_set(dom_json,?,json(?)),updated_at=?
-		WHERE work_id=? AND chapter_title=? AND page_index=?`, "$."+field, string(payload), time.Now().UTC().Format(time.RFC3339), workID, chapter, pageIndex)
+	const query = `UPDATE pages SET dom_json=json_set(dom_json,?,json(?)),updated_at=?
+		WHERE work_id=? AND chapter_title=? AND page_index=?`
+	args := []any{"$." + field, string(payload), time.Now().UTC().Format(time.RFC3339), workID, chapter, pageIndex}
+	if edit, _ := ctx.Value(pageEditKey{}).(*pageEdit); edit != nil {
+		return s.writePage(ctx, edit.id, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, query+" AND id=?", append(args, edit.id)...)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err == nil && n != 1 {
+				return ErrPageConflict
+			}
+			return err
+		})
+	}
+	_, err = s.db.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -921,85 +883,79 @@ func (s *Store) UpdatePageDOMAndStatus(
 	needsRev := computeNeedsReview(pageDOM, status)
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return s.writePage(ctx, pageID, func(tx *sql.Tx) error {
 
-	var workID int64
-	var chapterTitle string
-	var pageIndex int
-	if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index FROM pages WHERE id = ?`, pageID).Scan(&workID, &chapterTitle, &pageIndex); err != nil {
-		return err
-	}
-	if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
-		return err
-	}
+		var workID int64
+		var chapterTitle string
+		var pageIndex int
+		if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index FROM pages WHERE id = ?`, pageID).Scan(&workID, &chapterTitle, &pageIndex); err != nil {
+			return err
+		}
+		if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
+			return err
+		}
 
-	if compositePNG != nil {
-		_, err = tx.ExecContext(ctx, `
+		if compositePNG != nil {
+			_, err = tx.ExecContext(ctx, `
 			UPDATE pages SET
 				width = ?, height = ?, format_profile = ?,
 				status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
 				dom_json = ?, composite_png = ?, updated_at = ?
 			WHERE id = ?
 		`, pageDOM.Width, pageDOM.Height, pageDOM.FormatProfile,
-			status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio,
-			string(domBytes), compositePNG, now, pageID)
-	} else {
-		_, err = tx.ExecContext(ctx, `
+				status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio,
+				string(domBytes), compositePNG, now, pageID)
+		} else {
+			_, err = tx.ExecContext(ctx, `
 			UPDATE pages SET
 				width = ?, height = ?, format_profile = ?,
 				status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
 				dom_json = ?, updated_at = ?
 			WHERE id = ?
 		`, pageDOM.Width, pageDOM.Height, pageDOM.FormatProfile,
-			status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio,
-			string(domBytes), now, pageID)
-	}
-	if err != nil {
-		return err
-	}
-	if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
-		return err
-	}
-	return tx.Commit()
+				status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio,
+				string(domBytes), now, pageID)
+		}
+		if err != nil {
+			return err
+		}
+		if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Store) MarkPageReviewed(ctx context.Context, pageID int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return s.writePage(ctx, pageID, func(tx *sql.Tx) error {
 
-	var page PageRecord
-	var domBytes []byte
-	var hasComposite bool
-	if err := tx.QueryRowContext(ctx, `SELECT status, dom_json, coalesce(length(composite_png),0)>0 FROM pages WHERE id=?`, pageID).
-		Scan(&page.Summary.Status, &domBytes, &hasComposite); err != nil {
-		return err
-	}
-	if err := json.Unmarshal(domBytes, &page.DOM); err != nil {
-		return err
-	}
-	if !hasComposite || !page.HasCompletedTranslation() {
-		return ErrPageNotReviewable
-	}
-	for i := range page.DOM.Nodes {
-		page.DOM.Nodes[i].Uncertainty.NeedsReview = false
-	}
-	page.DOM.Metrics.NeedsReviewNodes = 0
-	domBytes, err = json.Marshal(page.DOM)
-	if err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE pages SET status='reviewed', needs_review=0, dom_json=?, updated_at=? WHERE id=?`,
-		string(domBytes), time.Now().UTC().Format(time.RFC3339), pageID); err != nil {
-		return err
-	}
-	return tx.Commit()
+		var page PageRecord
+		var domBytes []byte
+		var hasComposite bool
+		if err := tx.QueryRowContext(ctx, `SELECT status, dom_json, coalesce(length(composite_png),0)>0 FROM pages WHERE id=?`, pageID).
+			Scan(&page.Summary.Status, &domBytes, &hasComposite); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(domBytes, &page.DOM); err != nil {
+			return err
+		}
+		if !hasComposite || !page.HasCompletedTranslation() {
+			return ErrPageNotReviewable
+		}
+		for i := range page.DOM.Nodes {
+			page.DOM.Nodes[i].Uncertainty.NeedsReview = false
+		}
+		page.DOM.Metrics.NeedsReviewNodes = 0
+		domBytes, err := json.Marshal(page.DOM)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE pages SET status='reviewed', needs_review=0, dom_json=?, updated_at=? WHERE id=?`,
+			string(domBytes), time.Now().UTC().Format(time.RFC3339), pageID); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.PageDOM, compositePNG []byte, markReviewed bool) error {
@@ -1008,87 +964,112 @@ func (s *Store) UpdatePageRender(ctx context.Context, pageID int64, pageDOM dom.
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return s.writePage(ctx, pageID, func(tx *sql.Tx) error {
 
-	var workID int64
-	var chapterTitle string
-	var pageIndex int
-	var previous PageRecord
-	var storedDOM []byte
-	if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index, status, dom_json FROM pages WHERE id = ?`, pageID).
-		Scan(&workID, &chapterTitle, &pageIndex, &previous.Summary.Status, &storedDOM); err != nil {
-		return err
-	}
-	if err := json.Unmarshal(storedDOM, &previous.DOM); err != nil {
-		return err
-	}
-	status := "translated"
-	if previous.Summary.Status != "render_pending" && !previous.HasCompletedTranslation() {
-		if allTargetsResolved(pageDOM) {
-			pageDOM.TranslationProgress = nil
-		} else {
-			status = "translation_pending"
+		var workID int64
+		var chapterTitle string
+		var pageIndex int
+		var previous PageRecord
+		var storedDOM []byte
+		if err := tx.QueryRowContext(ctx, `SELECT work_id, chapter_title, page_index, status, dom_json FROM pages WHERE id = ?`, pageID).
+			Scan(&workID, &chapterTitle, &pageIndex, &previous.Summary.Status, &storedDOM); err != nil {
+			return err
 		}
-	}
-	if markReviewed {
-		if status != "translated" || pageDOM.TranslationProgress != nil {
-			return ErrPageNotReviewable
+		if err := json.Unmarshal(storedDOM, &previous.DOM); err != nil {
+			return err
 		}
-		status = "reviewed"
-	}
-	needsRev := computeNeedsReview(pageDOM, status)
-	slimDOM, blobs := dehydratePageDOM(pageDOM)
-	domBytes, err := json.Marshal(slimDOM)
-	if err != nil {
-		return err
-	}
-	if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+		status := "translated"
+		if previous.Summary.Status != "render_pending" && !previous.HasCompletedTranslation() {
+			if allTargetsResolved(pageDOM) {
+				pageDOM.TranslationProgress = nil
+			} else {
+				status = "translation_pending"
+			}
+		}
+		if markReviewed {
+			if status != "translated" || pageDOM.TranslationProgress != nil {
+				return ErrPageNotReviewable
+			}
+			status = "reviewed"
+		}
+		needsRev := computeNeedsReview(pageDOM, status)
+		slimDOM, blobs := dehydratePageDOM(pageDOM)
+		domBytes, err := json.Marshal(slimDOM)
+		if err != nil {
+			return err
+		}
+		if err := insertPatchBlobsTx(ctx, tx, blobs); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 		UPDATE pages SET
 			status = ?, needs_review = ?, total_nodes = ?, bit_exact_ratio = ?,
 			dom_json = ?, composite_png = ?, updated_at = ?
 		WHERE id = ?
 	`, status, needsRev, len(pageDOM.Nodes), pageDOM.Metrics.BitExactUnmaskedRatio, string(domBytes), compositePNG, now, pageID); err != nil {
-		return err
+			return err
+		}
+		if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// PageImage reads only the displayed pixels. A page without a composite is shown as raw.
+func (s *Store) PageImage(ctx context.Context, pageID int64, composite bool) ([]byte, bool, error) {
+	query := "SELECT raw_png, 0 FROM pages WHERE id = ?"
+	if composite {
+		query = `SELECT CASE WHEN length(composite_png) > 0 THEN composite_png ELSE raw_png END,
+			coalesce(length(composite_png), 0) = 0 FROM pages WHERE id = ?`
 	}
-	if err := syncPageDialogueTurnsTx(ctx, tx, pageID, workID, chapterTitle, pageIndex, pageDOM); err != nil {
-		return err
-	}
-	return tx.Commit()
+	var pixels []byte
+	var rawFallback bool
+	err := s.readDB.QueryRowContext(ctx, query, pageID).Scan(&pixels, &rawFallback)
+	return pixels, rawFallback, err
 }
 
 func (s *Store) GetPage(ctx context.Context, pageID int64) (PageRecord, error) {
+	edit, _ := ctx.Value(pageEditKey{}).(*pageEdit)
+	if edit != nil {
+		edit.mu.Lock()
+		defer edit.mu.Unlock()
+	}
 	var rec PageRecord
 	var needsRev int
 	var domStr string
-	err := s.readDB.QueryRowContext(ctx, `
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PageRecord{}, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `
 		SELECT id, work_id, chapter_title, page_index, filename, blake3_hash,
 		       width, height, format_profile, status, needs_review, total_nodes,
-		       bit_exact_ratio, dom_json, raw_png, composite_png, updated_at
+		       bit_exact_ratio, dom_json, raw_png, composite_png, updated_at, `+pageRevisionSQL+`
 		FROM pages WHERE id = ?
 	`, pageID).Scan(
 		&rec.Summary.ID, &rec.Summary.WorkID, &rec.Summary.ChapterTitle, &rec.Summary.PageIndex,
 		&rec.Summary.Filename, &rec.Blake3Hash, &rec.Summary.Width, &rec.Summary.Height,
 		&rec.Summary.FormatProfile, &rec.Summary.Status, &needsRev, &rec.Summary.TotalNodes,
-		&rec.Summary.BitExactUnmaskedRatio, &domStr, &rec.RawPNG, &rec.CompositePNG, &rec.Summary.UpdatedAt,
+		&rec.Summary.BitExactUnmaskedRatio, &domStr, &rec.RawPNG, &rec.CompositePNG, &rec.Summary.UpdatedAt, &rec.Revision,
 	)
 	if err != nil {
 		return PageRecord{}, err
+	}
+	if edit != nil {
+		if err := edit.check(pageID, rec.Revision); err != nil {
+			return PageRecord{}, err
+		}
 	}
 	rec.Summary.NeedsReview = needsRev != 0
 	if err := json.Unmarshal([]byte(domStr), &rec.DOM); err != nil {
 		return PageRecord{}, fmt.Errorf("unmarshal PageDOM: %w", err)
 	}
-	if err := s.hydratePageDOM(ctx, &rec.DOM); err != nil {
+	if err := hydratePageDOM(ctx, tx, &rec.DOM); err != nil {
 		return PageRecord{}, fmt.Errorf("hydrate PageDOM: %w", err)
 	}
-	return rec, nil
+	return rec, tx.Commit()
 }
 
 func (s *Store) ListPages(ctx context.Context, workID int64, onlyReview bool) ([]PageSummary, error) {

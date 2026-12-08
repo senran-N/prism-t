@@ -47,19 +47,28 @@ func NewDeferredSupervisor(client *Client) *Supervisor {
 	}
 }
 
-// ResolveEnginePython locates the Python executable for prism-t-engine in priority order:
-// 1. Installed user runtime venv under <dataDir>/runtime/venv
-// 2. Development repository venv under <engineDir>/.venv
-func ResolveEnginePython(dataDir, engineDir string) (pythonPath, profile string, ok bool) {
-	pyRel := filepath.Join("bin", "python")
+func VenvPython(venv string) string {
 	if runtime.GOOS == "windows" {
-		pyRel = filepath.Join("Scripts", "python.exe")
+		return filepath.Join(venv, "Scripts", "python.exe")
 	}
+	return filepath.Join(venv, "bin", "python")
+}
 
+// ResolveEnginePython prefers the activated profile, then the legacy install, then a development venv.
+func ResolveEnginePython(dataDir, engineDir string) (pythonPath, profile string, ok bool) {
 	if d := strings.TrimSpace(dataDir); d != "" {
+		if raw, err := os.ReadFile(filepath.Join(d, "runtime", "active-profile")); err == nil {
+			p := strings.TrimSpace(string(raw))
+			if p == "cuda" || p == "cpu" {
+				cand := VenvPython(filepath.Join(d, "runtime", "profiles", p))
+				if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() {
+					return cand, p, true
+				}
+			}
+		}
 		installingMarker := filepath.Join(d, "runtime", ".installing")
-		if _, mErr := os.Stat(installingMarker); mErr != nil {
-			cand := filepath.Join(d, "runtime", "venv", pyRel)
+		if _, mErr := os.Stat(installingMarker); os.IsNotExist(mErr) {
+			cand := VenvPython(filepath.Join(d, "runtime", "venv"))
 			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 				prof := "installed"
 				if raw, rErr := os.ReadFile(filepath.Join(d, "runtime", "profile.txt")); rErr == nil {
@@ -73,7 +82,7 @@ func ResolveEnginePython(dataDir, engineDir string) (pythonPath, profile string,
 	}
 
 	if e := strings.TrimSpace(engineDir); e != "" {
-		cand := filepath.Join(e, ".venv", pyRel)
+		cand := VenvPython(filepath.Join(e, ".venv"))
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand, "dev", true
 		}

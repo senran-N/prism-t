@@ -122,7 +122,7 @@ func ValidateProxyURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid proxy_url %q: %w", raw, err)
+		return "", fmt.Errorf("invalid proxy_url")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	switch scheme {
@@ -130,8 +130,8 @@ func ValidateProxyURL(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported proxy_url scheme %q (valid: http, https, socks5, socks5h)", u.Scheme)
 	}
-	if strings.TrimSpace(u.Host) == "" {
-		return "", fmt.Errorf("proxy_url %q is missing host", raw)
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return "", fmt.Errorf("proxy_url is missing host")
 	}
 	u.Scheme = scheme
 	return u.String(), nil

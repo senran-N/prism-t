@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -17,7 +18,6 @@ var (
 	procSetupSetInformationJobObject = setupKernel32DLL.NewProc("SetInformationJobObject")
 	procSetupAssignProcessToJob      = setupKernel32DLL.NewProc("AssignProcessToJobObject")
 	procSetupTerminateJobObject      = setupKernel32DLL.NewProc("TerminateJobObject")
-	procSetupGetProcessIoCounters    = setupKernel32DLL.NewProc("GetProcessIoCounters")
 )
 
 const (
@@ -117,20 +117,4 @@ func (t *setupProcessTree) Close() {
 	_ = syscall.CloseHandle(syscall.Handle(handle))
 }
 
-func readSetupProcessWriteBytes(proc *os.Process) (uint64, bool) {
-	if proc == nil || proc.Pid <= 0 {
-		return 0, false
-	}
-	pHandle, err := syscall.OpenProcess(setupProcessQueryLimitedInformation, false, uint32(proc.Pid))
-	if err != nil {
-		return 0, false
-	}
-	defer syscall.CloseHandle(pHandle)
-
-	var counters setupIOCounters
-	r1, _, _ := procSetupGetProcessIoCounters.Call(uintptr(pHandle), uintptr(unsafe.Pointer(&counters)))
-	if r1 == 0 {
-		return 0, false
-	}
-	return counters.WriteTransferCount, true
-}
+func configureSetupProcessGroup(_ *exec.Cmd) {}

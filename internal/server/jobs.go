@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/engine"
 )
 
@@ -19,6 +20,7 @@ type JobUnitState struct {
 	Stage     string `json:"stage"` // queued | downloading | analyzing | analyzed | translating | rendering | page_done | failed
 	UpdatedAt string `json:"updated_at"`
 	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 // JobLogEntry records a timestamped observability event for a translation job.
@@ -35,6 +37,7 @@ type JobSnapshot struct {
 	ID              string         `json:"id"`
 	Version         uint64         `json:"version"`
 	Status          string         `json:"status"`
+	CancelRequested bool           `json:"cancel_requested,omitempty"`
 	SourceKind      string         `json:"source_kind,omitempty"`
 	WorkTitle       string         `json:"work_title"`
 	ChapterTitle    string         `json:"chapter_title"`
@@ -51,6 +54,7 @@ type JobSnapshot struct {
 	AvgPageMS       int64          `json:"avg_page_ms,omitempty"`
 	EtaMS           int64          `json:"eta_ms,omitempty"`
 	Error           string         `json:"error,omitempty"`
+	ErrorCode       string         `json:"error_code,omitempty"`
 	StartedAt       string         `json:"started_at"`
 	UpdatedAt       string         `json:"updated_at"`
 	ElapsedMS       int64          `json:"elapsed_ms"`
@@ -170,7 +174,7 @@ func appendJobLog(snap *JobSnapshot, now time.Time, stage, filename, level, msg 
 	}
 }
 
-func upsertUnitLocked(snap *JobSnapshot, now time.Time, idx int, filename, stage string, pageID int64, unitErr string) {
+func upsertUnitLocked(snap *JobSnapshot, now time.Time, idx int, filename, stage string, pageID int64, failure *apperr.Error) {
 	if idx < 0 {
 		return
 	}
@@ -186,8 +190,8 @@ func upsertUnitLocked(snap *JobSnapshot, now time.Time, idx int, filename, stage
 			if pageID > 0 {
 				snap.Units[i].PageID = pageID
 			}
-			if unitErr != "" {
-				snap.Units[i].Error = unitErr
+			if failure != nil {
+				snap.Units[i].Error, snap.Units[i].ErrorCode = failure.Message, failure.Code
 			}
 			snap.Units[i].UpdatedAt = nowStr
 			return
@@ -199,14 +203,17 @@ func upsertUnitLocked(snap *JobSnapshot, now time.Time, idx int, filename, stage
 	if stage == "" {
 		stage = "queued"
 	}
-	snap.Units = append(snap.Units, JobUnitState{
+	unit := JobUnitState{
 		Index:     idx,
 		Filename:  filename,
 		PageID:    pageID,
 		Stage:     stage,
 		UpdatedAt: nowStr,
-		Error:     unitErr,
-	})
+	}
+	if failure != nil {
+		unit.Error, unit.ErrorCode = failure.Message, failure.Code
+	}
+	snap.Units = append(snap.Units, unit)
 }
 
 func updateThroughputLocked(tj *trackedJob, now time.Time) {
@@ -333,7 +340,7 @@ func (m *jobManager) Update(id string, ev engine.TranslateProgressEvent) {
 		tj.snap.CompletedUnits = ev.CompletedUnits
 	}
 	if ev.Filename != "" || ev.Stage == "page_done" || ev.Stage == "analyzing" || ev.Stage == "analyzed" || ev.Stage == "translating" || ev.Stage == "rendering" {
-		upsertUnitLocked(&tj.snap, now, ev.UnitIndex, ev.Filename, ev.Stage, ev.PageID, "")
+		upsertUnitLocked(&tj.snap, now, ev.UnitIndex, ev.Filename, ev.Stage, ev.PageID, nil)
 	}
 
 	// Avoid letting a background parallel worker overwrite a higher-priority foreground causal stage
@@ -395,9 +402,9 @@ func (m *jobManager) RecordUnitError(id string, index int, filename string, page
 		return
 	}
 	now := time.Now()
-	msg := pageErr.Error()
-	upsertUnitLocked(&tj.snap, now, index, filename, "failed", 0, msg)
-	appendJobLog(&tj.snap, now, "failed", filename, "err", fmt.Sprintf("页面失败 (%s): %s", filename, msg))
+	failure := apperr.From(pageErr, 500)
+	upsertUnitLocked(&tj.snap, now, index, filename, "failed", 0, failure)
+	appendJobLog(&tj.snap, now, "failed", filename, "err", fmt.Sprintf("页面失败 (%s): %s", filename, failure.Message))
 	m.version++
 	tj.snap.Version = m.version
 	tj.snap.UpdatedAt = now.Format(time.RFC3339)
@@ -433,7 +440,7 @@ func (m *jobManager) MarkDownloaded(id string, downloaded, total int, filename s
 	if tj.snap.CurrentStage == "queued" || tj.snap.CurrentStage == "downloading" {
 		tj.snap.CurrentStage = "downloading"
 		tj.snap.CurrentFile = filename
-		tj.snap.Message = fmt.Sprintf("已下载 %d/%d · 已译完 %d/%d", tj.snap.DownloadedUnits, tj.snap.TotalUnits, tj.snap.CompletedUnits, tj.snap.TotalUnits)
+		tj.snap.Message = fmt.Sprintf("已下载 %d/%d · 已处理 %d/%d", tj.snap.DownloadedUnits, tj.snap.TotalUnits, tj.snap.CompletedUnits, tj.snap.TotalUnits)
 	}
 	m.version++
 	tj.snap.Version = m.version
@@ -463,6 +470,7 @@ func (m *jobManager) Finish(id string, workID int64, pageIDs []int64, runErr err
 		tj.snap.Status = "completed"
 		tj.snap.CurrentStage = "done"
 		tj.snap.Error = ""
+		tj.snap.ErrorCode = ""
 		tj.snap.EtaMS = 0
 		tj.snap.Message = fmt.Sprintf("全部 %d 页处理完成", len(tj.snap.PageIDs))
 		for i := range tj.snap.Units {
@@ -474,17 +482,20 @@ func (m *jobManager) Finish(id string, workID int64, pageIDs []int64, runErr err
 	case errors.Is(runErr, context.Canceled):
 		tj.snap.Status = "canceled"
 		tj.snap.CurrentStage = "canceled"
-		tj.snap.Error = runErr.Error()
+		tj.snap.Error = "operation canceled"
+		tj.snap.ErrorCode = "canceled"
 		tj.snap.EtaMS = 0
 		tj.snap.Message = "任务已中止"
 		appendJobLog(&tj.snap, now, "canceled", "", "warn", tj.snap.Message)
 	default:
 		tj.snap.Status = "failed"
 		tj.snap.CurrentStage = "failed"
-		tj.snap.Error = runErr.Error()
+		failure := apperr.From(runErr, 500)
+		tj.snap.Error = failure.Message
+		tj.snap.ErrorCode = failure.Code
 		tj.snap.EtaMS = 0
-		tj.snap.Message = runErr.Error()
-		appendJobLog(&tj.snap, now, "failed", tj.snap.CurrentFile, "err", runErr.Error())
+		tj.snap.Message = failure.Message
+		appendJobLog(&tj.snap, now, "failed", tj.snap.CurrentFile, "err", failure.Message)
 	}
 	m.version++
 	tj.snap.Version = m.version
@@ -500,8 +511,9 @@ func (m *jobManager) Cancel(id string) (JobSnapshot, bool) {
 	if !ok {
 		return JobSnapshot{}, false
 	}
-	if tj.snap.Status == "running" && tj.cancel != nil {
+	if tj.snap.Status == "running" && tj.cancel != nil && !tj.snap.CancelRequested {
 		now := time.Now()
+		tj.snap.CancelRequested = true
 		tj.snap.Message = "正在中止任务..."
 		tj.snap.UpdatedAt = now.Format(time.RFC3339)
 		appendJobLog(&tj.snap, now, "canceling", "", "warn", "用户请求中止任务")

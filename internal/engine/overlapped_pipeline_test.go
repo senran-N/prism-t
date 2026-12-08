@@ -1249,7 +1249,7 @@ func TestRetranslateAndRerenderRescueUnrestoredLayoutDetectedPage(t *testing.T) 
 	cfg.LLMVision = false
 	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, &causalStreamBackend{}))
 
-	rec, err := orch.RetranslateStoredPage(context.Background(), pageID, "zh-CN")
+	rec, err := orch.RetranslateStoredPage(context.Background(), pageID, "zh-CN", "")
 	if err != nil {
 		t.Fatalf("RetranslateStoredPage failed: %v", err)
 	}
@@ -1264,7 +1264,7 @@ func TestRetranslateAndRerenderRescueUnrestoredLayoutDetectedPage(t *testing.T) 
 	}
 
 	// Second retranslate on the now-restored page must NOT re-run /v1/analyze
-	if _, err := orch.RetranslateStoredPage(context.Background(), pageID, "zh-CN"); err != nil {
+	if _, err := orch.RetranslateStoredPage(context.Background(), pageID, "zh-CN", ""); err != nil {
 		t.Fatalf("second RetranslateStoredPage failed: %v", err)
 	}
 	if analyzeCalls.Load() != 1 {
@@ -1279,7 +1279,7 @@ func TestRetranslateAndRerenderRescueUnrestoredLayoutDetectedPage(t *testing.T) 
 	editedDOM := unrestoredDOM
 	editedDOM.Nodes = append([]dom.TextNode(nil), unrestoredDOM.Nodes...)
 	editedDOM.Nodes[0].TargetText = "不对…"
-	rec2, err := orch.RerenderStoredPage(context.Background(), pageID2, editedDOM, "zh-CN", false)
+	rec2, err := orch.RerenderStoredPage(context.Background(), pageID2, editedDOM, "zh-CN", false, "")
 	if err != nil {
 		t.Fatalf("RerenderStoredPage rescue failed: %v", err)
 	}

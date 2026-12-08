@@ -124,7 +124,7 @@ func TestDiscoverAndResolvePiModelPresets(t *testing.T) {
 	}
 }
 
-func TestLLMMaxConcurrencyClampingAndLegacySettingsUpgrade(t *testing.T) {
+func TestLLMMaxConcurrencyValidationAndLegacySettingsUpgrade(t *testing.T) {
 	// 1. Legacy settings.json without llm_max_concurrency or preserve_art_text defaults cleanly to 8 / false
 	path := filepath.Join(t.TempDir(), "legacy-settings.json")
 	legacyJSON := `{
@@ -149,7 +149,7 @@ func TestLLMMaxConcurrencyClampingAndLegacySettingsUpgrade(t *testing.T) {
 		t.Fatalf("expected legacy PreserveArtText=false, got true")
 	}
 
-	// 2. Clamping [1, 16] and zero fallback to default 8
+	// An out-of-range edit must not partially update the running settings.
 	cfg := Default()
 	cfg.LLMMaxConcurrency = 0
 	rs := SettingsFromConfig(cfg)
@@ -159,11 +159,8 @@ func TestLLMMaxConcurrencyClampingAndLegacySettingsUpgrade(t *testing.T) {
 
 	rs.LLMMaxConcurrency = 99
 	rs.PreserveArtText = true
-	if err := ApplyRuntimeSettings(&cfg, rs); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.LLMMaxConcurrency != 16 || !cfg.PreserveArtText {
-		t.Fatalf("expected clamped LLMMaxConcurrency=16 and PreserveArtText=true, got %d / %v", cfg.LLMMaxConcurrency, cfg.PreserveArtText)
+	if err := ApplyRuntimeSettings(&cfg, rs); err == nil || cfg.LLMMaxConcurrency != 0 || cfg.PreserveArtText {
+		t.Fatal("invalid concurrency applied")
 	}
 
 	rs.LLMMaxConcurrency = 1
@@ -183,5 +180,20 @@ func TestLLMMaxConcurrencyClampingAndLegacySettingsUpgrade(t *testing.T) {
 	t.Setenv("PRISM_T_LLM_MAX_CONCURRENCY", "6")
 	if got := Default().LLMMaxConcurrency; got != 6 {
 		t.Fatalf("expected PRISM_T_LLM_MAX_CONCURRENCY=6 to take precedence, got %d", got)
+	}
+}
+
+func TestCLIEndpointOverrideUsesOnlyAMatchingCredential(t *testing.T) {
+	t.Setenv("PRISM_T_LLM_BASE_URL", "https://env.example/v1")
+	t.Setenv("PRISM_T_LLM_API_KEY", "environment-key")
+	cfg := Config{LLMBaseURL: "https://saved.example/v1", LLMAPIKey: "saved-key"}
+	if err := cfg.SetLLMEndpoint("https://SAVED.example/v1/"); err != nil || cfg.LLMAPIKey != "saved-key" {
+		t.Fatal("same normalized endpoint lost its saved key")
+	}
+	if err := cfg.SetLLMEndpoint("https://new.example/v1"); err != nil || cfg.LLMAPIKey != "" {
+		t.Fatal("unrelated endpoint reused a credential")
+	}
+	if err := cfg.SetLLMEndpoint("https://env.example/v1"); err != nil || cfg.LLMAPIKey != "environment-key" {
+		t.Fatal("the explicitly configured environment endpoint did not receive its own key")
 	}
 }
