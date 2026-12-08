@@ -133,7 +133,16 @@ def ort_provider_specs(providers: Sequence[str]) -> list:
     return specs
 
 
-_ORT_PINNED_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prism-ort")
+def _prepare_ort_thread() -> None:
+    import torch
+
+    # A third-party OCR session may already have initialized ORT with its default FP mode.
+    torch.set_flush_denormal(True)
+
+
+_ORT_PINNED_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="prism-ort", initializer=_prepare_ort_thread
+)
 _TORCH_CUDA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prism-cuda")
 _T = TypeVar("_T")
 
@@ -161,8 +170,17 @@ def create_ort_session(model_file: str | Path, providers: Sequence[str] | None =
     options.inter_op_num_threads = 1
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    # The setting applies to the session creator and ORT's worker threads.
+    # Create on the inference thread too: subnormal convolution values are very slow on x86.
+    options.add_session_config_entry("session.set_denormal_as_zero", "1")
+
+    def open_session(providers):
+        return run_ort_on_pinned_thread(
+            lambda: ort.InferenceSession(str(model_file), sess_options=options, providers=providers)
+        )
+
     try:
-        return ort.InferenceSession(str(model_file), sess_options=options, providers=ort_provider_specs(resolved))
+        return open_session(ort_provider_specs(resolved))
     except Exception as exc:
         if resolved != ("CPUExecutionProvider",):
             logging.getLogger("uvicorn.error").warning(
@@ -171,7 +189,7 @@ def create_ort_session(model_file: str | Path, providers: Sequence[str] | None =
                 model_file,
                 exc,
             )
-            return ort.InferenceSession(str(model_file), sess_options=options, providers=["CPUExecutionProvider"])
+            return open_session(["CPUExecutionProvider"])
         raise
 
 

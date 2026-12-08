@@ -4,6 +4,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import platform
 import threading
 
 import pytest
@@ -11,6 +12,28 @@ import pytest
 from prism_t_engine import models
 from prism_t_engine.source_ocr import source_ocr_directory
 from prism_t_engine.typesetter_sdf import resolve_font_path
+
+
+@pytest.mark.skipif(platform.machine().lower() not in {"amd64", "x86_64"}, reason="x86 CPU floating-point mode")
+def test_cpu_inference_worker_flushes_subnormal_activations():
+    import numpy as np
+    import onnxruntime as ort
+    from onnxruntime.datasets import get_example
+
+    model = get_example("mul_1.onnx")
+    # OCR may initialize ORT before Prism creates its detector.
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    ort.InferenceSession(model, sess_options=options, providers=["CPUExecutionProvider"])
+    session = models.create_ort_session(model, ["CPUExecutionProvider"])
+    name = session.get_inputs()[0].name
+
+    def multiply(x):
+        return models.run_ort_on_pinned_thread(lambda: session.run(None, {name: x})[0])
+
+    tiny = np.ones((3, 2), dtype=np.uint32).view(np.float32)
+    assert not multiply(tiny).view(np.uint32).any()
+    assert np.all(multiply(np.ones_like(tiny)) > 0)
 
 
 def test_models_root_respects_env_overrides(monkeypatch, tmp_path):

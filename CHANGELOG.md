@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Deleting pages or works during an import preserves restoration layers referenced by other pages. Online import jobs release completed page images after persistence.
+- CPU text detection avoids long stalls on x86 processors when model activations fall into the subnormal floating-point range.
 - Archive import and export preserve distinct page filenames and webtoon slice order. Partial exports report skipped or failed pages.
 - The Windows installer uses Restart Manager to handle files in use during upgrades. Installing or uninstalling one copy no longer kills daemons belonging to other copies.
 
