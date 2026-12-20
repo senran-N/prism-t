@@ -25,6 +25,7 @@ struct HealthInfo {
     bool llm_configured = false;
     std::string llm_model;
     bool llm_vision = false;
+    int llm_timeout_seconds = 300;
     std::string llm_reasoning_effort = "omit";
     std::string default_target_lang = "zh-CN";
     std::string gpu_name;
@@ -86,7 +87,16 @@ constexpr int normalize_font_weight(int weight) noexcept {
     return ((clamped + 10) / 20) * 20;
 }
 
+struct ImportedFont { std::string id, name; };
+
 struct StyleSpecView {
+    std::string font_id = {};
+    std::string text_align = "auto";
+    double tracking_em = -1.0;
+    double leading_em = 0.0;
+    double size_override_px = 0.0;
+    bool manual_style = false;
+    bool manual_ink = false, manual_outline = false;
     std::string orientation = "vertical";
     std::string font_category = "gothic";
     double stroke_width_px = 0.0;
@@ -183,6 +193,9 @@ struct TextNodeView {
     std::string speaker_cluster_id;
     std::string source_text;
     std::string ocr_text;
+    bool recognition_pending = false;
+    bool local_box = false;
+    bool has_translation() const { return target_text.find_first_not_of(" \t\r\n") != std::string::npos; }
     std::string target_text;
     std::vector<std::string> target_segments;
     std::vector<RubyPair> ruby_pairs;
@@ -195,6 +208,8 @@ struct TextNodeView {
     bool has_clean_z0 = false;
     bool has_z2_mask = false;
     bool has_rendered_z1 = false;
+    double layout_font_size = 0;
+    bool operator==(const TextNodeView&) const = default;
 };
 
 struct PageDomModel {
@@ -267,13 +282,6 @@ struct ComicSource {
     std::string created_at;
 };
 
-struct BuiltinSourceKind {
-    std::string kind;
-    std::string name;
-    std::string base_url;
-    std::string description;
-};
-
 struct SourcePageAsset {
     int index = 0;
     std::string filename;
@@ -294,6 +302,10 @@ struct SourceChapterEntry {
     std::vector<SourcePageAsset> pages;
     std::string publish_at;
     std::string unavailable_reason;
+    bool readable() const {
+        return unavailable_reason.empty() && (!pages.empty() || !archive_url.empty() || !url.empty() ||
+                                              (source_kind == "plugin" && !id.empty()));
+    }
 };
 
 struct SourceComicEntry {
@@ -319,7 +331,6 @@ struct SourceBrowseResult {
     std::string archive_url;
     std::string next_url;
     int next_offset = 0;
-    std::string mangadex_chapter_id;
     std::string work_title;
     std::string chapter_title;
 };
@@ -367,6 +378,12 @@ struct JobSnapshot {
     std::string started_at;
     std::string updated_at;
     int64_t elapsed_ms = 0;
+};
+
+struct JobFeed {
+    uint64_t version = 0;
+    std::vector<JobSnapshot> jobs;
+    std::optional<JobSnapshot> active_job;
 };
 
 struct RuntimeSettings {
@@ -417,6 +434,7 @@ struct TestLlmOutcome {
 };
 
 struct TranslateBoxResult {
+    std::array<int, 4> bbox{};
     bool is_text = false;
     std::string source_text;
     std::string target_text;
@@ -496,14 +514,10 @@ PageMetricsView parse_page_metrics(const JsonValue& j);
 WorkPersonas parse_personas(const JsonValue& j);
 ComicSource parse_comic_source(const JsonValue& item);
 void parse_sources_response(const JsonValue& j,
-                            std::vector<ComicSource>& out_sources,
-                            std::vector<BuiltinSourceKind>& out_builtin);
+                            std::vector<ComicSource>& out_sources);
 SourceBrowseResult parse_source_browse_result(const JsonValue& j);
 JobSnapshot parse_job_snapshot(const JsonValue& j);
-void parse_jobs_response(const JsonValue& j,
-                         std::vector<JobSnapshot>& out_jobs,
-                         std::optional<JobSnapshot>& out_active,
-                         uint64_t* out_version = nullptr);
+std::optional<JobFeed> parse_jobs_response(const JsonValue& j);
 RuntimeSettings parse_runtime_settings(const JsonValue& j);
 SettingsBundle parse_settings_bundle(const JsonValue& j);
 TestLlmOutcome parse_test_llm_outcome(const JsonValue& j);

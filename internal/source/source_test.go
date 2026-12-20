@@ -9,7 +9,6 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,75 +29,13 @@ func makeTinyPNG(t *testing.T, r, g, b uint8) []byte {
 	return buf.Bytes()
 }
 
-func TestWebtoonGallerySelectsOnlyNativePageImagesInReadingOrder(t *testing.T) {
-	reader, err := url.Parse("https://www.webtoons.com/en/romance/example/episode/viewer?episode_no=2&title_no=7")
-	if err != nil {
-		t.Fatal(err)
-	}
-	const document = `<meta content="Episode &amp; title" property="og:title">
-	  <img src="/cover.jpg" class="_thumbnailImages" data-url="/episode-teaser.jpg">
-	  <img alt="a > b" data-url="//webtoon-phinf.pstatic.net/8/scan-z.jpg?type=q90&amp;page=1" src="/placeholder.png" class="page _images">
-	  <img class="_images" data-url='/image/scan-a.jpg' src="/placeholder.png">
-	  <img class="_images" data-url='/image/scan-a.jpg'>
-	  <img class="_images" src="/placeholder.png">
-	  <img src="/avatar.jpg">`
-	result, err := parseHTMLGallery(reader, []byte(document), nil)
-	if err != nil || result.SourceKind != "webtoon" || result.Title != "Episode & title" || len(result.Pages) != 2 {
-		t.Fatalf("unexpected viewer result: %+v, %v", result, err)
-	}
-	if p := result.Pages[0]; p.Filename != "001_scan-z.jpg" || p.URL != "https://webtoon-phinf.pstatic.net/8/scan-z.jpg?type=q90&page=1" || p.Headers["Referer"] != reader.String() {
-		t.Fatalf("unexpected first reader image: %+v", p)
-	}
-	if p := result.Pages[1]; p.Index != 1 || p.Filename != "002_scan-a.jpg" || p.URL != "https://www.webtoons.com/image/scan-a.jpg" {
-		t.Fatalf("unexpected second reader image: %+v", p)
-	}
-	if _, err := parseHTMLGallery(reader, []byte(`<img class="_thumbnailImages" src="/promo.jpg">`), nil); err == nil {
-		t.Fatal("viewer without accessible original pages matched a thumbnail")
-	}
-}
-
-func TestMangaDexSearchChaptersAndPages(t *testing.T) {
-	const mangaID = "11111111-2222-3333-4444-555555555555"
-	const chapID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/manga":
-			_, _ = w.Write([]byte(`{"data":[{"id":"` + mangaID + `","attributes":{"title":{"ja":"テスト漫画"},"description":{"ja":"テスト説明"},"originalLanguage":"ja","availableTranslatedLanguages":["ja","en"],"tags":[]},"relationships":[{"type":"cover_art","attributes":{"fileName":"cover.jpg"}}]}]}`))
-		case r.URL.Path == "/manga/"+mangaID:
-			_, _ = w.Write([]byte(`{"data":{"attributes":{"title":{"ja":"テスト漫画"}}}}`))
-		case r.URL.Path == "/manga/"+mangaID+"/feed":
-			_, _ = w.Write([]byte(`{"data":[{"id":"` + chapID + `","attributes":{"title":"First","chapter":"1","volume":"1","translatedLanguage":"ja","pages":2,"publishAt":"2026-01-01T00:00:00Z","externalUrl":""}}]}`))
-		case r.URL.Path == "/at-home/server/"+chapID:
-			_, _ = w.Write([]byte(`{"baseUrl":"` + srv.URL + `","chapter":{"hash":"abc","data":["p1.png","p2.png"],"dataSaver":[]}}`))
-		case strings.HasPrefix(r.URL.Path, "/data/abc/"):
-			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(makeTinyPNG(t, 200, 100, 50))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
+func TestStreamPageProgress(t *testing.T) {
+	img := makeTinyPNG(t, 0, 10, 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(img) }))
 	defer srv.Close()
-
-	cl := &Client{HTTP: srv.Client(), MangaDexBase: srv.URL}
-	ctx := context.Background()
-
-	res, err := cl.SearchMangaDex(ctx, "test", 5)
-	if err != nil || res.Kind != "comics" || len(res.Comics) != 1 || res.Comics[0].Title != "テスト漫画" {
-		t.Fatalf("SearchMangaDex unexpected: res=%+v err=%v", res, err)
-	}
-
-	chRes, err := cl.ListMangaDexChapters(ctx, "https://mangadex.org/title/"+mangaID, "ja")
-	if err != nil || chRes.Kind != "chapters" || len(chRes.Chapters) != 1 || chRes.Chapters[0].PageCount != 2 {
-		t.Fatalf("ListMangaDexChapters unexpected: res=%+v err=%v", chRes, err)
-	}
-
-	pages, err := cl.ResolveMangaDexChapterPages(ctx, "https://mangadex.org/chapter/"+chapID, false)
-	if err != nil || len(pages) != 2 {
-		t.Fatalf("ResolveMangaDexChapterPages unexpected: pages=%+v err=%v", pages, err)
-	}
-
+	cl := &Client{HTTP: srv.Client()}
+	ctx := t.Context()
+	pages := []PageAsset{{URL: srv.URL + "/1.png", Filename: "001.png"}, {URL: srv.URL + "/2.png", Filename: "002.png"}}
 	var dlCount atomic.Int32
 	stream := cl.StreamPages(ctx, pages, nil, 2, func(downloaded, total int, filename string) {
 		dlCount.Store(int32(downloaded))

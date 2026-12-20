@@ -51,7 +51,7 @@ func TestSupervisorWatchLoopRetriesWithoutDeadlock(t *testing.T) {
 	sup.Stop()
 }
 
-func TestResolveEnginePythonPriorityAndIncompleteMarker(t *testing.T) {
+func TestResolveEnginePythonUsesOnlyPublishedProfile(t *testing.T) {
 	pyRel := filepath.Join("bin", "python")
 	if runtime.GOOS == "windows" {
 		pyRel = filepath.Join("Scripts", "python.exe")
@@ -78,15 +78,15 @@ func TestResolveEnginePythonPriorityAndIncompleteMarker(t *testing.T) {
 		t.Fatalf("expected dev venv (%q, dev), got (%q, %q, %v)", devPy, gotPy, gotProf, ok)
 	}
 
-	// Installed venv takes priority over dev venv and reads profile.txt
-	instPy := filepath.Join(dataDir, "runtime", "venv", pyRel)
+	// Only the published runtime can replace the development environment.
+	instPy := filepath.Join(dataDir, "runtime", "profiles", "cuda", pyRel)
 	if err := os.MkdirAll(filepath.Dir(instPy), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(instPy, []byte("stub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "runtime", "profile.txt"), []byte("cuda\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "runtime", "active-profile"), []byte("cuda\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gotPy, gotProf, ok = ResolveEnginePython(dataDir, engineDir)
@@ -94,22 +94,21 @@ func TestResolveEnginePythonPriorityAndIncompleteMarker(t *testing.T) {
 		t.Fatalf("expected installed venv (%q, cuda), got (%q, %q, %v)", instPy, gotPy, gotProf, ok)
 	}
 
-	// Presence of .installing marker invalidates incomplete installed venv (falls back to dev venv)
-	if err := os.WriteFile(filepath.Join(dataDir, "runtime", ".installing"), []byte("cuda\n"), 0o644); err != nil {
+	if err := os.Remove(filepath.Join(dataDir, "runtime", "active-profile")); err != nil {
 		t.Fatal(err)
 	}
 	gotPy, gotProf, ok = ResolveEnginePython(dataDir, engineDir)
 	if !ok || gotPy != devPy || gotProf != "dev" {
-		t.Fatalf("expected fallback to dev venv when .installing marker present, got (%q, %q, %v)", gotPy, gotProf, ok)
+		t.Fatalf("expected development interpreter without an active profile, got (%q, %q, %v)", gotPy, gotProf, ok)
 	}
 }
 
 func TestRuntimeProfileSwitchPublishesOnlyTheSelectedInterpreter(t *testing.T) {
 	data := t.TempDir()
 	root := filepath.Join(data, "runtime")
-	legacy := VenvPython(filepath.Join(root, "venv"))
+	cpu := VenvPython(filepath.Join(root, "profiles", "cpu"))
 	candidate := VenvPython(filepath.Join(root, "profiles", "cuda"))
-	for _, py := range []string{legacy, candidate} {
+	for _, py := range []string{cpu, candidate} {
 		if err := os.MkdirAll(filepath.Dir(py), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -117,11 +116,11 @@ func TestRuntimeProfileSwitchPublishesOnlyTheSelectedInterpreter(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(root, "profile.txt"), []byte("cpu"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "active-profile"), []byte("cpu"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if py, profile, ok := ResolveEnginePython(data, ""); !ok || py != legacy || profile != "cpu" {
-		t.Fatalf("incomplete CUDA install replaced active legacy environment: %q %q", py, profile)
+	if py, profile, ok := ResolveEnginePython(data, ""); !ok || py != cpu || profile != "cpu" {
+		t.Fatalf("incomplete CUDA install replaced active CPU environment: %q %q", py, profile)
 	}
 	if err := os.WriteFile(filepath.Join(root, "active-profile"), []byte("cuda"), 0644); err != nil {
 		t.Fatal(err)

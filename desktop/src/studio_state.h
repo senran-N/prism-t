@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <set>
 #include <map>
 #include <string>
 #include <string_view>
@@ -20,10 +21,11 @@
 
 namespace prismt {
 
+enum class StudioPage { Translate, Read };
+enum class ReadingTab { Shelf, Search, Sources };
 enum class LeftDockTab : uint8_t {
     Works = 0,
     Pages = 1,
-    Sources = 2,
 };
 
 enum class RightDockTab : uint8_t {
@@ -58,6 +60,7 @@ enum class PendingDialogKind : uint8_t {
     SaveCompositePng = 5,
     ImportFolder = 6,
     BatchExportFolder = 7,
+    ImportFont, ImportPlugin,
 };
 
 enum class ToastLevel : uint8_t {
@@ -77,11 +80,15 @@ struct LaunchOptions {
     uint32_t height = 900u;
     bool dark_mode = false;
     UiLang ui_lang = UiLang::Zh;
-    StageViewMode initial_view = StageViewMode::Split;
+    StageViewMode initial_view = StageViewMode::Final;
     RightDockTab initial_right_tab = RightDockTab::Bubble;
+    std::string initial_query;
+    StudioPage initial_page = StudioPage::Translate;
+    ReadingTab initial_reading_tab = ReadingTab::Shelf;
     LeftDockTab initial_left_tab = LeftDockTab::Works;
     ActiveModal initial_modal = ActiveModal::None;
     SettingsTab initial_settings_tab = SettingsTab::Model;
+    bool open_reader = false;
     bool open_palette = false;
     bool open_jobs = false;
     bool trigger_burst = false;
@@ -137,7 +144,7 @@ inline constexpr std::array<const char*, 2> kOrientations = {
 };
 
 inline constexpr std::array<const char*, 4> kFormatProfiles = {
-    "auto", "manga", "webtoon", "comic",
+    "auto", "manga_rtl", "webtoon_vertical", "comic_ltr",
 };
 
 inline constexpr std::array<const char*, 4> kDeviceOptions = {
@@ -197,10 +204,12 @@ inline int find_exact_color_preset(const std::array<int, 4>& rgba, const ColorSw
     return -1;
 }
 
-// Only these editable fields cross a draft boundary. OCR, masks, layout and unknown DOM fields
-// are always taken from the latest page returned by the daemon.
+// Only explicit edits cross a draft boundary. Masks and layout come from the latest page.
 struct BubbleEdits {
+    std::optional<TranslateBoxResult> vision;
     std::optional<std::string> target_text, font_category, orientation, bubble_kind;
+    std::optional<std::string> font_id, text_align;
+    std::optional<double> tracking_em, leading_em;
     std::optional<TextTrack> track;
     std::optional<double> outline_width, blend_alpha, font_size;
     std::optional<int> weight;
@@ -208,10 +217,18 @@ struct BubbleEdits {
     std::optional<std::array<int,4>> ink, outline;
 
     void overlay(const BubbleEdits& newer) {
+        if (newer.vision) {
+            vision = newer.vision;
+            target_text.reset();
+        }
         if (newer.target_text) target_text = newer.target_text;
         if (newer.font_category) font_category = newer.font_category;
         if (newer.orientation) orientation = newer.orientation;
         if (newer.bubble_kind) bubble_kind = newer.bubble_kind;
+        if (newer.font_id) font_id = newer.font_id;
+        if (newer.text_align) text_align = newer.text_align;
+        if (newer.tracking_em) tracking_em = newer.tracking_em;
+        if (newer.leading_em) leading_em = newer.leading_em;
         if (newer.track) track = newer.track;
         if (newer.outline_width) outline_width = newer.outline_width;
         if (newer.blend_alpha) blend_alpha = newer.blend_alpha;
@@ -223,17 +240,37 @@ struct BubbleEdits {
     }
 
     void apply_to(TextNodeView& n) const {
-        if (target_text) n.target_text = *target_text;
+        if (vision && vision->bbox == n.bbox) {
+            n.source_text = n.ocr_text = vision->source_text;
+            n.recognition_pending = false;
+            n.target_text = vision->target_text;
+            n.target_segments = vision->target_segments;
+            n.target_ruby_pairs.clear();
+        }
+        if (target_text && n.target_text != *target_text) {
+            n.target_text = *target_text;
+            n.target_segments.clear();
+        }
         if (font_category) n.style.font_category = *font_category;
         if (orientation) n.style.orientation = *orientation;
         if (bubble_kind) n.bubble_kind = *bubble_kind;
         if (track) n.track = *track;
         if (outline_width) n.style.outline_width_px = *outline_width;
         if (blend_alpha) n.style.blend_alpha = *blend_alpha;
-        if (font_size) n.style.source_font_size_px = *font_size;
+        if (font_id) n.style.font_id = *font_id;
+        if (text_align) n.style.text_align = *text_align;
+        if (tracking_em) n.style.tracking_em = *tracking_em;
+        if (leading_em) n.style.leading_em = *leading_em;
+        if (font_size) n.style.size_override_px = *font_size;
+        if (font_id || font_category || text_align || tracking_em || leading_em || font_size || weight || ink || outline || outline_width || blend_alpha || orientation)
+            n.style.manual_style = true;
         if (weight) n.style.font_weight = *weight;
         if (keep_original) n.keep_original = *keep_original;
-        if (ink) n.style.fg_color_rgba = *ink;
+        if (ink) {
+            n.style.manual_ink = true;
+            n.style.fg_color_rgba = *ink;
+        }
+        if (outline || outline_width) n.style.manual_outline = true;
         if (outline) n.style.outline_color_rgba = *outline;
     }
 };
@@ -241,11 +278,13 @@ struct BubbleEdits {
 struct StagedBubble {
     BubbleEdits edits;
     BubbleEdits in_flight;
+    std::optional<TextNodeView> new_box;
     bool dirty = false;
     int64_t work_id = 0;
     uint32_t submitted = 0;
 
     void apply_to(TextNodeView& n) const {
+        if (edits.vision && edits.vision->bbox != n.bbox) return;
         if (submitted) in_flight.apply_to(n);
         if (dirty) edits.apply_to(n);
     }
@@ -258,7 +297,8 @@ struct StagedBubble {
     }
 
     void finish(bool success) {
-        if (!success) {
+        if (success) new_box.reset();
+        else {
             in_flight.overlay(edits); // Newer keystrokes win over the failed submission.
             edits = std::move(in_flight);
             dirty = true;
@@ -274,6 +314,8 @@ struct NodeDraft {
     std::string synced_node_key;
     std::string synced_library;
     int64_t synced_work_id = 0;
+    std::string font_id, text_align;
+    float tracking_em = -1.0f, leading_em = 0.0f, size_override_px = 0.0f;
     int font_category_idx = 0;
     int orientation_idx = 0;
     int bubble_kind_idx = 0;
@@ -283,17 +325,25 @@ struct NodeDraft {
     float source_font_size_px = 0.0f;
     int font_weight = 0;
     bool keep_original = false;
-    std::array<int, 4> orig_fg_rgba = {15, 14, 28, 255};
     std::array<int, 4> fg_rgba = {15, 14, 28, 255};
-    std::array<int, 4> orig_outline_rgba = {255, 255, 255, 255};
     std::array<int, 4> outline_rgba = {255, 255, 255, 255};
     int fg_color_preset = -1;
     int outline_color_preset = -1;
-    bool fg_modified = false;
-    bool outline_modified = false;
+
     bool dirty = false;
     int synced_node_idx = -1;
     int64_t synced_page_id = -1;
+
+    void set_color(bool outline, std::array<int, 4> rgba) {
+        auto& current = outline ? outline_rgba : fg_rgba;
+        if (current == rgba && !(outline && !outline_width && rgba[3])) return;
+        current = rgba;
+        if (outline) {
+            outline_color_preset = find_exact_color_preset(current, kOutlineColorPresets.data(), kOutlineColorPresets.size());
+            if (current[3] && !outline_width) outline_width = 1;
+        } else fg_color_preset = find_exact_color_preset(current, kFgColorPresets.data(), kFgColorPresets.size());
+        dirty = true;
+    }
 
     void clear() { *this = NodeDraft{}; }
 
@@ -301,23 +351,24 @@ struct NodeDraft {
         baseline = node;
         target_text.resize(node.target_text.size() + 4096);
         copy_str_to_buf(node.target_text, target_text.data(), target_text.size());
+        font_id = node.style.font_id;
+        text_align = node.style.text_align;
+        tracking_em = static_cast<float>(node.style.tracking_em);
+        leading_em = static_cast<float>(node.style.leading_em);
+        size_override_px = static_cast<float>(node.style.size_override_px);
         font_category_idx = find_font_category_index(node.style.font_category);
         orientation_idx = find_cstr_index(kOrientations.data(), kOrientations.size(), node.style.orientation, 0);
         bubble_kind_idx = find_bubble_kind_index(node.bubble_kind);
         track = node.track;
         outline_width = static_cast<float>(std::clamp(node.style.outline_width_px, 0.0, 12.0));
-        blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.05, 1.0));
+        blend_alpha = static_cast<float>(std::clamp(node.style.blend_alpha, 0.0, 1.0));
         source_font_size_px = static_cast<float>(std::clamp(node.style.source_font_size_px, 0.0, 140.0));
         font_weight = normalize_font_weight(node.style.font_weight);
         keep_original = node.keep_original;
-        orig_fg_rgba = node.style.fg_color_rgba;
-        fg_rgba = orig_fg_rgba;
-        orig_outline_rgba = node.style.outline_color_rgba;
-        outline_rgba = orig_outline_rgba;
+        fg_rgba = node.style.fg_color_rgba;
+        outline_rgba = node.style.outline_color_rgba;
         fg_color_preset = find_exact_color_preset(fg_rgba, kFgColorPresets.data(), kFgColorPresets.size());
         outline_color_preset = find_exact_color_preset(outline_rgba, kOutlineColorPresets.data(), kOutlineColorPresets.size());
-        fg_modified = false;
-        outline_modified = false;
         dirty = false;
         synced_node_idx = node_idx;
         synced_page_id = page_id;
@@ -343,9 +394,12 @@ struct NodeDraft {
             kOrientations[static_cast<size_t>(std::clamp(orientation_idx, 0, static_cast<int>(kOrientations.size())-1))]);
         set(track != baseline.track, out.track, track);
         set(outline_width != static_cast<float>(std::clamp(st.outline_width_px, 0.0, 12.0)), out.outline_width, outline_width);
-        set(blend_alpha != static_cast<float>(std::clamp(st.blend_alpha, 0.05, 1.0)), out.blend_alpha, blend_alpha);
-        set(source_font_size_px != static_cast<float>(std::clamp(st.source_font_size_px, 0.0, 140.0)), out.font_size,
-            source_font_size_px > 0.5f ? source_font_size_px : 0.0f);
+        set(blend_alpha != static_cast<float>(std::clamp(st.blend_alpha, 0.0, 1.0)), out.blend_alpha, blend_alpha);
+        set(font_id != st.font_id, out.font_id, font_id);
+        set(text_align != st.text_align, out.text_align, text_align);
+        set(tracking_em != static_cast<float>(st.tracking_em), out.tracking_em, tracking_em);
+        set(leading_em != static_cast<float>(st.leading_em), out.leading_em, leading_em);
+        set(size_override_px != static_cast<float>(st.size_override_px), out.font_size, size_override_px);
         set(font_weight != normalize_font_weight(st.font_weight), out.weight, normalize_font_weight(font_weight));
         set(keep_original != baseline.keep_original, out.keep_original, keep_original);
         set(fg_rgba != st.fg_color_rgba, out.ink, fg_rgba);
@@ -421,6 +475,15 @@ struct ImportDraft {
     bool submitting = false;
 };
 
+struct ModelCatalog {
+    uint32_t request = 0;
+    bool loaded = false, open = false, indexed = false;
+    std::vector<std::string> ids;
+    std::vector<uint32_t> matches;
+    std::string error;
+    char query[128] = {};
+};
+
 struct SettingsDraft {
     SettingsTab active_tab = SettingsTab::Model;
     int device_idx = 0;
@@ -444,11 +507,24 @@ struct SettingsDraft {
     int preset_idx = -1;
     bool loaded = false;
     bool saving = false;
-    bool testing = false;
+    uint32_t load_request = 0;
+    ModelCatalog catalog;
+    uint32_t test_request = 0;
     std::optional<TestLlmOutcome> test_result;
     SettingsBundle bundle;
 
+    void reset_probe() {
+        test_request = 0;
+        test_result.reset();
+    }
+
+    void connection_changed() {
+        catalog = {};
+        reset_probe();
+    }
+
     void sync_from_bundle(const SettingsBundle& b) {
+        connection_changed();
         bundle = b;
         device_idx = find_cstr_index(kDeviceOptions.data(), kDeviceOptions.size(), b.settings.device, 0);
         max_concurrency = std::clamp(b.settings.max_concurrency, 1, 8);
@@ -496,9 +572,10 @@ struct SettingsDraft {
         set_changed("llm_batch_size", std::clamp(batch_size, 1, 64), prior.llm_batch_size);
         if (preset_idx >= 0 && static_cast<size_t>(preset_idx) < bundle.local_presets.size()) {
             const auto& preset = bundle.local_presets[static_cast<size_t>(preset_idx)];
-            if (preset.base_url == llm_base_url && preset.model_id == llm_model) {
+            if (preset.base_url == llm_base_url) {
                 j.set("preset_provider", preset.provider);
                 j.set("preset_model", preset.model_id);
+                j.set("llm_model", std::string(llm_model));
                 j.set("llm_vision", llm_vision);
             }
         }
@@ -512,7 +589,9 @@ struct SettingsDraft {
 };
 
 struct SourceView {
+    bool import_options = false;
     uint32_t preview_request = 0;
+    int chapter_index = -1;
     std::string preview_key;
     std::string preview_error;
     std::string label;
@@ -522,6 +601,50 @@ struct SourceView {
     std::string chapter_title;
     JsonValue request;
     SourceBrowseResult result;
+
+    SourceView comic(size_t i) const {
+        const auto& comic = result.comics.at(i);
+        auto child = this->child(comic.title);
+        child.work_title = comic.title;
+        if (child.profile == "auto" && !comic.format_profile.empty())
+            child.profile = comic.format_profile;
+        if (!comic.chapters.empty()) {
+            child.result.kind = SourceBrowseKind::Chapters;
+            child.result.source_kind = comic.source_kind;
+            child.result.title = comic.title;
+            child.result.chapters = comic.chapters;
+        } else {
+            child.request = JsonValue::object();
+            if (comic.source_kind == "plugin") {
+                child.request.set("action", "chapters");
+                child.request.set("id", comic.id);
+            } else {
+                child.request.set("kind", "opds");
+                child.request.set("url", comic.url);
+            }
+        }
+        return child;
+    }
+    SourceView chapter(size_t i) const {
+        const auto& ch = result.chapters.at(i);
+        auto v = child(ch.title);
+        v.chapter_index = static_cast<int>(i);
+        if (v.work_title.empty())
+            v.work_title = result.title;
+        v.chapter_title = ch.title;
+        if (!ch.pages.empty() || !ch.archive_url.empty()) {
+            v.result.kind = !ch.pages.empty() ? SourceBrowseKind::Pages : SourceBrowseKind::Archive;
+            v.result.source_kind = ch.source_kind;
+            v.result.pages = ch.pages;
+            v.result.archive_url = ch.archive_url;
+        } else if (ch.source_kind == "plugin") {
+            v.request = JsonValue::object({{"action", "pages"}, {"id", ch.id}});
+        } else {
+            v.request = JsonValue::object(
+                {{"kind", "direct"}, {"url", ch.url}});
+        }
+        return v;
+    }
 
     SourceView child(std::string name) const {
         SourceView view;
@@ -533,12 +656,43 @@ struct SourceView {
     }
 };
 
+struct SearchGroup {
+    std::string key;
+    SourceView view;
+    uint32_t request = 0;
+    std::string error;
+    size_t size() const {
+        const auto& result = view.result;
+        return result.comics.size() + result.chapters.size() +
+               size_t(!result.pages.empty() || !result.archive_url.empty());
+    }
+};
+
+struct ReadingHub {
+    ImportDraft local;
+    ReadingTab tab = ReadingTab::Shelf;
+    std::string query, filter;
+    std::vector<SearchGroup> groups;
+    std::vector<uint32_t> header_rows;
+    std::map<int64_t, int> bookmarks;
+    std::map<uint32_t, uint32_t> scroll_generation;
+    std::set<std::string> disabled_sources;
+    std::map<std::string, uint32_t> covers;
+    uint32_t shelf_request = 0;
+    int64_t opening_work = 0;
+    std::string shelf_title;
+    uint32_t generation = 0;
+    bool compact_list = false;
+    bool focus_search = false, search_on_start = false;
+};
 struct SourceProbeDraft {
-    bool title_search = false;
+    std::string plugin_name, pending_script;
+    std::vector<std::string> plugin_origins;
+    char plugin_query[256] = {};
+
     char link[2048] = {};
     char query[256] = {};
     char language[16] = {};
-    bool data_saver = false;
     std::vector<SourceView> path;
     uint32_t probe_request = 0;
     uint32_t job_request = 0;
@@ -616,11 +770,11 @@ struct StudioState {
     PendingDialogKind pending_dialog = PendingDialogKind::None;
     int64_t pending_export_id = 0;
 
-    StageViewMode view_mode = StageViewMode::Split;
+    StageViewMode view_mode = StageViewMode::Final;
     bool slash_diagonal = true;
     CanvasTool tool = CanvasTool::Select;
     bool show_boxes = true;
-    bool show_flow_dag = true;
+    bool show_flow_dag = false;
     bool loupe_enabled = false;
     float last_canvas_zoom = 1.0f;
 
@@ -649,6 +803,8 @@ struct StudioState {
     UpdateCheckResult update_check;
     bool checking_update = false;
 
+    bool library_loaded = false;
+    bool library_refresh_failed = false;
     std::vector<Work> works;
     std::vector<PageSummary> pages;
     std::optional<PageDomModel> active_dom;
@@ -657,8 +813,10 @@ struct StudioState {
     std::string page_image_error;
     DomUndoStack undo_stack;
     WorkPersonas personas;
+    std::vector<ImportedFont> imported_fonts;
+    std::optional<BubbleEdits> copied_style;
     std::vector<ComicSource> sources;
-    std::vector<BuiltinSourceKind> builtin_sources;
+    uint64_t jobs_version = 0;
     std::vector<JobSnapshot> jobs;
     std::optional<JobSnapshot> active_job;
     std::string last_active_job_id;
@@ -689,9 +847,21 @@ struct StudioState {
     bool pages_review_only = false;
 
     uint32_t retranslate_request = 0;
-    bool busy_translate_box = false;
+    struct VisionTask {
+        DraftKey key;
+        std::string revision;
+        uint32_t request = 0;
+        uint32_t save = 0;
+        bool fill_remaining = false;
+    } vision;
+    bool busy_translate_box() const { return vision.request != 0; }
+    bool can_fill(size_t idx) const {
+        const auto& node = active_dom->nodes[idx];
+        if (node.keep_original || node.has_translation()) return false;
+        if (selected_node_idx == static_cast<int>(idx) && node_draft.dirty) return false;
+        return bubble_drafts.empty() || !bubble_drafts.contains(draft_key(idx));
+    }
     unsigned exports_in_flight = 0;
-    std::map<uint32_t, DraftKey> ocr_targets;
 
     NodeDraft node_draft;
     std::map<DraftKey, StagedBubble> bubble_drafts;
@@ -702,6 +872,9 @@ struct StudioState {
     bool writing_page() const { return page_writes.contains(selected_page_id); }
     ImportDraft import_draft;
     SettingsDraft settings_draft;
+    StudioPage page = StudioPage::Translate;
+    ReadingHub reading;
+    ImportDraft& file_draft() { return page == StudioPage::Read ? reading.local : import_draft; }
     SourceProbeDraft source_draft;
     PersonasDraft personas_draft;
     CommandPaletteState palette_state;

@@ -3,6 +3,7 @@
 #include "domain.h"
 #include "http_client.h"
 
+#include <SDL3/SDL_surface.h>
 #include <etch/etch.h>
 #include <inlay/inlay.h>
 
@@ -24,18 +25,18 @@
 namespace prismt {
 
 struct BootstrapLoadedPayload {
+    std::optional<std::vector<ImportedFont>> fonts;
     HealthInfo health;
     StoreStats stats;
-    std::vector<Work> works;
-    std::vector<JobSnapshot> jobs;
-    std::optional<JobSnapshot> active_job;
-    uint64_t sse_version = 0;
-    std::vector<ComicSource> sources;
-    std::vector<BuiltinSourceKind> builtin_sources;
+    bool stats_loaded = false;
+    std::optional<std::vector<Work>> works;
+    std::optional<JobFeed> feed;
+    std::optional<std::vector<ComicSource>> sources;
     std::optional<SetupStatus> setup_status;
 };
 
 struct PagesLoadedPayload {
+    bool for_reader = false;
     int64_t work_id = 0;
     std::vector<PageSummary> pages;
     bool review_only = false;
@@ -50,6 +51,13 @@ struct PageDetailsLoadedPayload {
 struct WorkPersonasLoadedPayload {
     int64_t work_id = 0;
     WorkPersonas personas;
+};
+
+struct PagePreviewPayload {
+    int64_t page_id = 0;
+    std::string revision;
+    std::shared_ptr<etch::DecodedImage> pixels;
+    std::vector<double> font_sizes;
 };
 
 struct PageImageLoadedPayload {
@@ -69,6 +77,11 @@ struct SettingsSavedPayload {
     HealthInfo health;
 };
 
+struct ModelsListedPayload {
+    std::string error_code;
+    std::vector<std::string> ids;
+};
+
 struct LlmTestedPayload {
     TestLlmOutcome outcome;
 };
@@ -83,12 +96,6 @@ struct JobCanceledPayload {
     JobSnapshot job;
 };
 
-struct JobsUpdatedPayload {
-    std::vector<JobSnapshot> jobs;
-    std::optional<JobSnapshot> active_job;
-    uint64_t sse_version = 0;
-};
-
 struct SseStatusChangedPayload {
     bool connected = false;
     std::string status_text;
@@ -98,7 +105,6 @@ struct PageRerenderedPayload {
     int64_t page_id = 0;
     int64_t work_id = 0;
     PageDomModel dom_model;
-    std::vector<uint8_t> composite_png;
     bool review_only = false;
 };
 
@@ -106,7 +112,6 @@ struct PageRetranslatedPayload {
     int64_t page_id = 0;
     int64_t work_id = 0;
     PageDomModel dom_model;
-    std::vector<uint8_t> composite_png;
 };
 
 struct BoxTranslatedPayload {
@@ -131,8 +136,7 @@ struct WorkDeletedPayload {
 
 struct PersonasUpdatedPayload {
     int64_t work_id = 0;
-    std::string label;
-    WorkPersonas personas;
+    std::optional<WorkPersonas> personas;
 };
 
 struct SourcesUpdatedPayload {
@@ -141,10 +145,28 @@ struct SourcesUpdatedPayload {
 };
 
 struct SourceProbedPayload {
+    bool search=false;
     SourceBrowseResult browse_result;
 };
 
+struct PluginPermissionsPayload {
+    std::string name, script;
+    std::vector<std::string> origins;
+};
+struct FontImportedPayload {
+    ImportedFont font;
+};
+struct ReaderBookPayload {
+    std::string id, digest, title, chapter, profile;
+    int count = 0;
+    bool online = false;
+};
+struct ReaderImagePayload {
+    std::shared_ptr<SDL_Surface> pixels;
+};
+
 struct SourcePreviewPayload {
+    std::string cover_key;
     std::vector<uint8_t> png;
 };
 
@@ -189,12 +211,14 @@ using DaemonPayload = std::variant<
     PageDetailsLoadedPayload,
     WorkPersonasLoadedPayload,
     PageImageLoadedPayload,
+    PagePreviewPayload,
     SettingsLoadedPayload,
     SettingsSavedPayload,
+    ModelsListedPayload,
     LlmTestedPayload,
     JobStartedPayload,
     JobCanceledPayload,
-    JobsUpdatedPayload,
+    JobFeed,
     SseStatusChangedPayload,
     PageRerenderedPayload,
     PageRetranslatedPayload,
@@ -205,7 +229,7 @@ using DaemonPayload = std::variant<
     PersonasUpdatedPayload,
     SourcesUpdatedPayload,
     SourceProbedPayload,
-    SourcePreviewPayload,
+    SourcePreviewPayload, PluginPermissionsPayload, FontImportedPayload, ReaderImagePayload, ReaderBookPayload,
     FileExportedPayload,
     BatchExportedPayload,
     SetupStatusLoadedPayload,
@@ -246,11 +270,12 @@ public:
     uint32_t ensure_local_daemon(std::string repo_root, std::string server_url, int probe_timeout_ms = 80);
     uint32_t refresh_bootstrap();
     uint32_t fetch_jobs();
-    uint32_t fetch_pages(int64_t work_id, bool only_needs_review = false);
+    uint32_t fetch_pages(int64_t work_id, bool only_needs_review = false, bool for_reader = false);
     uint32_t fetch_page_details(int64_t page_id);
     uint32_t fetch_page_images(int64_t page_id, std::vector<PageImageLayer> layers);
     uint32_t fetch_settings();
     uint32_t save_settings(const JsonValue& payload_json);
+    uint32_t list_models(const JsonValue& draft);
     uint32_t test_llm(const JsonValue& payload_json);
     uint32_t start_translate_job(
         std::vector<std::string> files,
@@ -262,13 +287,17 @@ public:
         bool analyze_only);
     uint32_t start_source_translate_job(const JsonValue& payload_json);
     uint32_t cancel_job(std::string job_id);
+    uint32_t prepare_draft_plate(int64_t page_id, PageImageLayer layer);
+    uint32_t preview_page(const PageDomModel& page, const std::map<size_t, TextNodeView>& edits);
+    void cancel_preview();
     uint32_t save_page(const PageDomModel& page, bool review_only, bool mark_reviewed, uint32_t preceding_request = 0);
     uint32_t retranslate_page(int64_t page_id, std::string target_lang, std::string base_revision);
     uint32_t translate_box(
         int64_t page_id,
         std::array<int, 4> bbox,
         std::string orientation,
-        std::string target_lang);
+        std::string target_lang, int timeout_seconds);
+    void cancel_box();
     uint32_t delete_page(int64_t page_id);
     uint32_t rename_work(int64_t work_id, std::string title);
     uint32_t delete_work(int64_t work_id);
@@ -278,8 +307,20 @@ public:
     uint32_t delete_character(int64_t work_id, int64_t char_id);
     uint32_t upsert_relation(int64_t work_id, const CharacterRelation& relation);
     uint32_t delete_relation(int64_t work_id, int64_t from_id, int64_t to_id);
+    uint32_t import_font(std::string path);
+    uint32_t inspect_plugin(std::string path);
+    uint32_t install_plugin(std::string script);
+    uint32_t open_book(std::vector<std::string> files, int64_t source, std::string url, std::string title,
+                       std::string chapter, std::string profile);
+    void release_book(std::string id);
+    uint32_t reader_image(int64_t page_id, bool raw, int64_t source_id, const SourcePageAsset& asset,
+                          std::string book);
+    void cancel_reader_requests();
     uint32_t create_source(const ComicSource& source);
     uint32_t delete_source(int64_t source_id);
+    uint32_t search_source(const JsonValue& input);
+    void cancel_search();
+    uint32_t load_cover(std::string key, int64_t page_id, int64_t source_id, std::string url);
     uint32_t probe_source(const JsonValue& probe_payload);
     uint32_t preview_source_page(int64_t source_id, const SourcePageAsset& page);
     uint32_t export_file(std::string url_path, std::string save_to_disk_path, std::string label);
@@ -290,20 +331,38 @@ public:
     uint32_t check_for_updates();
 
 private:
+    // Capture the endpoint at submission. A queued edit must never move to another library.
+    struct Endpoint {
+        HttpClient http;
+        const uint32_t first_request;
+        std::atomic<bool> retired{false};
+        Endpoint(std::string url, std::string token, uint32_t first)
+            : http(std::move(url), std::move(token)), first_request(first) {}
+        void retire() {
+            retired = true;
+            http.cancel_sse();
+        }
+    };
+    using CommandFn = std::function<void(HttpClient&, uint32_t)>;
     struct Command {
         uint32_t request_id = 0;
-        std::function<void(uint32_t)> fn;
+        std::shared_ptr<Endpoint> endpoint;
+        CommandFn fn;
+        void run() const {
+            if (!endpoint->retired) fn(endpoint->http, request_id);
+        }
     };
 
+    uint32_t change_personas(int64_t work_id, std::string resource, std::optional<std::string> body = {});
     void ensure_inbox();
     void drain_and_free_inbox();
-    uint32_t enqueue(std::function<void(uint32_t)> fn, std::atomic<uint32_t>* latest = nullptr);
+    uint32_t enqueue(CommandFn fn, std::atomic<uint32_t>* latest = nullptr);
     void worker_loop();
     void image_worker_loop();
     void sse_loop();
     void post_event_with_id(uint32_t req_id, DaemonEvent ev);
 
-    HttpClient http_;
+    std::atomic<std::shared_ptr<Endpoint>> endpoint_;
     InlayInbox* inbox_ = nullptr;
     std::atomic<etch::Context*> wake_ctx_{nullptr};
     std::atomic<uint32_t> next_req_id_{1u};
@@ -315,12 +374,34 @@ private:
     std::condition_variable cmd_cv_;
     std::deque<Command> cmd_queue_;
 
+    // One read-only vision request may run independently of catalog and edit operations.
+    void vision_loop();
+    std::mutex vision_mu_;
+    std::condition_variable vision_cv_;
+    std::optional<Command> vision_request_;
+    std::stop_source vision_stop_;
+    std::thread vision_thread_;
+    void preview_loop();
+    std::mutex preview_mu_;
+    std::condition_variable preview_cv_;
+    std::optional<Command> preview_job_;
+    std::stop_source preview_stop_;
+    std::thread preview_thread_;
     std::thread worker_thread_;
     // Only the command worker reads/writes these receipts. A queued edit may follow its own predecessor.
     std::map<int64_t, std::pair<uint32_t, std::string>> saved_revisions_;
     std::mutex image_mu_;
     std::condition_variable image_cv_;
-    std::optional<Command> image_request_;
+    void probe_request(HttpClient& http, uint32_t id, const std::string& body, bool search, uint32_t epoch);
+    void search_loop();
+    std::mutex search_mu_;
+    std::condition_variable search_cv_;
+    std::deque<Command> search_queue_;
+    std::array<std::thread, 4> search_threads_;
+    std::atomic<uint32_t> search_epoch_{0};
+    std::deque<Command> reader_queue_, cover_queue_;
+    std::atomic<uint32_t> reader_epoch_{0};
+    std::optional<Command> image_request_, plate_request_, original_request_;
     std::atomic<uint32_t> latest_image_request_{0};
     std::atomic<uint32_t> latest_detail_request_{0};
     // One blocked read (e.g. reconstructing a clean plate) leaves room for the next selection.

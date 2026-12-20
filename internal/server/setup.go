@@ -345,7 +345,7 @@ func (m *setupManager) StartInstall(req SetupInstallRequest, cfg config.Config, 
 	}
 	assets := m.assets
 	go m.runInstall(ctx, seq, profile, mirror, installRuntime, downloadModels, assets, cfg, repairRuntime, activate)
-	return m.Status(cfg), nil
+	return m.progressStatus(cfg), nil
 }
 
 func (m *setupManager) beginRun(parent context.Context, stage, message string) (context.Context, uint64, bool, bool) {
@@ -594,8 +594,25 @@ func downloadAssetWithMirrors(
 	return downloadAsset(ctx, client, spec, resolveModelAssetURLs(spec.URL, mirror), targetPath, onProgress)
 }
 
+// progressStatus keeps HTTP probes off the model verifier while the setup
+// worker owns it. Only the worker decides when models and runtime are ready.
+func (m *setupManager) progressStatus(cfg config.Config) SetupStatus {
+	m.mu.Lock()
+	if !m.installing {
+		m.mu.Unlock()
+		return m.Status(cfg)
+	}
+	defer m.mu.Unlock()
+	return SetupStatus{
+		AppVersion: version.Version, DataDir: cfg.DataDir, ModelsDir: config.ResolveModelsDir(cfg),
+		Installing: true, Stage: m.stage, Message: m.message,
+		ProgressKnown: m.progress >= 0, Progress: max(m.progress, 0),
+		Error: m.errMsg, ErrorCode: m.errCode,
+	}
+}
+
 func (s *Server) setupStatus(cfg config.Config) SetupStatus {
-	st := s.setup.Status(cfg)
+	st := s.setup.progressStatus(cfg)
 	if sup := s.supervisor(); st.Ready && sup != nil && sup.IsDeferred() {
 		st.Ready = false
 		st.Stage = "needs_setup"

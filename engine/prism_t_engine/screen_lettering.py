@@ -66,6 +66,19 @@ def _screen_domains(gray):
         yield x0, y0, x1, y1, seeds[members], labels, stats
 
 
+def _dot_area_limit(dots, stats):
+    sizes = stats[dots, cv2.CC_STAT_AREA]
+    q1, q3 = np.quantile(sizes, [.25, .75])
+    return max(sizes.max(), q3 + 1.5 * (q3 - q1))
+
+
+def exclude_screen_dots(ink: np.ndarray) -> None:
+    """Remove lattice components in-place from a proposed manual erasure."""
+    for x0, y0, x1, y1, dots, labels, stats in _screen_domains((~ink).astype(np.uint8) * 255):
+        local = labels[y0:y1, x0:x1]
+        ink[y0:y1, x0:x1] &= stats[local, cv2.CC_STAT_AREA] > _dot_area_limit(dots, stats)
+
+
 def recover_screen_lettering(rgb, known, detect):
     """Propose word polygons on a descreened view and measure ink on raw pixels."""
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -73,8 +86,7 @@ def recover_screen_lettering(rgb, known, detect):
     observed = [cv2.convexHull(np.asarray(r["polygon"], np.float32)) for r in known if len(r["polygon"]) >= 3]
     for x0, y0, x1, y1, dots, labels, stats in _screen_domains(gray):
         local = labels[y0:y1, x0:x1]
-        q1, q3 = np.quantile(stats[dots, cv2.CC_STAT_AREA], [.25, .75])
-        max_dot = max(stats[dots, cv2.CC_STAT_AREA].max(), q3 + 1.5 * (q3-q1))
+        max_dot = _dot_area_limit(dots, stats)
         screen_hull = cv2.convexHull((stats[dots, :2] + stats[dots, 2:4] / 2).astype(np.float32))
         ink = (local != 0) & (stats[local, cv2.CC_STAT_AREA] > max_dot)
         if not ink.any():

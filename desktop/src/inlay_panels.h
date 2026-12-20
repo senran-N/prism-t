@@ -29,6 +29,8 @@ public:
     StudioInlayPanels& operator=(const StudioInlayPanels&) = delete;
 
     void init(etch::Context* ctx, bool eager_quality_surface = true) noexcept;
+    InlaySurface* type_surface() const noexcept {return type_surface_;}
+    std::vector<JsonValue> render_typography(const JsonValue& state);
     void ensure_quality_surface() noexcept;
     void shutdown() noexcept;
     void set_locale(UiLang lang) noexcept;
@@ -81,6 +83,9 @@ public:
 private:
     etch::Context* ctx_ = nullptr;
     InlayDoc* narrative_doc_ = nullptr;
+    InlaySurface* type_surface_ = nullptr;
+    std::string last_type_json_;
+    std::vector<JsonValue> type_events_;
     InlaySurface* quality_surface_ = nullptr;
     InlayImageLoader* thumb_loader_ = nullptr;
     UiLang last_locale_ = UiLang::Zh;

@@ -57,6 +57,7 @@ type Work struct {
 }
 
 type ComicSource struct {
+	PluginScript   string            `json:"-"`
 	ID             int64             `json:"id"`
 	Name           string            `json:"name"`
 	Kind           string            `json:"kind"`
@@ -337,7 +338,9 @@ func (s *Store) migrate() error {
 		created_at TEXT NOT NULL
 	);
 
-	CREATE TABLE IF NOT EXISTS chapter_summaries (
+	CREATE TABLE IF NOT EXISTS source_plugins (source_id INTEGER PRIMARY KEY REFERENCES comic_sources(id) ON DELETE CASCADE, script TEXT NOT NULL);
+
+ CREATE TABLE IF NOT EXISTS chapter_summaries (
 		work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
 		chapter_title TEXT NOT NULL,
 		summary TEXT NOT NULL DEFAULT '',
@@ -417,18 +420,28 @@ func (s *Store) ListWorks(ctx context.Context) ([]Work, error) {
 	return out, rows.Err()
 }
 
+func requireMatch(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
 func (s *Store) RenameWork(ctx context.Context, workID int64, title string) (Work, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return Work{}, fmt.Errorf("work title cannot be empty")
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE works SET title = ? WHERE id = ?`, title, workID)
-	if err != nil {
+	if err = requireMatch(res, err); err != nil {
 		return Work{}, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return Work{}, sql.ErrNoRows
 	}
 	return s.GetWork(ctx, workID)
 }
@@ -474,6 +487,12 @@ func (s *Store) GetComicSource(ctx context.Context, id int64) (ComicSource, erro
 	if err != nil {
 		return ComicSource{}, err
 	}
+	if cs.Kind == "plugin" {
+		err = s.readDB.QueryRowContext(ctx, "SELECT script FROM source_plugins WHERE source_id=?", id).Scan(&cs.PluginScript)
+		if err != nil {
+			return ComicSource{}, err
+		}
+	}
 	if err := json.Unmarshal([]byte(headerJSON), &cs.Headers); err != nil {
 		return ComicSource{}, fmt.Errorf("read saved source headers: %w", err)
 	}
@@ -500,27 +519,36 @@ func (s *Store) CreateComicSource(ctx context.Context, cs ComicSource) (ComicSou
 		}
 	}
 	cs.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ComicSource{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO comic_sources(name, kind, base_url, headers_json, default_profile, created_at)
 		VALUES(?, ?, ?, ?, ?, ?)
 	`, cs.Name, cs.Kind, cs.BaseURL, string(hdrBytes), cs.DefaultProfile, cs.CreatedAt)
 	if err != nil {
 		return ComicSource{}, err
 	}
-	cs.ID, _ = res.LastInsertId()
-	return cs, nil
+	cs.ID, err = res.LastInsertId()
+	if err != nil {
+		return ComicSource{}, err
+	}
+	if cs.Kind == "plugin" {
+		if cs.PluginScript == "" {
+			return ComicSource{}, errors.New("missing plugin script")
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO source_plugins(source_id,script) VALUES(?,?)", cs.ID, cs.PluginScript); err != nil {
+			return ComicSource{}, err
+		}
+	}
+	return cs, tx.Commit()
 }
 
 func (s *Store) DeleteComicSource(ctx context.Context, id int64) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM comic_sources WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return requireMatch(res, err)
 }
 
 func computeNeedsReview(pageDOM dom.PageDOM, status string) int {
@@ -1224,166 +1252,6 @@ func (s *Store) MatchOrRegisterSpeaker(ctx context.Context, workID int64, appear
 	}, nil
 }
 
-func (s *Store) ListCharacters(ctx context.Context, workID int64) ([]Character, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, work_id, cluster_key, name_raw, name_target, first_person, speech_style, appearance_blob
-		FROM characters WHERE work_id = ? ORDER BY id ASC
-	`, workID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Character
-	for rows.Next() {
-		var c Character
-		var blob []byte
-		if err := rows.Scan(&c.ID, &c.WorkID, &c.ClusterKey, &c.NameRaw, &c.NameTarget, &c.FirstPerson, &c.SpeechStyle, &blob); err != nil {
-			return nil, err
-		}
-		if len(blob) >= 4 && len(blob)%4 == 0 {
-			dim := len(blob) / 4
-			c.Appearance = make([]float32, dim)
-			for k := 0; k < dim; k++ {
-				c.Appearance[k] = math.Float32frombits(binary.LittleEndian.Uint32(blob[k*4 : (k+1)*4]))
-			}
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) UpsertCharacter(ctx context.Context, c Character) (int64, error) {
-	if c.ID > 0 {
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE characters SET name_raw = ?, name_target = ?, first_person = ?, speech_style = ?
-			WHERE id = ? AND work_id = ?
-		`, c.NameRaw, c.NameTarget, c.FirstPerson, c.SpeechStyle, c.ID, c.WorkID)
-		return c.ID, err
-	}
-	if c.ClusterKey == "" {
-		c.ClusterKey = fmt.Sprintf("manual_%d", time.Now().UnixNano()%100000)
-	}
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO characters(work_id, cluster_key, name_raw, name_target, first_person, speech_style)
-		VALUES(?, ?, ?, ?, ?, ?)
-	`, c.WorkID, c.ClusterKey, c.NameRaw, c.NameTarget, c.FirstPerson, c.SpeechStyle)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
-}
-
-func (s *Store) DeleteCharacter(ctx context.Context, workID, charID int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM characters WHERE id = ? AND work_id = ?`, charID, workID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
-func (s *Store) UpsertGlossaryTerm(ctx context.Context, t GlossaryTerm) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO glossary_terms(work_id, source_term, target_term, ruby_override, notes)
-		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(work_id, source_term) DO UPDATE SET
-			target_term = excluded.target_term,
-			ruby_override = excluded.ruby_override,
-			notes = excluded.notes
-	`, t.WorkID, t.SourceTerm, t.TargetTerm, t.RubyOverride, t.Notes)
-	return err
-}
-
-func (s *Store) DeleteGlossaryTerm(ctx context.Context, workID, termID int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM glossary_terms WHERE id = ? AND work_id = ?`, termID, workID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
-// InsertAutoGlossaryTermIfAbsent records an automatically discovered term only
-// when no manual or previously recorded glossary entry exists for SourceTerm.
-func (s *Store) InsertAutoGlossaryTermIfAbsent(ctx context.Context, t GlossaryTerm) error {
-	if strings.TrimSpace(t.SourceTerm) == "" || strings.TrimSpace(t.TargetTerm) == "" {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO glossary_terms(work_id, source_term, target_term, ruby_override, notes)
-		VALUES(?, ?, ?, ?, ?)
-	`, t.WorkID, t.SourceTerm, t.TargetTerm, t.RubyOverride, t.Notes)
-	return err
-}
-
-func (s *Store) ListGlossary(ctx context.Context, workID int64) ([]GlossaryTerm, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, work_id, source_term, target_term, ruby_override, notes
-		FROM glossary_terms WHERE work_id = ? ORDER BY length(source_term) DESC, id ASC
-	`, workID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []GlossaryTerm
-	for rows.Next() {
-		var g GlossaryTerm
-		if err := rows.Scan(&g.ID, &g.WorkID, &g.SourceTerm, &g.TargetTerm, &g.RubyOverride, &g.Notes); err != nil {
-			return nil, err
-		}
-		out = append(out, g)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) UpsertRelation(ctx context.Context, r CharacterRelation) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO character_relations(work_id, from_char_id, to_char_id, honorific_target, register_note)
-		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(work_id, from_char_id, to_char_id) DO UPDATE SET
-			honorific_target = excluded.honorific_target,
-			register_note = excluded.register_note
-	`, r.WorkID, r.FromCharID, r.ToCharID, r.HonorificTarget, r.RegisterNote)
-	return err
-}
-
-func (s *Store) DeleteRelation(ctx context.Context, workID, fromCharID, toCharID int64) error {
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM character_relations
-		WHERE work_id = ? AND from_char_id = ? AND to_char_id = ?
-	`, workID, fromCharID, toCharID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
-// UpsertRelationIfAbsent records an automatically inferred character relation without
-// overwriting a user-edited or previously established relation.
-func (s *Store) UpsertRelationIfAbsent(ctx context.Context, r CharacterRelation) error {
-	if r.FromCharID <= 0 || r.ToCharID <= 0 || r.FromCharID == r.ToCharID {
-		return nil
-	}
-	if strings.TrimSpace(r.HonorificTarget) == "" && strings.TrimSpace(r.RegisterNote) == "" {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO character_relations(work_id, from_char_id, to_char_id, honorific_target, register_note)
-		VALUES(?, ?, ?, ?, ?)
-	`, r.WorkID, r.FromCharID, r.ToCharID, strings.TrimSpace(r.HonorificTarget), strings.TrimSpace(r.RegisterNote))
-	return err
-}
-
 // UpsertCharacterByName records or enriches a named character discovered during chapter
 // planning. Manually populated fields on an existing character are preserved.
 func (s *Store) UpsertCharacterByName(
@@ -1830,26 +1698,6 @@ func containsDialogueTerm(source, term string) bool {
 		start = left + size
 	}
 	return false
-}
-
-func (s *Store) ListRelations(ctx context.Context, workID int64) ([]CharacterRelation, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT work_id, from_char_id, to_char_id, honorific_target, register_note
-		FROM character_relations WHERE work_id = ?
-	`, workID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []CharacterRelation
-	for rows.Next() {
-		var r CharacterRelation
-		if err := rows.Scan(&r.WorkID, &r.FromCharID, &r.ToCharID, &r.HonorificTarget, &r.RegisterNote); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
 }
 
 func (s *Store) GetStats(ctx context.Context) (Stats, error) {

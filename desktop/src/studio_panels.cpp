@@ -1,4 +1,5 @@
 #include "studio_app.h"
+#include "panel_controls.h"
 
 #include <SDL3/SDL_keycode.h>
 
@@ -7,151 +8,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace prismt {
 
-namespace {
-
-etch::Color with_alpha(etch::Color c, uint8_t a) noexcept {
-    c.a = a;
-    return c;
-}
-
-etch::Str to_etch_str(const std::string& s) noexcept {
-    return etch::Str{s.data(), static_cast<uint32_t>(s.size()), false};
-}
-
-bool contains_case_insensitive(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty()) return true;
-    if (needle.size() > haystack.size()) return false;
-    for (size_t i = 0u; i + needle.size() <= haystack.size(); ++i) {
-        bool ok = true;
-        for (size_t j = 0u; j < needle.size(); ++j) {
-            const int a = std::tolower(static_cast<unsigned char>(haystack[i + j]));
-            const int b = std::tolower(static_cast<unsigned char>(needle[j]));
-            if (a != b) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-bool compact_chip(
-    uint32_t id,
-    etch::Str label,
-    uint16_t icon_id,
-    bool active,
-    etch::Color active_accent,
-    const MangaPalette& p,
-    const StudioFonts& fonts,
-    float height_px = 24.0f,
-    const char* tooltip = nullptr) noexcept
-{
-    const bool hov = etch::hovered(id);
-    if (hov) etch::set_cursor(etch::Cursor::Hand);
-    const bool has_label = (label.chars != nullptr && label.length > 0u);
-    const etch::Color accent = (active_accent.a > 0u) ? active_accent : p.primary;
-
-    etch::begin_box({
-        .id = id,
-        .axis = etch::Axis::Row,
-        .width = etch::Sizing::fit(),
-        .height = etch::Sizing::fixed(height_px),
-        .padding = etch::Padding::xy(has_label ? 8.0f : 6.0f, 0.0f),
-        .gap = 5.0f,
-        .align_x = etch::AlignX::Center,
-        .align_y = etch::AlignY::Center,
-        .background = active ? with_alpha(accent, p.dark ? 54u : 28u) : p.surface,
-        .border_color = active ? accent : (hov ? p.border_strong : p.border),
-        .border_width = active ? 1.25f : 1.0f,
-        .radius = etch::Corners::all(6.0f),
-        .focusable = true,
-        .continuous_corners = true,
-        .hover_background = active ? with_alpha(accent, p.dark ? 72u : 42u) : p.subtle_tint,
-        .press_scale = 0.96f,
-        .transition = etch::SpringSpec::snappy(),
-    });
-    if (icon_id != etch::kInvalidIcon) {
-        etch::icon({
-            .icon_id = icon_id,
-            .size_px = 12.5f,
-            .color = active ? accent : (hov ? p.ink : p.ink_secondary),
-        });
-    }
-    if (has_label) {
-        etch::text(label, {
-            .color = active ? (p.dark ? p.ink : accent) : (hov ? p.ink : p.ink_secondary),
-            .font_size_px = 11.0f,
-            .font_id = active ? fonts.bold : fonts.sans,
-            .wrap = false,
-            .opentype_flags = etch::OpenTypeFlag_TabularNums,
-        });
-    }
-    etch::end_box();
-
-    if (tooltip && tooltip[0] != '\0') {
-        etch::set_tooltip(id, etch::str_cstr(tooltip));
-    }
-    return etch::clicked(id);
-}
-
-bool mini_icon_btn(uint32_t id, uint16_t icon_id, etch::Color col, const MangaPalette& p, const char* tooltip = nullptr) noexcept {
-    const bool hov = etch::hovered(id);
-    if (hov) etch::set_cursor(etch::Cursor::Hand);
-    etch::begin_box({
-        .id = id,
-        .width = etch::Sizing::fixed(22.0f),
-        .height = etch::Sizing::fixed(22.0f),
-        .align_x = etch::AlignX::Center,
-        .align_y = etch::AlignY::Center,
-        .background = hov ? p.subtle_tint : etch::Color::transparent(),
-        .radius = etch::Corners::all(5.0f),
-    });
-    etch::icon({.icon_id = icon_id, .size_px = 12.5f, .color = hov ? col : p.ink_muted});
-    etch::end_box();
-    if (tooltip) etch::set_tooltip(id, etch::str_cstr(tooltip));
-    return etch::clicked(id);
-}
-
-etch::TextInputDesc styled_input_desc(
-    uint32_t id,
-    char* buf,
-    uint32_t cap,
-    etch::Str placeholder,
-    const MangaPalette& p,
-    const StudioFonts& fonts,
-    float height_px = 30.0f) noexcept
-{
-    etch::TextInputDesc d = {};
-    d.id = id;
-    d.buffer = buf;
-    d.capacity = cap;
-    d.placeholder = placeholder;
-    d.width = etch::Sizing::grow();
-    d.height = etch::Sizing::fixed(height_px);
-    d.padding = etch::Padding::xy(9.0f, 6.0f);
-    d.font_size_px = 12.0f;
-    d.font_id = fonts.sans;
-    d.text_color = p.ink;
-    d.placeholder_color = p.ink_muted;
-    d.selection_color = p.selection;
-    d.caret_color = p.impact;
-    d.composition_color = p.primary;
-    d.background = p.surface;
-    d.border_color = p.border_strong;
-    d.hover_border_color = p.primary;
-    d.focus_border_color = p.impact;
-    d.border_width = 1.0f;
-    d.focus_border_width = 1.75f;
-    d.radius = etch::Corners::all(7.0f);
-    d.focus_glow_blur = 6.0f;
-    return d;
-}
-
-}
+using namespace panel_controls;
 
 void StudioApp::render_left_dock_() {
     const uint32_t kLeftDockId = etch::id("prismt_left_dock");
@@ -192,16 +53,11 @@ void StudioApp::render_left_dock_() {
                        state_.left_tab == LeftDockTab::Pages, palette_, fonts_)) {
         state_.left_tab = LeftDockTab::Pages;
     }
-    if (comic_pill_tab(etch::id("prismt_ltab_sources"), kHero, tr(lang, "在线源", "Sources"), icons_.globe,
-                       state_.left_tab == LeftDockTab::Sources, palette_, fonts_)) {
-        state_.left_tab = LeftDockTab::Sources;
-    }
     etch::end_box();
 
     switch (state_.left_tab) {
         case LeftDockTab::Works:   render_works_tab_(); break;
         case LeftDockTab::Pages:   render_pages_tab_(); break;
-        case LeftDockTab::Sources: render_sources_tab_(); break;
     }
 
     etch::end_box();
@@ -233,10 +89,15 @@ void StudioApp::render_works_tab_() {
         .gap = 6.0f,
         .align_y = etch::AlignY::Center,
     });
-    if (comic_button(etch::id("prismt_btn_import_manga"), tr(lang, "导入漫画", "Import Manga"), icons_.plus,
-                     ComicBtnStyle::Primary, palette_, fonts_, &fx_, state_.viewport, false, 30.0f, etch::str_lit("Ctrl+O"))) {
+    if (comic_button(etch::id("prismt_btn_import_manga"), tr(lang, "导入漫画", "Import"), icons_.plus,
+                     ComicBtnStyle::Primary, palette_, fonts_, &fx_, state_.viewport, false, 30.0f,
+                     state_.left_dock_width >= 270 ? etch::str_lit("Ctrl+O") : etch::Str{})) {
         open_modal(ActiveModal::ImportTranslate);
     }
+    if (!state_.pages.empty() &&
+        compact_chip(etch::id("works_read"), tr(lang, "阅读", "Read"), icons_.manga_page, false, palette_.primary,
+                     palette_, fonts_, 28, tr_cstr(lang, "沉浸阅读 (R)", "Reader (R)")))
+        open_reader_(false);
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
     if (mini_icon_btn(etch::id("prismt_btn_refresh_works"), icons_.refresh, palette_.primary, palette_,
                       tr_cstr(lang, "刷新作品库", "Refresh catalog"))) {
@@ -644,36 +505,68 @@ void StudioApp::render_pages_tab_() {
     etch::end_box();
 }
 
-void StudioApp::render_sources_tab_() {
+void StudioApp::render_source_library_() {
     const UiLang lang = state_.ui_lang;
     auto& sd = state_.source_draft;
-    etch::begin_box({.id = etch::id("prismt_sources_scroll"), .axis = etch::Axis::Col,
-                     .width = etch::Sizing::grow(), .height = etch::Sizing::grow(),
-                     .padding = etch::Padding::all(10.0f), .gap = 7.0f, .background = palette_.canvas,
-                     .clip_children = true, .scroll_y = true});
+    etch::begin_box({.id = etch::id("prismt_sources_scroll"),
+                     .axis = etch::Axis::Col,
+                     .width = etch::Sizing::grow(),
+                     .height = etch::Sizing::grow(),
+                     .gap = 10,
+                     .background = palette_.canvas,
+                     .clip_children = true});
     const auto note = [&](etch::Str value, etch::Color color) {
         etch::text(value, {.color = color, .font_size_px = 11.5f, .font_id = fonts_.sans, .wrap = true});
     };
-    const auto button = [&](uint32_t id, etch::Str label, uint16_t icon, ComicBtnStyle style, bool disabled = false) {
+    const auto button = [&](uint32_t id, etch::Str label, uint16_t icon, ComicBtnStyle style,
+                            bool disabled = false) {
         return comic_button(id, label, icon, style, palette_, fonts_, &fx_, state_.viewport, disabled, 28.0f);
     };
+    bool virtual_rows = false;
     const auto row = [&](uint32_t id, const std::string& title, const std::string& detail, bool enabled = true) {
         const bool hovered = enabled && etch::hovered(id);
-        if (hovered) etch::set_cursor(etch::Cursor::Hand);
-        etch::begin_box({.id = id, .axis = etch::Axis::Col, .width = etch::Sizing::grow(),
-                         .padding = etch::Padding::xy(9.0f, 7.0f), .gap = 2.0f, .background = palette_.surface,
-                         .border_color = hovered ? palette_.primary : palette_.border, .border_width = 1.0f,
-                         .radius = etch::Corners::all(7.0f)});
+        if (hovered)
+            etch::set_cursor(etch::Cursor::Hand);
+        etch::begin_box({.id = id,
+                         .axis = etch::Axis::Col,
+                         .width = etch::Sizing::grow(),
+                         .height = virtual_rows ? etch::Sizing::fixed(50) : etch::Sizing::fit(),
+                         .padding = etch::Padding::xy(9.0f, 7.0f),
+                         .gap = 2.0f,
+                         .background = palette_.surface,
+                         .border_color = hovered ? palette_.primary : palette_.border,
+                         .border_width = 1.0f,
+                         .radius = etch::Corners::all(7.0f),
+                         .clip_children = virtual_rows,
+                         .focusable = enabled});
         etch::text(to_etch_str(title), {.color = enabled ? palette_.ink : palette_.ink_muted,
-            .font_size_px = 12.0f, .font_id = fonts_.bold, .wrap = true});
-        if (!detail.empty()) note(to_etch_str(detail), palette_.ink_muted);
+                                        .font_size_px = 12.0f,
+                                        .font_id = fonts_.bold,
+                                        .wrap = !virtual_rows,
+                                        .ellipsis = virtual_rows});
+        if (!detail.empty())
+            etch::text(to_etch_str(detail), {.color = palette_.ink_muted,
+                                             .font_size_px = 11.5f,
+                                             .font_id = fonts_.sans,
+                                             .wrap = !virtual_rows,
+                                             .ellipsis = virtual_rows});
         etch::end_box();
-        return enabled && etch::clicked(id);
+        if (virtual_rows && hovered)
+            etch::set_tooltip(id, to_etch_str(title));
+        etch::emit_a11y_node(id, etch::A11yRole::Button, to_etch_str(title), to_etch_str(detail),
+                             enabled ? etch::A11yState_None : etch::A11yState_Disabled,
+                             enabled ? etch::a11y_action_bit(etch::A11yAction::Press) : 0);
+        return enabled && (etch::clicked(id) || etch::take_a11y_action(id, etch::A11yAction::Press) ||
+                           (etch::focused(id) &&
+                            (etch::consume_key_pressed(SDLK_RETURN) || etch::consume_key_pressed(SDLK_SPACE))));
     };
 
     if (state_.demo_mode || !state_.daemon_online) {
-        note(state_.demo_mode ? tr(lang, "演示模式。打开普通工作台以访问在线图源。", "Open Studio outside demo mode to browse online sources.")
-                              : tr(lang, "连接本地服务后即可浏览和导入。", "Connect to the local service to browse and import."), palette_.ink_secondary);
+        note(state_.demo_mode
+                 ? tr(lang, "演示模式。打开普通工作台以访问在线图源。",
+                      "Open Studio outside demo mode to browse online sources.")
+                 : tr(lang, "连接本地服务后即可浏览和导入。", "Connect to the local service to browse and import."),
+             palette_.ink_secondary);
         etch::end_box();
         return;
     }
@@ -688,94 +581,43 @@ void StudioApp::render_sources_tab_() {
         next = std::move(view);
     };
     if (sd.path.empty()) {
-        etch::begin_box({.axis = etch::Axis::Row, .gap = 5.0f, .wrap = true});
-        if (compact_chip(etch::id("prismt_src_links"), tr(lang, "打开链接", "Open link"), icons_.globe,
-                         !sd.title_search, palette_.primary, palette_, fonts_)) {
-            sd.title_search = false; sd.error.clear();
+        etch::begin_box(
+            {.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .height = etch::Sizing::grow(), .gap = 22});
+        etch::begin_box({.id = etch::id("catalogs"),
+                         .axis = etch::Axis::Col,
+                         .width = etch::Sizing::grow(),
+                         .height = etch::Sizing::grow(),
+                         .padding = etch::Padding::all(18),
+                         .gap = 10,
+                         .background = palette_.surface,
+                         .border_color = palette_.border,
+                         .border_width = 1,
+                         .radius = etch::Corners::all(12),
+                         .clip_children = true,
+                         .scroll_y = true});
+        zed_section_header(tr(lang, "已保存图源", "Saved sources"), {}, palette_, fonts_, palette_.primary);
+        if (state_.sources.empty()) {
+            etch::begin_box({.axis = etch::Axis::Col,
+                             .width = etch::Sizing::grow(),
+                             .height = etch::Sizing::grow(),
+                             .gap = 14,
+                             .align_x = etch::AlignX::Center,
+                             .align_y = etch::AlignY::Center});
+            etch::icon({.icon_id = icons_.globe, .size_px = 46, .color = palette_.primary});
+            etch::text(tr(lang, "还没有图源", "No sources yet"),
+                       {.color = palette_.ink, .font_size_px = 20, .font_id = fonts_.bold});
+            etch::text(tr(lang, "在右侧保存目录链接，或导入自己的 JavaScript 插件。",
+                          "Save a catalog URL or import your own JavaScript plugin on the right."),
+                       {.color = palette_.ink_secondary, .font_size_px = 14, .font_id = fonts_.sans, .wrap = true});
+            etch::end_box();
         }
-        if (compact_chip(etch::id("prismt_src_search"), tr(lang, "搜 MangaDex", "Search MangaDex"), icons_.search,
-                         sd.title_search, palette_.primary, palette_, fonts_)) {
-            sd.title_search = true;
-            sd.show_bookmark = false;
-            std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
-            sd.error.clear();
-        }
-        etch::end_box();
-        auto input = sd.title_search
-            ? styled_input_desc(etch::id("prismt_src_query"), sd.query, sizeof(sd.query), tr(lang, "作品名", "Comic title"), palette_, fonts_, 28.0f)
-            : styled_input_desc(etch::id("prismt_src_url"), sd.link, sizeof(sd.link), tr(lang, "漫画或目录链接；多张图片每行一条", "Comic or catalog URL; one image URL per line"), palette_, fonts_, 46.0f);
-        input.multiline = !sd.title_search;
-        input.submit_on_enter = sd.title_search;
-        const char* value = sd.title_search ? sd.query : sd.link;
-        const auto edit = etch::text_input(input);
-        if (edit.changed && !sd.title_search) {
-            std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
-        }
-        if (sd.title_search) {
-            etch::text_input(styled_input_desc(etch::id("prismt_src_language"), sd.language, sizeof(sd.language),
-                tr(lang, "章节语言，如 en、ja，留空显示全部", "Chapter language, e.g. en, ja; blank for all"), palette_, fonts_, 26.0f));
-        }
-        if (sd.title_search || contains_case_insensitive(sd.link, "mangadex.org/")) {
-            etch::checkbox({.id = etch::id("prismt_src_datasaver"), .label = tr(lang, "使用省流图片", "Use data-saver images"),
-                            .checked = &sd.data_saver, .box_size_px = 14.0f, .font_size_px = 11.0f, .accent = palette_.primary});
-        }
-        if ((button(etch::id("prismt_src_open"), sd.title_search ? tr(lang, "搜索作品", "Search") : tr(lang, "打开链接", "Open link"),
-                    sd.title_search ? icons_.search : icons_.globe, ComicBtnStyle::Primary, !value[0]) || edit.submitted) && value[0]) {
-            if (sd.title_search) {
-                SourceView view;
-                view.label = sd.query;
-                view.request = JsonValue::object();
-                view.request.set("kind", "mangadex_search");
-                view.request.set("query", std::string(sd.query));
-                next = std::move(view);
-            } else open_link(sd.link, tr_cstr(lang, "链接预览", "Link preview"));
-        }
-        if (!sd.title_search && sd.link[0] && !std::strpbrk(sd.link, "\r\n")) {
-            if (compact_chip(etch::id("prismt_src_bookmark"), tr(lang, "保存此图源", "Save this source"), icons_.plus,
-                             sd.show_bookmark, palette_.primary, palette_, fonts_)) {
-                sd.show_bookmark = !sd.show_bookmark;
-                if (!sd.show_bookmark) std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
-            }
-            if (sd.show_bookmark) {
-                etch::text_input(styled_input_desc(etch::id("prismt_src_name"), sd.bookmark_name, sizeof(sd.bookmark_name),
-                    tr(lang, "图源名称", "Source name"), palette_, fonts_, 27.0f));
-                auto auth = styled_input_desc(etch::id("prismt_src_auth"), sd.authorization, sizeof(sd.authorization),
-                    tr(lang, "Authorization 请求头（可选）", "Authorization header (optional)"), palette_, fonts_, 27.0f);
-                auth.password = true;
-                etch::text_input(auth);
-                etch::begin_box({.axis = etch::Axis::Row, .gap = 4.0f, .wrap = true});
-                for (size_t i = 0; i < kFormatProfiles.size(); ++i) {
-                    if (compact_chip(etch::id_index(etch::id("prismt_src_profile"), static_cast<uint32_t>(i)),
-                                     str_sv(tr_format_profile(lang, kFormatProfiles[i])), etch::kInvalidIcon,
-                                     sd.bookmark_profile == static_cast<int>(i), palette_.primary, palette_, fonts_)) {
-                        sd.bookmark_profile = static_cast<int>(i);
-                    }
-                }
-                etch::end_box();
-                if (button(etch::id("prismt_src_save"), tr(lang, "保存并打开", "Save and open"), icons_.check, ComicBtnStyle::Secondary,
-                           !sd.bookmark_name[0] || sd.save_request)) {
-                    ComicSource source;
-                    source.name = sd.bookmark_name;
-                    source.base_url = sd.link;
-                    source.kind = "direct_urls";
-                    source.default_profile = kFormatProfiles[static_cast<size_t>(sd.bookmark_profile)];
-                    if (sd.authorization[0]) source.headers["Authorization"] = sd.authorization;
-                    sd.save_request = bridge_.create_source(source);
-                }
-            }
-        }
-        zed_section_header(tr(lang, "公开漫画", "Public comics"), {}, palette_, fonts_, palette_.cyan);
-        if (row(etch::id("prismt_src_xkcd"), "xkcd", tr_cstr(lang, "官方目录 · 最新话在前", "Official archive · newest first"))) {
-            open_link("https://xkcd.com/archive/", "xkcd");
-        }
-        if (row(etch::id("prismt_src_ndl"), tr_cstr(lang, "水野年方 · 小说插画", "Mizuno Toshikata illustrations"),
-                tr_cstr(lang, "日本国立国会图书馆", "National Diet Library, Japan"))) {
-            open_link("https://dl.ndl.go.jp/pid/851716", tr_cstr(lang, "水野年方 · 小说插画", "Mizuno Toshikata illustrations"));
-        }
-        if (!state_.sources.empty()) zed_section_header(tr(lang, "已保存图源", "Saved sources"), {}, palette_, fonts_, palette_.primary);
         for (const auto& source : state_.sources) {
-            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .align_y = etch::AlignY::Center});
-            if (row(etch::id_index(etch::id("prismt_src_saved"), static_cast<uint32_t>(source.id)), source.name, source.base_url)) {
+            etch::begin_box({.axis = etch::Axis::Row,
+                             .width = etch::Sizing::grow(),
+                             .gap = 5.0f,
+                             .align_y = etch::AlignY::Center});
+            if (row(etch::id_index(etch::id("prismt_src_saved"), static_cast<uint32_t>(source.id)), source.name,
+                    (source.kind == "plugin" ? "JS  ·  " : "") + source.base_url)) {
                 SourceView view;
                 view.label = source.name;
                 view.source_id = source.id;
@@ -784,332 +626,321 @@ void StudioApp::render_sources_tab_() {
                 next = std::move(view);
             }
             if (mini_icon_btn(etch::id_index(etch::id("prismt_src_del"), static_cast<uint32_t>(source.id)),
-                              icons_.trash, palette_.danger, palette_, tr_cstr(lang, "删除已存图源", "Delete saved source"))) {
+                              icons_.trash, palette_.danger, palette_,
+                              tr_cstr(lang, "删除已存图源", "Delete saved source"))) {
                 bridge_.delete_source(source.id);
             }
             etch::end_box();
         }
+        etch::end_box();
+        etch::begin_box({.id = etch::id("source_tools"),
+                         .axis = etch::Axis::Col,
+                         .width = etch::Sizing::fixed(std::clamp(state_.viewport.x * .31f, 320.f, 470.f)),
+                         .height = etch::Sizing::grow(),
+                         .padding = etch::Padding::all(18),
+                         .gap = 12,
+                         .background = palette_.surface,
+                         .border_color = palette_.border,
+                         .border_width = 1,
+                         .radius = etch::Corners::all(12),
+                         .clip_children = true,
+                         .scroll_y = true});
+        zed_section_header(tr(lang, "打开链接", "Open link"), {}, palette_, fonts_, palette_.primary);
+        auto input = styled_input_desc(
+            etch::id("prismt_src_url"), sd.link, sizeof(sd.link),
+            tr(lang, "漫画、目录或图片链接，每行一条", "Comic, catalog or image URLs, one per line"), palette_,
+            fonts_, 76.f);
+        input.multiline = true;
+        if (etch::text_input(input).changed)
+            std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
+        if (button(etch::id("prismt_src_open"), tr(lang, "打开链接", "Open link"), icons_.globe,
+                   ComicBtnStyle::Primary, !sd.link[0]))
+            open_link(sd.link, tr_cstr(lang, "链接预览", "Link preview"));
+        if (sd.link[0] && !std::strpbrk(sd.link, "\r\n")) {
+            if (compact_chip(etch::id("prismt_src_bookmark"), tr(lang, "保存此图源", "Save this source"),
+                             icons_.plus, sd.show_bookmark, palette_.primary, palette_, fonts_)) {
+                sd.show_bookmark = !sd.show_bookmark;
+                if (!sd.show_bookmark)
+                    std::fill(std::begin(sd.authorization), std::end(sd.authorization), 0);
+            }
+            if (sd.show_bookmark) {
+                etch::text_input(styled_input_desc(etch::id("prismt_src_name"), sd.bookmark_name,
+                                                   sizeof(sd.bookmark_name), tr(lang, "图源名称", "Source name"),
+                                                   palette_, fonts_, 27.0f));
+                auto auth =
+                    styled_input_desc(etch::id("prismt_src_auth"), sd.authorization, sizeof(sd.authorization),
+                                      tr(lang, "Authorization 请求头（可选）", "Authorization header (optional)"),
+                                      palette_, fonts_, 27.0f);
+                auth.password = true;
+                etch::text_input(auth);
+                etch::begin_box({.axis = etch::Axis::Row, .gap = 4.0f, .wrap = true});
+                for (size_t i = 0; i < kFormatProfiles.size(); ++i) {
+                    if (compact_chip(etch::id_index(etch::id("prismt_src_profile"), static_cast<uint32_t>(i)),
+                                     str_sv(tr_format_profile(lang, kFormatProfiles[i])), etch::kInvalidIcon,
+                                     sd.bookmark_profile == static_cast<int>(i), palette_.primary, palette_,
+                                     fonts_)) {
+                        sd.bookmark_profile = static_cast<int>(i);
+                    }
+                }
+                etch::end_box();
+                if (button(etch::id("prismt_src_save"), tr(lang, "保存并打开", "Save and open"), icons_.check,
+                           ComicBtnStyle::Secondary, !sd.bookmark_name[0] || sd.save_request)) {
+                    ComicSource source;
+                    source.name = sd.bookmark_name;
+                    source.base_url = sd.link;
+                    source.kind = "direct_urls";
+                    source.default_profile = kFormatProfiles[static_cast<size_t>(sd.bookmark_profile)];
+                    if (sd.authorization[0])
+                        source.headers["Authorization"] = sd.authorization;
+                    sd.save_request = bridge_.create_source(source);
+                }
+            }
+        }
+        zed_section_header(tr(lang, "JS 图源插件", "JavaScript sources"), {}, palette_, fonts_, palette_.primary);
+        if (button(etch::id("src_js_import"), tr(lang, "导入 .js 插件", "Import .js plugin"), icons_.plus,
+                   ComicBtnStyle::Secondary, sd.save_request != 0 || !sd.pending_script.empty()))
+            pick_extension_(PendingDialogKind::ImportPlugin);
+        note(tr(lang, "只导入可信脚本。打开图源时，脚本可访问声明的 HTTPS 站点。",
+                "Only import trusted scripts. Opening a source allows requests to declared HTTPS origins."),
+             palette_.ink_muted);
+        if (!sd.pending_script.empty()) {
+            note(to_etch_str(sd.plugin_name), palette_.ink);
+            note(tr(lang, "脚本请求访问以下站点：", "This script requests access to:"), palette_.ink_secondary);
+            for (const auto& origin : sd.plugin_origins)
+                note(to_etch_str(origin), palette_.primary);
+            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6, .wrap = true});
+            if (button(etch::id("src_js_accept"), tr(lang, "允许并安装", "Allow & install"), icons_.check,
+                       ComicBtnStyle::Primary)) {
+                sd.save_request = bridge_.install_plugin(std::exchange(sd.pending_script, {}));
+            }
+            if (button(etch::id("src_js_cancel"), tr(lang, "取消", "Cancel"), etch::kInvalidIcon,
+                       ComicBtnStyle::Secondary))
+                sd.pending_script.clear();
+            etch::end_box();
+        }
+        etch::end_box();
+        etch::end_box();
     } else {
-        const std::string parent = sd.path.size() == 1 ? tr_cstr(lang, "在线源", "Sources") : sd.path[sd.path.size()-2].label;
+        const std::string parent = sd.path.size() == 1 ? (state_.reading.tab == ReadingTab::Search
+                                                              ? tr_cstr(lang, "搜索结果", "Search results")
+                                                              : tr_cstr(lang, "图源", "Sources"))
+                                                       : sd.path[sd.path.size() - 2].label;
         if (button(etch::id("prismt_src_back"), to_etch_str(tr_cstr(lang, "返回 ", "Back to ") + parent),
                    icons_.arrow_left, ComicBtnStyle::Secondary)) {
-            sd.path.pop_back();
-            sd.probe_request = 0;
-            sd.error.clear();
-            sd.visible_pages = 8;
-            sync_source_titles_();
+            source_back_();
             etch::end_box();
             return;
         }
+        etch::begin_box({.id = etch::id_index(etch::id("source_detail"), uint32_t(sd.path.size())),
+                         .axis = etch::Axis::Col,
+                         .width = etch::Sizing::grow(),
+                         .height = etch::Sizing::grow(),
+                         .padding = etch::Padding::all(20),
+                         .gap = 12,
+                         .background = palette_.surface,
+                         .border_color = palette_.border,
+                         .border_width = 1,
+                         .radius = etch::Corners::all(12),
+                         .clip_children = true,
+                         .scroll_y = true});
         SourceView& view = sd.path.back();
         const auto& r = view.result;
-        etch::text(to_etch_str(view.label), {.color = palette_.ink, .font_size_px = 14.0f, .font_id = fonts_.bold, .wrap = true});
+        etch::text(to_etch_str(view.label),
+                   {.color = palette_.ink, .font_size_px = 21.0f, .font_id = fonts_.bold, .wrap = true});
+        if (r.source_kind == "plugin" &&
+            (view.request.get_string("action").empty() || view.request.get_string("action") == "search")) {
+            auto field = styled_input_desc(etch::id("plugin_query"), sd.plugin_query, sizeof(sd.plugin_query),
+                                           tr(lang, "在此图源搜索", "Search this source"), palette_, fonts_, 28);
+            field.submit_on_enter = true;
+            auto input = etch::text_input(field);
+            if ((button(etch::id("plugin_search"), tr(lang, "站内搜索", "Search source"), icons_.search,
+                        ComicBtnStyle::Secondary, sd.probe_request || !sd.plugin_query[0]) ||
+                 input.submitted) &&
+                !sd.probe_request && sd.plugin_query[0]) {
+                auto child = view.child(sd.plugin_query);
+                child.request = JsonValue::object({{"action", "search"}, {"query", sd.plugin_query}});
+                next = std::move(child);
+            }
+        }
         if (sd.probe_request) {
             note(tr(lang, "正在读取图源…", "Loading source…"), palette_.ink_secondary);
         } else if (r.kind == SourceBrowseKind::Unknown && !sd.error.empty() && view.request.is_object()) {
-            if (button(etch::id("prismt_src_retry"), tr(lang, "重试", "Retry"), icons_.refresh, ComicBtnStyle::Secondary)) {
+            if (button(etch::id("prismt_src_retry"), tr(lang, "重试", "Retry"), icons_.refresh,
+                       ComicBtnStyle::Secondary)) {
                 sd.error.clear();
                 sd.probe_request = bridge_.probe_source(view.request);
             }
         } else if (r.kind == SourceBrowseKind::Pages || r.kind == SourceBrowseKind::Archive) {
             note(to_etch_str(r.kind == SourceBrowseKind::Pages
-                ? std::to_string(r.pages.size()) + tr_cstr(lang, " 页 · 原始阅读顺序", " pages in reading order")
-                : tr_cstr(lang, "CBZ / ZIP · 导入时读取页数", "CBZ / ZIP · page count available on import")), palette_.ink_secondary);
+                                 ? std::to_string(r.pages.size()) +
+                                       tr_cstr(lang, " 页 · 原始阅读顺序", " pages in reading order")
+                                 : tr_cstr(lang, "CBZ / ZIP · 导入时读取页数",
+                                           "CBZ / ZIP · page count available on import")),
+                 palette_.ink_secondary);
+            etch::begin_box({.axis = etch::Axis::Row,
+                             .width = etch::Sizing::grow(),
+                             .gap = 10,
+                             .align_y = etch::AlignY::Center});
+            if (button(etch::id("reader_online"),
+                       book_request_ ? tr(lang, "正在打开…", "Opening…") : tr(lang, "开始阅读", "Read chapter"),
+                       icons_.manga_page, ComicBtnStyle::Primary, book_request_ != 0))
+                open_reader_(true);
+            if (button(etch::id("read_import_options"), tr(lang, "导入到翻译工作台", "Send to translation"),
+                       icons_.edit, ComicBtnStyle::Secondary))
+                view.import_options = !view.import_options;
+            etch::end_box();
             if (!r.pages.empty()) {
                 InlayImageResult thumb = {};
-                if (!view.preview_key.empty() && inlay_panels_.resolve_thumb(view.preview_key, &thumb) && thumb.texture) {
-                    etch::image({.texture = thumb.texture, .width = etch::Sizing::grow(), .height = etch::Sizing::fixed(160.0f),
-                                 .fit = etch::ImageFit::Contain, .source_size = {thumb.width_px, thumb.height_px}});
+                if (!view.preview_key.empty() && inlay_panels_.resolve_thumb(view.preview_key, &thumb) &&
+                    thumb.texture) {
+                    etch::image({.texture = thumb.texture,
+                                 .width = etch::Sizing::grow(),
+                                 .height = etch::Sizing::fixed(160.0f),
+                                 .fit = etch::ImageFit::Contain,
+                                 .source_size = {thumb.width_px, thumb.height_px}});
                 } else {
                     const bool loading = view.preview_request || (!view.preview_key.empty() &&
-                        inlay_panels_.thumb_status(view.preview_key) == INLAY_IMAGE_STATUS_LOADING);
-                    if (button(etch::id("prismt_src_preview"), loading ? tr(lang, "正在读取首页…", "Loading first page…") :
-                               tr(lang, "预览首页", "Preview first page"), icons_.eye, ComicBtnStyle::Secondary, loading)) {
+                                                                  inlay_panels_.thumb_status(view.preview_key) ==
+                                                                      INLAY_IMAGE_STATUS_LOADING);
+                    if (button(etch::id("prismt_src_preview"),
+                               loading ? tr(lang, "正在读取首页…", "Loading first page…")
+                                       : tr(lang, "预览首页", "Preview first page"),
+                               icons_.eye, ComicBtnStyle::Secondary, loading)) {
                         view.preview_error.clear();
                         view.preview_key.clear();
                         view.preview_request = bridge_.preview_source_page(view.source_id, r.pages.front());
                     }
                 }
-                if (!view.preview_error.empty()) note(to_etch_str(view.preview_error), palette_.danger);
+                if (!view.preview_error.empty())
+                    note(to_etch_str(view.preview_error), palette_.danger);
             }
-            note(tr(lang, "作品名", "Book title"), palette_.ink_secondary);
-            etch::text_input(styled_input_desc(etch::id("prismt_src_work"), sd.work_title, sizeof(sd.work_title), {}, palette_, fonts_, 27));
-            note(tr(lang, "章节名", "Chapter title"), palette_.ink_secondary);
-            etch::text_input(styled_input_desc(etch::id("prismt_src_chapter"), sd.chapter_title, sizeof(sd.chapter_title), {}, palette_, fonts_, 27));
-            const bool usable = (r.kind == SourceBrowseKind::Pages && !r.pages.empty()) || !r.archive_url.empty();
-            const bool blocked = !usable || !state_.health.engine_connected || !sd.work_title[0] || !sd.chapter_title[0] || sd.job_request;
-            if (!state_.health.engine_connected) {
-                note(tr(lang, "本地算子尚未连接，导入需要先准备运行环境。", "Connect the local engine before importing."), palette_.ink_muted);
-                if (button(etch::id("prismt_src_setup"), tr(lang, "运行环境设置", "Runtime setup"), icons_.sliders, ComicBtnStyle::Secondary)) {
-                    open_modal(ActiveModal::Settings);
-                    state_.settings_draft.active_tab = SettingsTab::Performance;
+            if (view.import_options) {
+                note(tr(lang, "作品名", "Book title"), palette_.ink_secondary);
+                etch::text_input(styled_input_desc(etch::id("prismt_src_work"), sd.work_title,
+                                                   sizeof(sd.work_title), {}, palette_, fonts_, 27));
+                note(tr(lang, "章节名", "Chapter title"), palette_.ink_secondary);
+                etch::text_input(styled_input_desc(etch::id("prismt_src_chapter"), sd.chapter_title,
+                                                   sizeof(sd.chapter_title), {}, palette_, fonts_, 27));
+                const bool usable =
+                    (r.kind == SourceBrowseKind::Pages && !r.pages.empty()) || !r.archive_url.empty();
+                const bool blocked = !usable || !state_.health.engine_connected || !sd.work_title[0] ||
+                                     !sd.chapter_title[0] || sd.job_request;
+                if (!state_.health.engine_connected) {
+                    note(tr(lang, "本地算子尚未连接，导入需要先准备运行环境。",
+                            "Connect the local engine before importing."),
+                         palette_.ink_muted);
+                    if (button(etch::id("prismt_src_setup"), tr(lang, "运行环境设置", "Runtime setup"),
+                               icons_.sliders, ComicBtnStyle::Secondary)) {
+                        open_modal(ActiveModal::Settings);
+                        state_.settings_draft.active_tab = SettingsTab::Performance;
+                    }
+                    if (button(etch::id("prismt_src_refresh"), tr(lang, "刷新连接", "Refresh connection"),
+                               icons_.refresh, ComicBtnStyle::Secondary)) {
+                        bridge_.refresh_bootstrap();
+                    }
                 }
-                if (button(etch::id("prismt_src_refresh"), tr(lang, "刷新连接", "Refresh connection"), icons_.refresh, ComicBtnStyle::Secondary)) {
-                    bridge_.refresh_bootstrap();
+                if (button(etch::id("prismt_src_analyze"), tr(lang, "导入并分析", "Import and analyze"),
+                           icons_.download, ComicBtnStyle::Primary, blocked)) {
+                    start_source_import_(true);
                 }
-            }
-            if (button(etch::id("prismt_src_analyze"), tr(lang, "导入并分析", "Import and analyze"), icons_.download, ComicBtnStyle::Primary, blocked)) {
-                start_source_import_(true);
-            }
-            if (state_.health.llm_configured) {
-                if (button(etch::id("prismt_src_translate"), tr(lang, "导入并翻译", "Import and translate"), icons_.sparkles, ComicBtnStyle::Secondary, blocked)) {
-                    start_source_import_(false);
+                if (state_.health.llm_configured) {
+                    if (button(etch::id("prismt_src_translate"), tr(lang, "导入并翻译", "Import and translate"),
+                               icons_.sparkles, ComicBtnStyle::Secondary, blocked)) {
+                        start_source_import_(false);
+                    }
+                } else {
+                    note(tr(lang, "配置翻译端点后可导入并翻译。",
+                            "Configure a translation endpoint to import and translate."),
+                         palette_.ink_muted);
                 }
-            } else {
-                note(tr(lang, "配置翻译端点后可导入并翻译。", "Configure a translation endpoint to import and translate."), palette_.ink_muted);
+                if (sd.job_request)
+                    note(tr(lang, "正在创建导入任务…", "Starting import…"), palette_.ink_secondary);
             }
-            if (sd.job_request) note(tr(lang, "正在创建导入任务…", "Starting import…"), palette_.ink_secondary);
             for (size_t i = 0; i < std::min(sd.visible_pages, r.pages.size()); ++i) {
                 const auto& p = r.pages[i];
-                note(to_etch_str(std::to_string(i+1) + ". " + (p.filename.empty() ? tr_cstr(lang, "图像", "Image") : p.filename)), palette_.ink_secondary);
+                if (row(etch::id_index(etch::id("read_jump"), uint32_t(i)),
+                        std::to_string(i + 1) + "    " + p.filename, tr_cstr(lang, "从此页阅读", "Read here"))) {
+                    open_reader_(true);
+                    if (reader_.active) {
+                        reader_.index = int(i);
+                        reader_.offset = 0;
+                    }
+                }
             }
-            if (sd.visible_pages < r.pages.size() && button(etch::id("prismt_src_more_pages"), tr(lang, "更多页", "More pages"), icons_.plus, ComicBtnStyle::Secondary)) {
+            if (sd.visible_pages < r.pages.size() &&
+                button(etch::id("prismt_src_more_pages"), tr(lang, "更多页", "More pages"), icons_.plus,
+                       ComicBtnStyle::Secondary)) {
                 sd.visible_pages += 12;
             }
         } else {
-            for (size_t i = 0; i < r.comics.size(); ++i) {
+            const auto count = static_cast<uint32_t>(r.comics.size() + r.chapters.size());
+            virtual_rows = count > 10;
+            etch::VirtualListSlice slice{.end_index = count};
+            if (virtual_rows) {
+                const auto list_id =
+                    etch::id(view.label.c_str(),
+                             etch::id_index(etch::id("source_results"), static_cast<uint32_t>(sd.path.size())));
+                slice = etch::begin_virtual_list(
+                    {.id = list_id,
+                     .item_count = count,
+                     .item_height_px = 50,
+                     .row_gap_px = 5,
+                     .width = etch::Sizing::grow(),
+                     .height = etch::Sizing::fixed(std::max(180.f, state_.viewport.y - 390.f)),
+                     .scroll_fade_px = 10});
+            }
+            for (size_t i = slice.first_index; i < r.comics.size() && i < slice.end_index; ++i) {
                 const auto& comic = r.comics[i];
                 if (!row(etch::id_index(etch::id("prismt_src_comic"), static_cast<uint32_t>(i)), comic.title,
-                         tr_cstr(lang, "打开目录", "Open catalog"), !comic.chapters.empty() || !comic.url.empty() || comic.source_kind == "mangadex")) continue;
-                auto child = view.child(comic.title);
-                child.work_title = comic.title;
-                if (child.profile == "auto" && !comic.format_profile.empty()) child.profile = comic.format_profile;
-                if (!comic.chapters.empty()) {
-                    child.result.kind = SourceBrowseKind::Chapters;
-                    child.result.source_kind = comic.source_kind;
-                    child.result.title = comic.title;
-                    child.result.chapters = comic.chapters;
-                } else {
-                    child.request = JsonValue::object();
-                    if (comic.source_kind == "mangadex") {
-                        child.request.set("kind", "mangadex_chapters");
-                        child.request.set("manga_id", comic.id);
-                    } else {
-                        child.request.set("kind", "opds");
-                        child.request.set("url", comic.url);
-                    }
-                }
+                         tr_cstr(lang, "打开目录", "Open catalog"),
+                         !comic.chapters.empty() || !comic.url.empty() || comic.source_kind == "plugin"))
+                    continue;
+                auto child = view.comic(i);
                 next = std::move(child);
             }
-            for (size_t i = 0; i < r.chapters.size(); ++i) {
+            for (size_t j = std::max<size_t>(slice.first_index, r.comics.size()); j < slice.end_index; ++j) {
+                const size_t i = j - r.comics.size();
                 const auto& ch = r.chapters[i];
                 std::string detail = ch.language;
-                if (ch.page_count > 0) detail += (detail.empty() ? "" : " · ") + std::to_string(ch.page_count) + tr_cstr(lang, " 页", " pages");
-                const bool can_open = ch.unavailable_reason.empty() && (!ch.pages.empty() || !ch.archive_url.empty() || !ch.url.empty() || (ch.source_kind=="mangadex" && !ch.id.empty()));
-                if (!can_open) detail = ch.unavailable_reason.empty() ? tr_cstr(lang,"未提供可导入内容","No import available") : ch.unavailable_reason;
-                if (!row(etch::id_index(etch::id("prismt_src_entry"), static_cast<uint32_t>(i)), ch.title, detail, can_open)) continue;
-                auto child = view.child(ch.title);
-                if (child.work_title.empty()) child.work_title = r.title;
-                child.chapter_title = ch.title;
-                if (!ch.pages.empty() || !ch.archive_url.empty()) {
-                    child.result.kind = !ch.pages.empty() ? SourceBrowseKind::Pages : SourceBrowseKind::Archive;
-                    child.result.source_kind = ch.source_kind;
-                    child.result.pages = ch.pages;
-                    child.result.archive_url = ch.archive_url;
-                } else {
-                    child.request = JsonValue::object();
-                    child.request.set("kind", "direct");
-                    child.request.set("url", ch.url.empty() ? "https://mangadex.org/chapter/"+ch.id : ch.url);
-                }
-                next = std::move(child);
+                if (ch.page_count > 0)
+                    detail += (detail.empty() ? "" : " · ") + std::to_string(ch.page_count) +
+                              tr_cstr(lang, " 页", " pages");
+                const bool can_open = ch.readable();
+                if (!can_open)
+                    detail = ch.unavailable_reason.empty()
+                                 ? tr_cstr(lang, "未提供可导入内容", "No import available")
+                                 : ch.unavailable_reason;
+                if (!row(etch::id_index(etch::id("prismt_src_entry"), static_cast<uint32_t>(i)), ch.title, detail,
+                         can_open))
+                    continue;
+                next = view.chapter(i);
             }
-            if (r.chapters.empty() && r.comics.empty()) note(tr(lang, "没有可显示的作品或章节。", "No titles or chapters on this page."), palette_.ink_muted);
-            if ((!r.next_url.empty() || r.next_offset > 0) && button(etch::id("prismt_src_next"), tr(lang, "下一页", "Next page"), icons_.arrow_right, ComicBtnStyle::Secondary)) {
+            if (virtual_rows)
+                etch::end_virtual_list();
+            if (r.chapters.empty() && r.comics.empty())
+                note(tr(lang, "没有可显示的作品或章节。", "No titles or chapters on this page."),
+                     palette_.ink_muted);
+            if ((!r.next_url.empty() || r.next_offset > 0) &&
+                button(etch::id("prismt_src_next"), tr(lang, "下一页", "Next page"), icons_.arrow_right,
+                       ComicBtnStyle::Secondary)) {
                 auto child = view.child(view.label);
                 child.request = view.request;
                 if (r.next_offset > 0) {
                     child.request.set("offset", r.next_offset);
                 } else {
-                    child.request = JsonValue::object();
-                    child.request.set("kind","opds");
-                    child.request.set("url",r.next_url);
+                    child.request.set("kind", "opds");
+                    child.request.set("url", r.next_url);
                 }
                 next = std::move(child);
             }
         }
+        etch::end_box();
     }
-    if (!sd.error.empty()) note(to_etch_str(sd.error), palette_.danger);
+    if (!sd.error.empty())
+        note(to_etch_str(sd.error), palette_.danger);
     etch::end_box();
-    if (next) open_source_view_(std::move(*next));
-}
-
-void StudioApp::render_stage_toolbar_() {
-    const UiLang lang = state_.ui_lang;
-    const uint32_t kBarId = etch::id("prismt_stage_toolbar");
-    const etch::Rect prev_b = etch::element_bounds(kBarId);
-    const float bar_w = (prev_b.w > 100.0f)
-        ? prev_b.w
-        : (state_.viewport.x - (state_.left_dock_open ? state_.left_dock_width : 0.0f)
-                             - (state_.right_dock_open ? state_.right_dock_width : 0.0f));
-    const bool wide = (bar_w >= 980.0f);
-    const bool compact_bar = (bar_w < 760.0f);
-
-    etch::begin_box({
-        .id = kBarId,
-        .axis = etch::Axis::Row,
-        .width = etch::Sizing::grow(),
-        .height = etch::Sizing::fixed(38.0f),
-        .padding = etch::Padding::xy(compact_bar ? 6.0f : 8.0f, 0.0f),
-        .gap = compact_bar ? 3.0f : 4.0f,
-        .align_y = etch::AlignY::Center,
-        .background = palette_.surface,
-        .border_color = palette_.border,
-        .clip_children = true,
-        .border_sides = {0.0f, 0.0f, 0.0f, 1.0f},
-    });
-    etch::set_a11y_override({
-        .element_id = kBarId,
-        .role = etch::A11yRole::Toolbar,
-        .label = etch::str_lit("Manga Stage Toolbar"),
-        .has_role = true,
-        .has_label = true,
-    });
-
-    const uint32_t kModeHero = etch::id("prismt_stage_mode_hero");
-    const float tab_pad = compact_bar ? 6.0f : 8.5f;
-    if (comic_pill_tab(etch::id("prismt_vm_final"), kModeHero, tr(lang, "成图", "Final"), etch::kInvalidIcon,
-                       state_.view_mode == StageViewMode::Final, palette_, fonts_, -1, tab_pad)) {
-        set_view_mode(StageViewMode::Final);
-    }
-    etch::set_tooltip(etch::id("prismt_vm_final"), tr(lang, "译文成图 (1)", "Final Composite (1)"));
-    if (comic_pill_tab(etch::id("prismt_vm_raw"), kModeHero, tr(lang, "原图", "Raw"), etch::kInvalidIcon,
-                       state_.view_mode == StageViewMode::Raw, palette_, fonts_, -1, tab_pad)) {
-        set_view_mode(StageViewMode::Raw);
-    }
-    etch::set_tooltip(etch::id("prismt_vm_raw"), tr(lang, "原始漫画图 (2)", "Original Raw Page (2)"));
-    if (comic_pill_tab(etch::id("prismt_vm_clean"), kModeHero, tr(lang, "底图", "Clean"), etch::kInvalidIcon,
-                       state_.view_mode == StageViewMode::CleanZ0, palette_, fonts_, -1, tab_pad)) {
-        set_view_mode(StageViewMode::CleanZ0);
-    }
-    etch::set_tooltip(etch::id("prismt_vm_clean"), tr(lang, "去字底图 Z0 (3)", "Clean Z0 Inpainted Plate (3)"));
-    if (comic_pill_tab(etch::id("prismt_vm_split"), kModeHero, tr(lang, "斜切", "Split"),
-                       compact_bar ? etch::kInvalidIcon : icons_.slash_split,
-                       state_.view_mode == StageViewMode::Split, palette_, fonts_, -1, tab_pad)) {
-        set_view_mode(StageViewMode::Split);
-    }
-    etch::set_tooltip(etch::id("prismt_vm_split"), tr(lang, "斜切对比 (4)", "Diagonal Split Compare (4)"));
-    if (comic_pill_tab(etch::id("prismt_vm_diff"), kModeHero, tr(lang, "差异", "Diff"), etch::kInvalidIcon,
-                       state_.view_mode == StageViewMode::OpticalDiff, palette_, fonts_, -1, tab_pad)) {
-        set_view_mode(StageViewMode::OpticalDiff);
-    }
-    etch::set_tooltip(etch::id("prismt_vm_diff"), tr(lang, "像素差异热力图 (5)", "Optical Diff Heatmap (5)"));
-
-    if (state_.view_mode == StageViewMode::Split) {
-        if (compact_chip(etch::id("prismt_slash_deg"), etch::str_lit("10°"), etch::kInvalidIcon,
-                         state_.slash_diagonal, palette_.impact, palette_, fonts_, 24.0f,
-                         tr_cstr(lang, "切换 10° 斜切对比线", "Toggle 10° diagonal split blade"))) {
-            state_.slash_diagonal = !state_.slash_diagonal;
-        }
-    }
-
-    etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
-
-    if (compact_chip(etch::id("prismt_ov_boxes"), wide ? tr(lang, "气泡框", "Boxes") : etch::Str{}, icons_.layout_grid,
-                     state_.show_boxes, palette_.primary, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "显示/隐藏气泡框 (B)", "Toggle Bubble Boxes (B)"))) {
-        state_.show_boxes = !state_.show_boxes;
-    }
-    if (compact_chip(etch::id("prismt_ov_flow"), wide ? tr(lang, "阅读流", "Flow") : etch::Str{}, icons_.flow_dag,
-                     state_.show_flow_dag, palette_.impact, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "显示/隐藏阅读顺序流 (F)", "Toggle Reading-Order Flow (F)"))) {
-        state_.show_flow_dag = !state_.show_flow_dag;
-    }
-    if (compact_chip(etch::id("prismt_ov_loupe"), wide ? tr(lang, "放大镜", "Loupe") : etch::Str{}, icons_.loupe,
-                     state_.loupe_enabled, palette_.cyan, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "开启/关闭像素放大镜 (Z)", "Toggle Optical Pixel Loupe (Z)"))) {
-        state_.loupe_enabled = !state_.loupe_enabled;
-    }
-    if (compact_chip(etch::id("prismt_ov_draw"), wide ? tr(lang, "画新框", "New Box") : etch::Str{}, icons_.crosshair,
-                     state_.tool == CanvasTool::DrawBox, palette_.amber, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "手动框选新建文本框 (N)", "Draw Manual Text Box (N)"))) {
-        state_.tool = (state_.tool == CanvasTool::DrawBox) ? CanvasTool::Select : CanvasTool::DrawBox;
-    }
-
-    if (state_.undo_stack.can_undo() || state_.undo_stack.can_redo()) {
-        etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
-        if (mini_icon_btn(etch::id("prismt_tb_undo"), icons_.undo,
-                          state_.undo_stack.can_undo() ? palette_.ink : palette_.border_strong, palette_,
-                          tr_cstr(lang, "撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"))) {
-            if (state_.undo_stack.can_undo()) undo_page_edit_();
-        }
-        if (mini_icon_btn(etch::id("prismt_tb_redo"), icons_.redo,
-                          state_.undo_stack.can_redo() ? palette_.ink : palette_.border_strong, palette_,
-                          tr_cstr(lang, "重做 (Ctrl+Shift+Z)", "Redo (Ctrl+Shift+Z)"))) {
-            if (state_.undo_stack.can_redo()) redo_page_edit_();
-        }
-    }
-
-    etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
-
-    if (!compact_bar && mini_icon_btn(etch::id("prismt_zm_out"), icons_.minus, palette_.ink, palette_, tr_cstr(lang, "缩小", "Zoom out"))) {
-        canvas_.zoom_by(0.84f);
-    }
-    char z_buf[16] = {};
-    std::snprintf(z_buf, sizeof(z_buf), "%.0f%%", state_.last_canvas_zoom * 100.0f);
-    if (compact_chip(etch::id("prismt_zm_fit"), etch::str_cstr(z_buf), etch::kInvalidIcon,
-                     false, palette_.primary, palette_, fonts_, 24.0f, tr_cstr(lang, "适应视口 (0)", "Fit page to viewport (0)"))) {
-        canvas_.reset_fit();
-    }
-    if (!compact_bar && mini_icon_btn(etch::id("prismt_zm_in"), icons_.plus, palette_.ink, palette_, tr_cstr(lang, "放大", "Zoom in"))) {
-        canvas_.zoom_by(1.18f);
-    }
-
-    etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
-
-    if (mini_icon_btn(etch::id("prismt_pg_prev"), icons_.chevron_left, palette_.ink, palette_, tr_cstr(lang, "上一页 ([)", "Previous page ([)"))) {
-        step_page_(-1);
-    }
-    int cur_page_num = 0;
-    for (size_t i = 0u; i < state_.pages.size(); ++i) {
-        if (state_.pages[i].id == state_.selected_page_id) {
-            cur_page_num = static_cast<int>(i) + 1;
-            break;
-        }
-    }
-    char step_buf[24] = {};
-    std::snprintf(step_buf, sizeof(step_buf), "%d/%zu", cur_page_num, state_.pages.size());
-    etch::text(etch::str_cstr(step_buf), {
-        .color = palette_.ink_secondary,
-        .font_size_px = 11.0f,
-        .font_id = fonts_.mono,
-        .wrap = false,
-        .opentype_flags = etch::OpenTypeFlag_TabularNums,
-    });
-    if (mini_icon_btn(etch::id("prismt_pg_next"), icons_.chevron_right, palette_.ink, palette_, tr_cstr(lang, "下一页 (])", "Next page (])"))) {
-        step_page_(+1);
-    }
-
-    etch::box({.width = etch::Sizing::fixed(1.0f), .height = etch::Sizing::fixed(16.0f), .background = palette_.border});
-
-    if (compact_chip(etch::id("prismt_act_retrans"), wide ? tr(lang, "重译", "Retranslate") : etch::Str{}, icons_.sparkles,
-                     state_.retranslate_request != 0, palette_.impact, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "使用 LLM 重新翻译当前页", "Retranslate active page with LLM"))) {
-        retranslate_active_page_();
-    }
-    if (compact_chip(etch::id("prismt_act_png"), etch::str_lit("PNG"), etch::kInvalidIcon,
-                     false, palette_.primary, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "保存当前成图 (.png)", "Save current composite (.png)"))) {
-        start_export_dialog_(PendingDialogKind::SaveCompositePng);
-    }
-    if (compact_chip(etch::id("prismt_act_psd"), etch::str_lit("PSD"), wide ? icons_.download : etch::kInvalidIcon,
-                     false, palette_.primary, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "导出分层 Photoshop (.psd)", "Export layered Photoshop (.psd)"))) {
-        start_export_dialog_(PendingDialogKind::SavePsd);
-    }
-    if (compact_chip(etch::id("prismt_act_batch"),
-                     compact_bar ? etch::Str{} : (wide ? tr(lang, "批量导出", "Batch") : tr(lang, "批量", "Batch")),
-                     compact_bar ? icons_.folder : etch::kInvalidIcon,
-                     state_.exports_in_flight != 0, palette_.primary, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "批量导出当前作品全部成图 PNG 到文件夹", "Batch export all completed PNGs to a folder"))) {
-        start_export_dialog_(PendingDialogKind::BatchExportFolder);
-    }
-    if (compact_chip(etch::id("prismt_act_cbz"), etch::str_lit("CBZ"), etch::kInvalidIcon,
-                     false, palette_.primary, palette_, fonts_, 24.0f,
-                     tr_cstr(lang, "导出当前作品归档 (.cbz)", "Export work archive (.cbz)"))) {
-        start_export_dialog_(PendingDialogKind::SaveCbz);
-    }
-
-    etch::end_box();
+    if (next)
+        open_source_view_(std::move(*next));
 }
 
 void StudioApp::render_setup_controls_(bool settings) {
@@ -1236,8 +1067,8 @@ void StudioApp::render_welcome_stage_() {
 
     etch::BoxDesc card = {};
     card.axis = etch::Axis::Col;
-    card.width = etch::Sizing::fixed(460.0f);
-    card.padding = etch::Padding::all(28.0f);
+    card.width = etch::Sizing::grow(0.0f, 460.0f);
+    card.padding = etch::Padding::xy(18.0f, 24.0f);
     card.gap = 12.0f;
     card.align_x = etch::AlignX::Center;
     card.background = palette_.surface;
@@ -1248,13 +1079,14 @@ void StudioApp::render_welcome_stage_() {
     apply_comic_card_shadows(card, palette_, 1.5f);
     etch::begin_box(card);
 
-    etch::icon({.icon_id = icons_.prism_logo, .size_px = 38.0f, .color = palette_.primary});
+    icons_.draw_logo(48.0f);
     etch::text(tr(lang, "Prism-T 漫画本地化工作台", "Prism-T Manga Localization Studio"), {
         .color = palette_.ink,
         .font_size_px = 16.5f,
         .font_id = fonts_.bold,
         .letter_spacing = 0.4f,
-        .wrap = false,
+        .wrap = true,
+        .align_x = etch::AlignX::Center,
     });
     etch::text(tr(lang, "拖放图片、文件夹或 CBZ 归档到窗口任意处，即可开始无损原画漫画翻译与嵌字精修。",
                   "Drop images, a folder, or a CBZ archive anywhere to start bit-exact manga translation and typesetting."), {
@@ -1448,7 +1280,8 @@ void StudioApp::render_bubble_tab_() {
         } else {
             if (comic_button(etch::id("prismt_btn_mark_rev"), tr(lang, "标记已审", "Mark Reviewed"), icons_.check,
                              ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport,
-                             state_.writing_page(), 29.0f)) {
+                             state_.busy_translate_box() || state_.writing_page() || state_.retranslate_request ||
+                                 (state_.active_dom->summary.status == "translation_pending" && !state_.unsaved_bubbles(state_.selected_page_id)), 29.0f)) {
                 commit_node_edit_(true, true);
             }
         }
@@ -1472,6 +1305,10 @@ void StudioApp::render_bubble_tab_() {
             .font_size_px = 11.0f,
             .font_id = fonts_.mono,
         });
+        if (!state_.demo_mode && state_.daemon_online &&
+            comic_button(etch::id("empty_font_import"), tr(lang, "导入字体", "Import font"), icons_.plus,
+                         ComicBtnStyle::Secondary, palette_, fonts_, nullptr, state_.viewport, false, 28.f))
+            pick_extension_(PendingDialogKind::ImportFont);
         if (state_.active_dom) {
             render_mark_reviewed_control();
         }
@@ -1480,9 +1317,42 @@ void StudioApp::render_bubble_tab_() {
         return;
     }
 
+    int filled = 0, pending = 0, kept = 0;
+    const auto& page_nodes = state_.active_dom->nodes;
+    for (size_t i = 0; i < page_nodes.size(); ++i) {
+        if (page_nodes[i].keep_original) ++kept;
+        else if (page_nodes[i].has_translation()) ++filled;
+        else if (state_.can_fill(i)) ++pending;
+    }
+    const bool recognizing = state_.busy_translate_box() || state_.vision.save;
+    const bool blocked = recognizing || state_.writing_page() || state_.retranslate_request;
+    const auto count_label = tr_cstr(lang, "已译 ", "Translated ") + std::to_string(filled) + " / " +
+                             std::to_string(page_nodes.size() - kept);
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8, .align_y = etch::AlignY::Center, .wrap = true});
+    etch::text(to_etch_str(count_label), {.color = palette_.ink, .font_size_px = 13, .font_id = fonts_.bold});
+    etch::box({.width = etch::Sizing::grow()});
+    if (state_.vision.fill_remaining) {
+        if (comic_button(etch::id("vision_stop"), tr(lang, "本框完成后停止", "Stop after this box"), icons_.close,
+                         ComicBtnStyle::Ghost, palette_, fonts_, nullptr, state_.viewport, false, 28.f))
+            state_.vision.fill_remaining = false;
+    } else if (state_.busy_translate_box()) {
+        if (comic_button(etch::id("vision_cancel"), tr(lang, "取消识字", "Cancel OCR"), icons_.close,
+                         ComicBtnStyle::Ghost, palette_, fonts_, nullptr, state_.viewport, false, 28.f)) {
+            bridge_.cancel_box();
+            state_.vision = {};
+        }
+    } else if (pending && !state_.demo_mode) {
+        const auto label = tr_cstr(lang, "补译剩余 ", "Fill ") + std::to_string(pending) + tr_cstr(lang, " 框", " missing");
+        if (comic_button(etch::id("vision_fill"), to_etch_str(label), icons_.eye, ComicBtnStyle::Secondary,
+                         palette_, fonts_, nullptr, state_.viewport, blocked || state_.unsaved_bubbles(state_.selected_page_id), 28.f))
+            fill_remaining_();
+        etch::set_tooltip(etch::id("vision_fill"), tr(lang, "先提交草稿，再逐框识字并保存。跳过已有译文和保留原图的框。",
+                                                          "Save drafts first. Translates and saves each empty box, skipping originals."));
+    }
+    etch::end_box();
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true, .row_gap = 5.0f});
     for (size_t i = 0u; i < state_.active_dom->nodes.size(); ++i) {
-        const TextNodeView& n = state_.active_dom->nodes[i];
+        const auto& n = state_.active_dom->nodes[i];
         const bool sel = (static_cast<int>(i) == state_.selected_node_idx);
         char lbl[24] = {};
         bool unsaved = sel && state_.node_draft.dirty;
@@ -1492,7 +1362,7 @@ void StudioApp::render_bubble_tab_() {
         }
         std::snprintf(lbl, sizeof(lbl), "#%d%s%s", display_reading_order(*state_.active_dom, i),
                       n.uncertainty.needs_review ? " !" : "", unsaved ? " *" : "");
-        const uint16_t chip_icon = n.keep_original ? icons_.shield_exact : etch::kInvalidIcon;
+        const uint16_t chip_icon = n.keep_original ? icons_.shield_exact : n.has_translation() ? icons_.check : etch::kInvalidIcon;
         const etch::Color accent = n.uncertainty.needs_review
             ? palette_.amber
             : (n.keep_original ? palette_.emerald : palette_.impact);
@@ -1590,9 +1460,9 @@ void StudioApp::render_bubble_tab_() {
         .border_width = 1.0f,
         .radius = etch::Corners::all(6.0f),
     });
-    const std::string src_txt = !node->source_text.empty()
-        ? node->source_text
-        : (!node->ocr_text.empty() ? node->ocr_text : tr_cstr(lang, "（空 OCR）", "(empty OCR)"));
+    const auto& shown = state_.node_draft.baseline;
+    const std::string src_txt = !shown.source_text.empty() ? shown.source_text :
+        (!shown.ocr_text.empty() ? shown.ocr_text : tr_cstr(lang, "待识字 · 点击下方「识别当前框」", "Use Recognize box below"));
     etch::text(to_etch_str(src_txt), {
         .color = palette_.ink,
         .font_size_px = 12.5f,
@@ -1708,17 +1578,6 @@ void StudioApp::render_bubble_tab_() {
     });
 
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true});
-    if (compact_chip(etch::id("prismt_ori_v"), tr(lang, "竖排", "Vertical"), etch::kInvalidIcon,
-                     state_.node_draft.orientation_idx == 0, palette_.primary, palette_, fonts_)) {
-        state_.node_draft.orientation_idx = 0;
-        state_.node_draft.dirty = true;
-    }
-    if (compact_chip(etch::id("prismt_ori_h"), tr(lang, "横排", "Horizontal"), etch::kInvalidIcon,
-                     state_.node_draft.orientation_idx == 1, palette_.primary, palette_, fonts_)) {
-        state_.node_draft.orientation_idx = 1;
-        state_.node_draft.dirty = true;
-    }
-    etch::box({.width = etch::Sizing::fixed(6.0f), .height = etch::Sizing::fixed(1.0f)});
     if (compact_chip(etch::id("prismt_trk_dlg"), tr(lang, "主轨", "Primary"), etch::kInvalidIcon,
                      state_.node_draft.track == TextTrack::Primary, palette_.impact, palette_, fonts_)) {
         state_.node_draft.track = TextTrack::Primary;
@@ -1743,43 +1602,97 @@ void StudioApp::render_bubble_tab_() {
     }
     etch::end_box();
 
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true, .row_gap = 5.0f});
-    for (size_t f = 0u; f < kFontCategories.size(); ++f) {
-        if (compact_chip(etch::id_index(etch::id("prismt_fcat"), static_cast<uint32_t>(f)),
-                         tr_font_category(lang, f), etch::kInvalidIcon,
-                         state_.node_draft.font_category_idx == static_cast<int>(f), palette_.primary, palette_, fonts_)) {
-            state_.node_draft.font_category_idx = static_cast<int>(f);
-            state_.node_draft.dirty = true;
-        }
+    auto& draft = state_.node_draft;
+    auto faces = JsonValue::array();
+    for (const auto& font : state_.imported_fonts)
+        faces.push_back(JsonValue::object({{"id", font.id}, {"label", font.name}}));
+    for (size_t i = 0; i < kFontCategories.size(); ++i) {
+        auto label = tr_font_category(lang, i);
+        faces.push_back(
+            JsonValue::object({{"id", kFontCategories[i]}, {"label", std::string(label.chars, label.length)}}));
     }
-    etch::end_box();
+    const auto face = draft.font_id.empty() ? std::string(kFontCategories[draft.font_category_idx]) : draft.font_id;
+    const auto data = JsonValue::object({{"node", draft.input_id()},
+                                         {"lang", ui_lang_code(lang)},
+                                         {"face", face},
+                                         {"faces", std::move(faces)},
+                                         {"orientation", kOrientations[draft.orientation_idx]},
+                                         {"align", draft.text_align},
+                                         {"tracking", draft.tracking_em},
+                                         {"leading", draft.leading_em},
+                                         {"canImport", !state_.demo_mode}});
+    for (const auto& event : inlay_panels_.render_typography(data)) {
+        if (event.get_int64("node") != draft.input_id())
+            continue;
+        const auto field = event.get_string("field"), value = event.get_string("value");
+        if (field == "import") {
+            pick_extension_(PendingDialogKind::ImportFont);
+            continue;
+        }
+        if (field == "tracking")
+            draft.tracking_em = static_cast<float>(event.get_double("value", -1));
+        else if (field == "leading")
+            draft.leading_em = static_cast<float>(event.get_double("value"));
+        else if (field == "align" && !value.empty())
+            draft.text_align = value;
+        else if (field == "orientation")
+            draft.orientation_idx = value == "vertical" ? 0 : 1;
+        else if (field == "face") {
+            draft.font_id = value.size() == 64 ? value : "";
+            if (draft.font_id.empty())
+                draft.font_category_idx = find_font_category_index(value);
+        } else
+            continue;
+        draft.dirty = true;
+    }
+    if (auto* surface = inlay_panels_.type_surface(); surface && inlay_surface_stats(surface).has_error) {
+        const auto error = inlay_surface_error(surface);
+        etch::text({error.chars, error.length, false},
+                   {.color = palette_.danger, .font_size_px = 12, .wrap = true});
+    }
 
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
+    const auto index = static_cast<size_t>(state_.selected_node_idx);
+    const auto draft_node = preview_.edits.find(index);
+    const bool exact = preview_.ready && index < preview_.font_sizes.size();
+    const bool saved = preview_.compare || (!exact && draft_node == preview_.edits.end());
+    const double actual = saved ? node->layout_font_size : exact ? preview_.font_sizes[index] : 0;
+    const double requested = saved ? node->style.size_override_px : draft.size_override_px;
+    const bool reduced = actual > 0 && requested >= actual + .5;
+    const auto px = [](double value) { return std::to_string(int(std::lround(value))) + " px"; };
+    auto size_label = tr_cstr(lang, "字号  ", "Size  ") + (draft.size_override_px > 0 ? px(draft.size_override_px)
+                                                                                   : std::string(tr_cstr(lang, "自动", "Auto")));
+    if (actual > 0 && !(saved ? node->keep_original : draft.keep_original)) {
+        if (preview_.compare) size_label += tr_cstr(lang, " · 已存 ", " · Saved ") + px(actual);
+        else if (reduced) size_label += tr_cstr(lang, " · 已缩至 ", " · Fit to ") + px(actual);
+        else if (!requested) size_label += " · " + px(actual);
+    }
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6, .align_y = etch::AlignY::Center});
+    const auto adjust = [&](int delta) {
+        float base = draft.size_override_px;
+        if (base <= 0) base = float(actual > 0 ? actual : node->layout_font_size > 0 ? node->layout_font_size : node->style.source_font_size_px);
+        draft.size_override_px = std::clamp(std::round(base) + delta, 1.f, 256.f);
+        draft.dirty = true;
+    };
+    if (compact_chip(etch::id("font_smaller"), {}, icons_.minus, false, palette_.primary, palette_, fonts_, 24,
+                     tr_cstr(lang, "减小 1 px", "Decrease by 1 px"))) adjust(-1);
     if (etch::slider({
             .id = etch::id("prismt_sl_fsize"),
-            .label = (state_.node_draft.source_font_size_px <= 0.5f)
-                         ? tr(lang, "字号 (自动)", "Font Size (Auto)")
-                         : tr(lang, "字号", "Font Size"),
-            .value = &state_.node_draft.source_font_size_px,
-            .min_value = 0.0f,
-            .max_value = 96.0f,
-            .step = 1.0f,
-            .format = (state_.node_draft.source_font_size_px <= 0.5f) ? "Auto" : "%.0f px",
-            .height_px = 24.0f,
-            .fill_color = palette_.impact,
-            .text_color = palette_.ink_secondary,
-            .track_color = palette_.chrome,
-            .thumb_color = palette_.primary,
-        })) {
-        state_.node_draft.dirty = true;
-    }
-    if (state_.node_draft.source_font_size_px > 0.5f) {
-        if (compact_chip(etch::id("prismt_fsize_auto"), tr(lang, "自动", "Auto"), etch::kInvalidIcon,
-                         false, palette_.primary, palette_, fonts_, 22.0f,
-                         tr_cstr(lang, "恢复自动字号求解", "Reset to automatic font sizing"))) {
-            state_.node_draft.source_font_size_px = 0.0f;
-            state_.node_draft.dirty = true;
-        }
+            .label = to_etch_str(size_label),
+            .value = &draft.size_override_px,
+            .min_value = 0.0f, .max_value = 256.0f, .step = 1.0f, .format = "%.0f",
+            .height_px = 24.0f, .fill_color = palette_.primary, .text_color = reduced ? palette_.ink : palette_.ink_secondary,
+            .track_color = palette_.chrome, .thumb_color = palette_.primary, .show_value = false,
+        })) draft.dirty = true;
+    if (compact_chip(etch::id("font_larger"), {}, icons_.plus, false, palette_.primary, palette_, fonts_, 24,
+                     tr_cstr(lang, "增大 1 px", "Increase by 1 px"))) adjust(1);
+    if (reduced)
+        etch::set_tooltip(etch::id("prismt_sl_fsize"), tr(lang, "框内放不下设定字号。可扩大文字框、缩短译文或减小间距。",
+                                                          "Enlarge the box, shorten the text or reduce spacing to fit."));
+    if (compact_chip(etch::id("prismt_fsize_auto"), tr(lang, "自动", "Auto"), etch::kInvalidIcon,
+                     draft.size_override_px == 0, palette_.primary, palette_, fonts_, 22.f,
+                     tr_cstr(lang, "恢复自动字号求解", "Reset to automatic font sizing")) && draft.size_override_px != 0) {
+        draft.size_override_px = 0;
+        draft.dirty = true;
     }
     etch::end_box();
 
@@ -1795,12 +1708,13 @@ void StudioApp::render_bubble_tab_() {
             .min_value = 80.0f,
             .max_value = 900.0f,
             .step = 20.0f,
-            .format = fw_auto ? "Auto" : "%.0f",
+            .format = "%.0f",
             .height_px = 24.0f,
             .fill_color = palette_.primary,
             .text_color = palette_.ink_secondary,
             .track_color = palette_.chrome,
             .thumb_color = palette_.impact,
+            .show_value = !fw_auto,
         })) {
         state_.node_draft.font_weight = normalize_font_weight(static_cast<int>(std::lround(fw_slider)));
         state_.node_draft.dirty = true;
@@ -1820,8 +1734,8 @@ void StudioApp::render_bubble_tab_() {
             .label = tr(lang, "描边光晕", "Outline Halo"),
             .value = &state_.node_draft.outline_width,
             .min_value = 0.0f,
-            .max_value = 8.0f,
-            .step = 0.25f,
+            .max_value = 12.0f,
+            .step = 0.1f,
             .format = "%.1f px",
             .height_px = 24.0f,
             .fill_color = palette_.primary,
@@ -1833,11 +1747,11 @@ void StudioApp::render_bubble_tab_() {
     }
     if (etch::slider({
             .id = etch::id("prismt_sl_alpha"),
-            .label = tr(lang, "墨色不透明度", "Ink Opacity"),
+            .label = tr(lang, "整体不透明度", "Overall opacity"),
             .value = &state_.node_draft.blend_alpha,
-            .min_value = 0.15f,
+            .min_value = 0.0f,
             .max_value = 1.0f,
-            .step = 0.05f,
+            .step = 0.01f,
             .format = "%.2f",
             .height_px = 24.0f,
             .fill_color = palette_.cyan,
@@ -1848,113 +1762,139 @@ void StudioApp::render_bubble_tab_() {
         state_.node_draft.dirty = true;
     }
 
-    auto render_swatch_circle = [&](uint32_t sw_id, const std::array<int, 4>& rgba, bool sel, const char* tooltip) -> bool {
-        if (etch::hovered(sw_id)) etch::set_cursor(etch::Cursor::Hand);
-        const bool is_transparent = (rgba[3] <= 8);
-        etch::begin_box({
-            .id = sw_id,
-            .width = etch::Sizing::fixed(20.0f),
-            .height = etch::Sizing::fixed(20.0f),
-            .align_x = etch::AlignX::Center,
-            .align_y = etch::AlignY::Center,
-            .background = is_transparent
-                              ? palette_.chrome
-                              : etch::Color::rgba8(static_cast<uint8_t>(std::clamp(rgba[0], 0, 255)),
-                                                   static_cast<uint8_t>(std::clamp(rgba[1], 0, 255)),
-                                                   static_cast<uint8_t>(std::clamp(rgba[2], 0, 255)),
-                                                   static_cast<uint8_t>(std::clamp(rgba[3], 0, 255))),
-            .border_color = sel ? palette_.impact : palette_.border_strong,
-            .border_width = sel ? 2.0f : 1.0f,
-            .radius = etch::Corners::all(10.0f),
-        });
-        if (is_transparent) {
-            etch::draw_line({.from = {4.0f, 16.0f}, .to = {16.0f, 4.0f}, .color = palette_.danger, .thickness = 1.6f});
-        } else if (sel) {
-            const bool light_sw = (rgba[0] + rgba[1] + rgba[2]) > 450;
-            etch::icon({.icon_id = icons_.check, .size_px = 11.0f, .color = light_sw ? palette_.ink : etch::Color::white()});
-        }
-        etch::end_box();
-        if (tooltip && tooltip[0] != '\0') {
-            etch::set_tooltip(sw_id, etch::str_cstr(tooltip));
-        }
-        return etch::clicked(sw_id);
+    render_ink_picker_(*node);
+    const auto chip = [&](const char* key, etch::Str label, bool chosen = false,
+                          uint16_t icon = etch::kInvalidIcon) {
+        return compact_chip(etch::id(key), label, icon, chosen, palette_.primary, palette_, fonts_);
     };
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true});
-    etch::text(tr(lang, "文字色", "Ink"), {.color = palette_.ink_muted, .font_size_px = 10.5f, .font_id = fonts_.mono});
-    if (find_exact_color_preset(state_.node_draft.orig_fg_rgba, kFgColorPresets.data(), kFgColorPresets.size()) < 0) {
-        const bool orig_sel = (state_.node_draft.fg_color_preset < 0);
-        if (render_swatch_circle(etch::id("prismt_fg_sw_orig"), state_.node_draft.orig_fg_rgba, orig_sel,
-                                 tr_cstr(lang, "原色（保留原漫画色值）", "Original manga color"))) {
-            state_.node_draft.fg_color_preset = -1;
-            state_.node_draft.fg_rgba = state_.node_draft.orig_fg_rgba;
-            state_.node_draft.fg_modified = false;
-            state_.node_draft.dirty = true;
-        }
+    if (!draft.font_id.empty() && std::none_of(state_.imported_fonts.begin(), state_.imported_fonts.end(),
+                                               [&](const auto& font) { return font.id == draft.font_id; })) {
+        etch::text(
+            tr(lang, "缺少字体，请重新导入或选择内置字体", "Font missing. Import or select a different face."),
+            {.color = palette_.danger, .font_size_px = 12, .font_id = fonts_.sans, .wrap = true});
     }
-    for (size_t c = 0u; c < kFgColorPresets.size(); ++c) {
-        const auto& sw = kFgColorPresets[c];
-        const bool sel = (state_.node_draft.fg_color_preset == static_cast<int>(c));
-        if (render_swatch_circle(etch::id_index(etch::id("prismt_fg_sw"), static_cast<uint32_t>(c)),
-                                 sw.rgba, sel, tr_cstr(lang, sw.name_zh, sw.name_en))) {
-            state_.node_draft.fg_color_preset = static_cast<int>(c);
-            state_.node_draft.fg_rgba = sw.rgba;
-            state_.node_draft.fg_modified = true;
-            state_.node_draft.dirty = true;
-        }
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5, .wrap = true, .row_gap = 5});
+    if (chip("type_copy", tr(lang, "复制样式", "Copy style"))) {
+        BubbleEdits style;
+        style.font_id = draft.font_id;
+        style.font_category = kFontCategories[draft.font_category_idx];
+        style.orientation = kOrientations[draft.orientation_idx];
+        style.font_size = draft.size_override_px;
+        style.tracking_em = draft.tracking_em;
+        style.leading_em = draft.leading_em;
+        style.text_align = draft.text_align;
+        style.outline_width = draft.outline_width;
+        style.blend_alpha = draft.blend_alpha;
+        style.ink = draft.fg_rgba;
+        style.outline = draft.outline_rgba;
+        style.weight = draft.font_weight;
+        state_.copied_style = std::move(style);
     }
-    etch::end_box();
-
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true});
-    etch::text(tr(lang, "描边色", "Outline"), {.color = palette_.ink_muted, .font_size_px = 10.5f, .font_id = fonts_.mono});
-    if (find_exact_color_preset(state_.node_draft.orig_outline_rgba, kOutlineColorPresets.data(), kOutlineColorPresets.size()) < 0) {
-        const bool orig_sel = (state_.node_draft.outline_color_preset < 0);
-        if (render_swatch_circle(etch::id("prismt_ol_sw_orig"), state_.node_draft.orig_outline_rgba, orig_sel,
-                                 tr_cstr(lang, "原色（保留原描边色）", "Original outline color"))) {
-            state_.node_draft.outline_color_preset = -1;
-            state_.node_draft.outline_rgba = state_.node_draft.orig_outline_rgba;
-            state_.node_draft.outline_modified = false;
-            state_.node_draft.dirty = true;
-        }
-    }
-    for (size_t c = 0u; c < kOutlineColorPresets.size(); ++c) {
-        const auto& sw = kOutlineColorPresets[c];
-        const bool sel = (state_.node_draft.outline_color_preset == static_cast<int>(c));
-        if (render_swatch_circle(etch::id_index(etch::id("prismt_ol_sw"), static_cast<uint32_t>(c)),
-                                 sw.rgba, sel, tr_cstr(lang, sw.name_zh, sw.name_en))) {
-            state_.node_draft.outline_color_preset = static_cast<int>(c);
-            state_.node_draft.outline_rgba = sw.rgba;
-            state_.node_draft.outline_modified = true;
-            state_.node_draft.dirty = true;
+    if (state_.copied_style) {
+        const bool paste = chip("type_paste", tr(lang, "粘贴样式", "Paste style"));
+        const bool batch = chip("type_batch", tr(lang, "本页同类气泡", "Similar on page"));
+        if (paste || batch) {
+            state_.stage_active_bubble();
+            auto& page = *state_.active_dom;
+            for (size_t i = 0; i < page.nodes.size(); ++i) {
+                const auto& other = page.nodes[i];
+                if (int(i) != state_.selected_node_idx &&
+                    (!batch || other.keep_original || other.bubble_kind != node->bubble_kind))
+                    continue;
+                auto& slot = state_.bubble_drafts[state_.draft_key(i)];
+                slot.work_id = state_.selected_work_id;
+                slot.edits.overlay(*state_.copied_style);
+                slot.dirty = true;
+            }
+            sync_node_draft_if_needed_(true);
         }
     }
     etch::end_box();
     etch::end_box();
 
+    etch::end_box(); // Only the inspector body scrolls; keep commit and review reachable.
+    etch::begin_box({.axis = etch::Axis::Col,
+                     .width = etch::Sizing::grow(),
+                     .padding = etch::Padding::xy(11, 8),
+                     .gap = 6,
+                     .background = palette_.surface,
+                     .border_color = palette_.border,
+                     .border_sides = {0, 0, 1, 0}});
+    // Reserve the row even before an edit, so starting a drag never moves its slider.
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .height = etch::Sizing::fixed(27),
+                     .gap = 5, .align_y = etch::AlignY::Center});
+    const bool changed = !preview_.edits.empty();
+    std::string message;
+    if (picker_.sampling) message = picker_.original ? tr_cstr(lang,"点原图取色 · Esc 取消", "Pick from original · Esc") : tr_cstr(lang, "载入原图…", "Loading original…");
+    else if (state_.writing_page()) message = tr_cstr(lang, "保存中…", "Saving…");
+    else if (!changed || preview_.compare) message = tr_cstr(lang, "已存成图", "Saved");
+    else if (!preview_.error.empty()) message = tr_cstr(lang, "精排失败", "Preview failed");
+    else if (preview_.ready) message = tr_cstr(lang, "排版预览", "Preview");
+    else if (draft_node != preview_.edits.end() && !canvas_.has_layer(draft.keep_original ? PageImageLayer::Raw : PageImageLayer::Clean))
+        message = tr_cstr(lang, "正在排版…", "Fitting…");
+    else message = tr_cstr(lang, state_.demo_mode ? "快速预览" : "估算 · 排版中…", state_.demo_mode ? "Draft" : "Fitting…");
+    if (actual > 0 && !(saved ? node->keep_original : draft.keep_original) && !state_.writing_page() && !picker_.sampling)
+        message += (reduced ? tr_cstr(lang, " · 缩至 ", " · Fit ") : " · ") + px(actual);
+    etch::text(to_etch_str(message), {.color = !preview_.error.empty() && !preview_.compare ? palette_.danger : palette_.ink_secondary,
+                                    .font_size_px = 12, .font_id = fonts_.sans, .wrap = false, .ellipsis = true});
+    etch::box({.width = etch::Sizing::grow()});
+    if (changed && !state_.writing_page() && !picker_.sampling) {
+        if (!preview_.error.empty() && compact_chip(etch::id("preview_retry"), {}, icons_.refresh, false, palette_.primary,
+                                                    palette_, fonts_, 24, preview_.error.c_str())) {
+            preview_.error.clear();
+            preview_.waiting = true;
+            preview_.compare = false;
+        }
+        if (compact_chip(etch::id("preview_compare"), preview_.compare ? tr(lang, "看草稿", "Draft") : tr(lang, "看已存", "Saved"),
+                         icons_.eye, preview_.compare, palette_.primary, palette_, fonts_, 24)) {
+            preview_.compare = !preview_.compare;
+            set_view_mode(StageViewMode::Final, false);
+            etch::request_redraw(ctx_);
+        }
+        if (draft_node != preview_.edits.end() && draft_node->second.style != node->style &&
+            compact_chip(etch::id("preview_restore_style"), tr(lang, "还原样式", "Reset style"), icons_.undo, false,
+                         palette_.primary, palette_, fonts_, 24, tr_cstr(lang,"只还原当前框的样式，保留译文", "Reset this style and keep the text")))
+            restore_bubble_style_();
+    }
+    etch::end_box();
     const auto unsaved = state_.unsaved_bubbles(state_.selected_page_id);
     if (unsaved) {
-        const auto label = std::to_string(unsaved) + tr_cstr(lang, " 个气泡有未提交的修改", " bubbles with unsaved changes");
-        etch::text(to_etch_str(label), {.color = palette_.ink_secondary, .font_size_px = 11.0f, .font_id = fonts_.sans});
+        const auto it = state_.bubble_drafts.find(state_.draft_key(state_.selected_node_idx));
+        if (it != state_.bubble_drafts.end() && it->second.edits.vision && it->second.edits.vision->bbox != node->bbox) {
+            const auto& prior = it->second.edits.vision->target_text;
+            etch::text(tr(lang, "框已移动，原识字结果未应用：", "Box moved. Previous OCR was not applied:"),
+                       {.color = palette_.amber, .font_size_px = 12, .font_id = fonts_.sans});
+            etch::text(to_etch_str(prior), {.color = palette_.ink, .font_size_px = 12, .font_id = fonts_.sans,
+                                            .wrap = true, .id = etch::id("moved_ocr_text"), .selectable = true, .ellipsis = true, .max_lines = 2});
+            if (comic_button(etch::id("discard_moved_ocr"), tr(lang, "放弃旧框草稿", "Discard old draft"), icons_.close,
+                             ComicBtnStyle::Ghost, palette_, fonts_)) {
+                state_.bubble_drafts.erase(it);
+                sync_node_draft_if_needed_(true);
+            }
+        }
+        etch::set_tooltip(etch::id("prismt_btn_commit_z1"), tr(lang, "保存本页全部气泡草稿", "Save all drafts on this page"));
     }
     const bool saving = state_.writing_page() && !unsaved;
+    auto commit_label = std::string(tr_cstr(lang, "提交本页修改", "Commit page edits"));
+    if (unsaved) commit_label += " (" + std::to_string(unsaved) + ")";
     if (comic_button(etch::id("prismt_btn_commit_z1"),
-                     saving ? tr(lang, "正在保存本页…", "Saving page…") : tr(lang, "提交本页修改", "Commit page edits"),
+                     saving ? tr(lang, "正在保存本页…", "Saving page…") : to_etch_str(commit_label),
                      icons_.spark_vfx, ComicBtnStyle::Primary, palette_, fonts_, &fx_, state_.viewport,
-                     saving, 34.0f, etch::str_lit("Ctrl+Enter"))) {
+                     saving || recognizing || state_.retranslate_request, 34.0f, etch::str_lit("Ctrl+Enter"))) {
         commit_node_edit_(false, true);
     }
 
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true});
     if (comic_button(etch::id("prismt_btn_vision_ocr"),
-                     state_.busy_translate_box ? tr(lang, "识字中...", "Scanning...") : tr(lang, "视觉识字", "Vision OCR"),
+                     state_.busy_translate_box() ? tr(lang, "识字中…", "Scanning…") : tr(lang, "识别当前框", "Recognize box"),
                      icons_.eye, ComicBtnStyle::Secondary, palette_, fonts_, &fx_, state_.viewport,
-                     state_.busy_translate_box, 29.0f)) {
+                     blocked || state_.node_draft.keep_original, 29.0f)) {
         vision_ocr_selected_node_();
     }
     render_mark_reviewed_control();
     if (comic_button(etch::id("prismt_btn_del_node"), tr(lang, "删除", "Delete"), icons_.trash,
                      ComicBtnStyle::Danger, palette_, fonts_, &fx_, state_.viewport,
-                     state_.writing_page(), 29.0f)) {
+                     blocked, 29.0f)) {
         delete_selected_node_();
     }
     etch::end_box();

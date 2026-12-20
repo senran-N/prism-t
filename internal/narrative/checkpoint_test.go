@@ -54,7 +54,7 @@ func (b *interruptedBackend) LocalizeScript(_ context.Context, _ string, input S
 		if n.ID != "a" {
 			label = "乙"
 		}
-		results[i] = ScriptTurnResult{ID: n.ID, Intent: "ok", TargetSegments: []string{"实际", label, "响应"}}
+		results[i] = ScriptTurnResult{ID: n.ID, TargetSegments: []string{"实际", label, "响应"}}
 	}
 	return results, nil
 }

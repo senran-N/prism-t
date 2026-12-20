@@ -96,6 +96,14 @@ JsonValue make_ruby_pairs(const std::vector<RubyPair>& pairs) {
 StyleSpecView parse_style_spec(const JsonValue& j) {
     StyleSpecView s;
     if (!j.is_object()) return s;
+    s.font_id = j.get_string("font_id", s.font_id);
+    s.text_align = j.get_string("text_align", s.text_align);
+    s.tracking_em = j.get_double("tracking_em", s.tracking_em);
+    s.leading_em = j.get_double("leading_em", s.leading_em);
+    s.size_override_px = j.get_double("size_override_px", s.size_override_px);
+    s.manual_style = j.get_bool("manual_style", s.manual_style);
+    s.manual_ink = j.get_bool("manual_ink");
+    s.manual_outline = j.get_bool("manual_outline");
     s.orientation = j.get_string("orientation", s.orientation);
     s.font_category = j.get_string("font_category", s.font_category);
     s.stroke_width_px = j.get_double("stroke_width_px", s.stroke_width_px);
@@ -127,6 +135,14 @@ JsonValue serialize_style_spec(const StyleSpecView& s) {
     JsonValue j = JsonValue::object();
     j.set("orientation", s.orientation);
     j.set("font_category", s.font_category);
+    j.set("font_id", s.font_id);
+    j.set("text_align", s.text_align);
+    if (s.tracking_em != -1) j.set("tracking_em", std::clamp(s.tracking_em,-0.1,1.0));
+    j.set("leading_em", s.leading_em);
+    j.set("size_override_px", s.size_override_px);
+    j.set("manual_style", s.manual_style);
+    j.set("manual_ink", s.manual_ink);
+    j.set("manual_outline", s.manual_outline);
     j.set("stroke_width_px", s.stroke_width_px);
     j.set("stroke_modulation", s.stroke_modulation);
     j.set("tremor_amplitude", s.tremor_amplitude);
@@ -201,6 +217,7 @@ HealthInfo parse_health(const JsonValue& j) {
     h.llm_configured = j.get_bool("llm_configured", false);
     h.llm_model = j.get_string("llm_model");
     h.llm_vision = j.get_bool("llm_vision", false);
+    h.llm_timeout_seconds = std::clamp(j.get_int("llm_timeout_seconds", 300), 15, 1800);
     h.llm_reasoning_effort = j.get_string("llm_reasoning_effort", "omit");
     h.default_target_lang = j.get_string("default_target_lang", "zh-CN");
 
@@ -326,6 +343,7 @@ TextNodeView parse_text_node(const JsonValue& j) {
     n.speaker_cluster_id = j.get_string("speaker_cluster_id");
     n.source_text = j.get_string("source_text");
     n.ocr_text = j.get_string("ocr_text");
+    n.recognition_pending = j.get_bool("recognition_pending");
     n.target_text = j.get_string("target_text");
     n.target_segments = parse_string_list(j.at("target_segments"));
     n.ruby_pairs = parse_ruby_pairs(j.at("ruby_pairs"));
@@ -334,10 +352,12 @@ TextNodeView parse_text_node(const JsonValue& j) {
     n.char_budget_max = j.get_int("char_budget_max", 0);
     n.keep_original = j.get_bool("keep_original", false);
     n.style = parse_style_spec(j.at("style"));
+    n.layout_font_size = j.at("layout").get_double("font_size");
     n.uncertainty = parse_uncertainty(j.at("uncertainty"));
 
     const JsonValue& patches = j.at("patches");
     if (patches.is_object()) {
+        if (n.keep_original || !patches.get_bool("render_applied", true)) n.layout_font_size = 0;
         n.has_clean_z0 = !patches.get_string("clean_z0_png_b64").empty();
         n.has_z2_mask = !patches.get_string("z2_occluder_mask_png_b64").empty();
         n.has_rendered_z1 = !patches.get_string("rendered_z1_png_b64").empty();
@@ -435,6 +455,7 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
     if (next.speaker_cluster_id != prev.speaker_cluster_id) nj.set("speaker_cluster_id", next.speaker_cluster_id);
     if (next.source_text != prev.source_text) nj.set("source_text", next.source_text);
     if (next.ocr_text != prev.ocr_text) nj.set("ocr_text", next.ocr_text);
+    if (next.recognition_pending != prev.recognition_pending) nj.set("recognition_pending", next.recognition_pending);
 
     if (next.target_text != prev.target_text) {
         nj.set("target_text", next.target_text);
@@ -464,6 +485,19 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
         }
         const auto& ps = prev.style;
         const auto& ns = next.style;
+        if (ns.font_id != ps.font_id) sj->set("font_id", ns.font_id);
+        if (ns.text_align != ps.text_align) sj->set("text_align", ns.text_align);
+        if (ns.tracking_em != ps.tracking_em) {
+            if (ns.tracking_em == -1)
+                sj->erase("tracking_em");
+            else
+                sj->set("tracking_em", std::clamp(ns.tracking_em, -0.1, 1.0));
+        }
+        if (ns.leading_em != ps.leading_em) sj->set("leading_em", ns.leading_em);
+        if (ns.size_override_px != ps.size_override_px) sj->set("size_override_px", ns.size_override_px);
+        if (ns.manual_style != ps.manual_style) sj->set("manual_style", ns.manual_style);
+        if (ns.manual_ink != ps.manual_ink) sj->set("manual_ink", ns.manual_ink);
+        if (ns.manual_outline != ps.manual_outline) sj->set("manual_outline", ns.manual_outline);
         if (ns.orientation != ps.orientation) sj->set("orientation", ns.orientation);
         if (ns.font_category != ps.font_category) sj->set("font_category", ns.font_category);
         if (ns.stroke_width_px != ps.stroke_width_px) sj->set("stroke_width_px", ns.stroke_width_px);
@@ -523,6 +557,7 @@ bool PageDomModel::apply_node_edit(size_t idx, const TextNodeView& updated) {
 
 void PageDomModel::add_manual_node(const TextNodeView& node) {
     TextNodeView added = node;
+    added.local_box = true;
     if (added.id.empty()) {
         size_t sequence = nodes.size() + 1;
         do {
@@ -548,6 +583,7 @@ void PageDomModel::add_manual_node(const TextNodeView& node) {
     nj.set("restoration_path", added.restoration_path);
     nj.set("speaker_cluster_id", added.speaker_cluster_id);
     nj.set("source_text", added.source_text);
+    nj.set("recognition_pending", added.recognition_pending);
     if (!added.ocr_text.empty()) {
         nj.set("ocr_text", added.ocr_text);
     }
@@ -696,10 +732,8 @@ ComicSource parse_comic_source(const JsonValue& item) {
 }
 
 void parse_sources_response(const JsonValue& j,
-                            std::vector<ComicSource>& out_sources,
-                            std::vector<BuiltinSourceKind>& out_builtin) {
+                            std::vector<ComicSource>& out_sources) {
     out_sources.clear();
-    out_builtin.clear();
     if (!j.is_object()) return;
 
     if (const JsonValue* srcs = j.find("sources"); srcs && srcs->is_array()) {
@@ -707,19 +741,6 @@ void parse_sources_response(const JsonValue& j,
         for (const auto& item : srcs->as_array()) {
             if (!item.is_object()) continue;
             out_sources.push_back(parse_comic_source(item));
-        }
-    }
-
-    if (const JsonValue* builtins = j.find("builtin"); builtins && builtins->is_array()) {
-        out_builtin.reserve(builtins->size());
-        for (const auto& item : builtins->as_array()) {
-            if (!item.is_object()) continue;
-            BuiltinSourceKind bk;
-            bk.kind = item.get_string("kind");
-            bk.name = item.get_string("name");
-            bk.base_url = item.get_string("base_url");
-            bk.description = item.get_string("description");
-            out_builtin.push_back(std::move(bk));
         }
     }
 }
@@ -764,7 +785,6 @@ SourceBrowseResult parse_source_browse_result(const JsonValue& j) {
     r.next_offset = j.get_int("next_offset", 0);
     r.work_title = j.get_string("work_title");
     r.chapter_title = j.get_string("chapter_title");
-    r.mangadex_chapter_id = j.get_string("mangadex_chapter_id");
 
     if (const JsonValue* comics = j.find("comics"); comics && comics->is_array()) {
         r.comics.reserve(comics->size());
@@ -860,26 +880,24 @@ JobSnapshot parse_job_snapshot(const JsonValue& j) {
     return s;
 }
 
-void parse_jobs_response(const JsonValue& j,
-                         std::vector<JobSnapshot>& out_jobs,
-                         std::optional<JobSnapshot>& out_active,
-                         uint64_t* out_version) {
-    out_jobs.clear();
-    out_active.reset();
-    if (!j.is_object()) return;
-
-    if (out_version) {
-        *out_version = static_cast<uint64_t>(std::max<int64_t>(0, j.get_int64("version", 0)));
+std::optional<JobFeed> parse_jobs_response(const JsonValue& j) {
+    const auto version = j.get_int64("version");
+    const auto& jobs = j.at("jobs");
+    const auto* active = j.find("active");
+    if (version <= 0 || !jobs.is_array() || !active || (!active->is_null() && !active->is_object()))
+        return std::nullopt;
+    JobFeed feed;
+    feed.version = static_cast<uint64_t>(version);
+    feed.jobs.reserve(jobs.size());
+    for (const auto& item : jobs.as_array()) {
+        if (item.get_string("id").empty()) return std::nullopt;
+        feed.jobs.push_back(parse_job_snapshot(item));
     }
-    if (const JsonValue* jobs = j.find("jobs"); jobs && jobs->is_array()) {
-        out_jobs.reserve(jobs->size());
-        for (const auto& item : jobs->as_array()) {
-            out_jobs.push_back(parse_job_snapshot(item));
-        }
+    if (active->is_object()) {
+        feed.active_job = parse_job_snapshot(*active);
+        if (feed.active_job->id.empty()) return std::nullopt;
     }
-    if (const JsonValue* act = j.find("active"); act && act->is_object()) {
-        out_active = parse_job_snapshot(*act);
-    }
+    return feed;
 }
 
 RuntimeSettings parse_runtime_settings(const JsonValue& j) {

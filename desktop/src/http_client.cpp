@@ -140,12 +140,8 @@ ParsedUrl parse_full_url(const std::string& base_url, std::string_view rel_path)
     ParsedUrl out;
     std::string full = base_url;
     if (!rel_path.empty()) {
-        if (rel_path.starts_with("http://") || rel_path.starts_with("https://")) {
-            full = std::string(rel_path);
-        } else {
-            if (rel_path.front() != '/') full.push_back('/');
-            full.append(rel_path);
-        }
+        if (!rel_path.starts_with('/') || rel_path.starts_with("//")) return out;
+        full.append(rel_path);
     }
     const std::wstring wfull = utf8_to_wide(full);
     URL_COMPONENTS uc = {};
@@ -204,14 +200,11 @@ std::string query_header_utf8(HINTERNET req, DWORD info_level, const wchar_t* na
 
 void sleep_interruptible(
     int total_ms,
-    const std::atomic<bool>& stop_flag,
-    const std::atomic<uint64_t>& epoch_flag,
-    uint64_t expected_epoch)
+    const std::atomic<bool>& stop_flag)
 {
     int slept = 0;
     while (slept < total_ms &&
-           !stop_flag.load(std::memory_order_acquire) &&
-           epoch_flag.load(std::memory_order_acquire) == expected_epoch) {
+           !stop_flag.load(std::memory_order_acquire)) {
         const int step = std::min(50, total_ms - slept);
         std::this_thread::sleep_for(std::chrono::milliseconds(step));
         slept += step;
@@ -228,19 +221,9 @@ HttpClient::~HttpClient() {
     cancel_sse();
 }
 
-void HttpClient::set_base_url(std::string base_url) {
-    std::lock_guard<std::mutex> lock(cfg_mu_);
-    base_url_ = normalize_base_url(std::move(base_url));
-}
-
 std::string HttpClient::base_url() const {
     std::lock_guard<std::mutex> lock(cfg_mu_);
     return base_url_;
-}
-
-void HttpClient::set_admin_token(std::string token) {
-    std::lock_guard<std::mutex> lock(cfg_mu_);
-    admin_token_ = trim_ascii(token);
 }
 
 std::string HttpClient::admin_token() const {
@@ -264,8 +247,12 @@ HttpResponse HttpClient::download(std::string_view path, int receive_timeout_ms,
     return send_request("GET", path, {}, nullptr, 0, receive_timeout_ms, sink);
 }
 
-HttpResponse HttpClient::post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms) {
-    return send_request("POST", path, "application/json; charset=utf-8", json_body.data(), json_body.size(), receive_timeout_ms);
+HttpResponse HttpClient::post_script(std::string_view path, const std::string& script) {
+    return send_request("POST", path, "text/javascript; charset=utf-8", script.data(), script.size(), 15000);
+}
+
+HttpResponse HttpClient::post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms, std::stop_token stop) {
+    return send_request("POST", path, "application/json; charset=utf-8", json_body.data(), json_body.size(), receive_timeout_ms, {}, {}, stop);
 }
 
 HttpResponse HttpClient::patch_json(std::string_view path, const std::string& json_body, int receive_timeout_ms) {
@@ -360,7 +347,7 @@ HttpResponse HttpClient::send_request(
     std::string_view content_type,
     const void* body_data,
     uint64_t body_size,
-    int receive_timeout_ms, const BodySink& sink, const BodyWriter& upload)
+    int receive_timeout_ms, const BodySink& sink, const BodyWriter& upload, std::stop_token stop)
 {
     HttpResponse resp;
 #ifndef _WIN32
@@ -370,6 +357,7 @@ HttpResponse HttpClient::send_request(
     (void)body_data;
     (void)body_size;
     (void)sink;
+    (void)stop;
     (void)upload;
     (void)receive_timeout_ms;
     resp.error = "WinHTTP backend is only available on Windows";
@@ -434,6 +422,11 @@ HttpResponse HttpClient::send_request(
         return resp;
     }
 
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects))) {
+        resp.error = "Cannot disable redirects for the Studio API";
+        return resp;
+    }
     std::wstring headers;
     if (!content_type.empty()) {
         headers += L"Content-Type: " + utf8_to_wide(content_type) + L"\r\n";
@@ -486,8 +479,24 @@ HttpResponse HttpClient::send_request(
         return resp;
     }
 
-    if (!WinHttpReceiveResponse(req.h, nullptr)) {
-        resp.error = "WinHttpReceiveResponse failed: " + format_win32_error(GetLastError());
+    // Read-only previews can be canceled. Once the response arrives,
+    // unregister the callback before reading headers or releasing the request.
+    const auto handle = req.h;
+    bool response_received = false;
+    DWORD receive_error = ERROR_SUCCESS;
+    {
+        std::stop_callback cancel(stop, [&req] { req.reset(); });
+        if (!stop.stop_requested()) {
+            response_received = WinHttpReceiveResponse(handle, nullptr) != FALSE;
+            if (!response_received) receive_error = GetLastError();
+        }
+    }
+    if (stop.stop_requested()) {
+        resp.error = "request canceled";
+        return resp;
+    }
+    if (!response_received) {
+        resp.error = "WinHttpReceiveResponse failed: " + format_win32_error(receive_error);
         return resp;
     }
 
@@ -503,6 +512,8 @@ HttpResponse HttpClient::send_request(
         resp.status = static_cast<int>(status_code);
     }
     resp.content_type = query_header_utf8(req.h, WINHTTP_QUERY_CONTENT_TYPE);
+    if (path.ends_with("/preview") && resp.ok())
+        resp.preview_sizes = query_header_utf8(req.h, WINHTTP_QUERY_CUSTOM, L"X-Prism-Font-Sizes");
 
     if (sink && resp.ok()) {
         const auto count = [&](const wchar_t* name) {
@@ -572,11 +583,6 @@ void HttpClient::cancel_sse() {
 #endif
 }
 
-void HttpClient::reconnect_sse() {
-    sse_epoch_.fetch_add(1u, std::memory_order_seq_cst);
-    cancel_sse();
-}
-
 void HttpClient::stream_sse(
     std::string_view path,
     const std::atomic<bool>& stop_flag,
@@ -591,7 +597,6 @@ void HttpClient::stream_sse(
 #else
     int backoff_ms = 500;
     while (!stop_flag.load(std::memory_order_acquire)) {
-        const uint64_t epoch = sse_epoch_.load(std::memory_order_acquire);
         std::string base;
         std::string token;
         {
@@ -603,7 +608,7 @@ void HttpClient::stream_sse(
         const ParsedUrl url = parse_full_url(base, path);
         if (!url.valid) {
             if (on_state) on_state(false, "invalid SSE URL");
-            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
+            sleep_interruptible(backoff_ms, stop_flag);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
@@ -619,7 +624,7 @@ void HttpClient::stream_sse(
             0));
         if (!session) {
             if (on_state) on_state(false, "SSE session failed");
-            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
+            sleep_interruptible(backoff_ms, stop_flag);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
@@ -633,7 +638,7 @@ void HttpClient::stream_sse(
         ScopedWinHttpHandle conn(WinHttpConnect(session.h, url.host.c_str(), url.port, 0));
         if (!conn) {
             if (on_state) on_state(false, "SSE connect failed");
-            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
+            sleep_interruptible(backoff_ms, stop_flag);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
@@ -649,11 +654,17 @@ void HttpClient::stream_sse(
             req_flags);
         if (!raw_req) {
             if (on_state) on_state(false, "SSE request open failed");
-            sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
+            sleep_interruptible(backoff_ms, stop_flag);
             backoff_ms = std::min(backoff_ms * 2, 5000);
             continue;
         }
 
+        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(raw_req, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects))) {
+            WinHttpCloseHandle(raw_req);
+            if (on_state) on_state(false, "Cannot disable SSE redirects");
+            return;
+        }
         std::wstring hdrs = L"Accept: text/event-stream\r\nCache-Control: no-cache\r\n";
         if (!token.empty()) {
             hdrs += L"X-Prism-Token: " + utf8_to_wide(token) + L"\r\n";
@@ -775,14 +786,10 @@ void HttpClient::stream_sse(
         if (stop_flag.load(std::memory_order_acquire)) {
             break;
         }
-        if (sse_epoch_.load(std::memory_order_acquire) != epoch) {
-            backoff_ms = 500;
-            continue;
-        }
         if (on_state) {
             on_state(false, connected ? "SSE disconnected; reconnecting..." : "Daemon offline; retrying SSE...");
         }
-        sleep_interruptible(backoff_ms, stop_flag, sse_epoch_, epoch);
+        sleep_interruptible(backoff_ms, stop_flag);
         backoff_ms = std::min(backoff_ms * 2, 5000);
     }
 #endif
@@ -811,15 +818,12 @@ bool is_local_server_url(std::string_view url) noexcept {
     if (const size_t slash = s.find('/'); slash != std::string_view::npos) {
         s = s.substr(0u, slash);
     }
-    std::string_view host = s;
-    if (!host.empty() && host.front() == '[') {
-        if (const size_t rb = host.find(']'); rb != std::string_view::npos) {
-            host = host.substr(0u, rb + 1u);
-        }
-    } else if (const size_t colon = host.rfind(':'); colon != std::string_view::npos) {
-        host = host.substr(0u, colon);
-    }
-    return is_loopback_host(host);
+    if (s.find_first_of("@?#\\") != std::string_view::npos) return false;
+    const auto colon = s.starts_with("[::1]") ? size_t{5} : s.find(':');
+    if (colon == std::string_view::npos || colon == s.size()) return is_loopback_host(s);
+    if (s[colon] != ':' || !is_loopback_host(s.substr(0, colon))) return false;
+    const auto port = s.substr(colon + 1);
+    return !port.empty() && port.find_first_not_of("0123456789") == std::string_view::npos;
 }
 
 #ifdef _WIN32
@@ -908,7 +912,7 @@ bool fast_tcp_port_open(const std::string& host_utf8, INTERNET_PORT port, int ti
 bool is_daemon_listening(const std::string& base_url, int timeout_ms) {
     const int t = std::clamp(timeout_ms, 50, 5000);
 #ifdef _WIN32
-    const ParsedUrl url = parse_full_url(base_url, "/api/v1/health");
+    const ParsedUrl url = parse_full_url(base_url, "/");
     if (!url.valid) {
         return false;
     }
@@ -919,7 +923,8 @@ bool is_daemon_listening(const std::string& base_url, int timeout_ms) {
 #endif
     HttpClient probe(base_url, {});
     probe.set_timeouts_ms(t, t, t, t);
-    const HttpResponse r = probe.get("/api/v1/health", t);
+    // The control plane serves its identity even while the operator is warming up.
+    const HttpResponse r = probe.get("/", t);
     return r.error.empty() && r.status > 0;
 }
 

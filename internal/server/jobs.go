@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -72,27 +71,27 @@ type jobManager struct {
 	version uint64
 	order   []string
 	jobs    map[string]*trackedJob
-	subs    map[uint64]chan []byte
+	subs    map[uint64]chan struct{}
 	subSeq  uint64
 }
 
 func newJobManager() *jobManager {
 	return &jobManager{
-		jobs: make(map[string]*trackedJob),
-		subs: make(map[uint64]chan []byte),
+		// Microseconds keep the counter within JSON integer precision across daemon restarts.
+		version: uint64(time.Now().UnixMicro()),
+		jobs:    make(map[string]*trackedJob),
+		subs:    make(map[uint64]chan struct{}),
 	}
 }
 
-func (m *jobManager) Subscribe() (<-chan []byte, func()) {
+func (m *jobManager) Subscribe() (<-chan struct{}, func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.subSeq++
 	id := m.subSeq
-	ch := make(chan []byte, 16)
+	ch := make(chan struct{}, 1)
 	m.subs[id] = ch
-	if initial := m.marshalJobsPayloadLocked(); len(initial) > 0 {
-		ch <- initial
-	}
+	ch <- struct{}{}
 	unsub := func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -104,48 +103,12 @@ func (m *jobManager) Subscribe() (<-chan []byte, func()) {
 	return ch, unsub
 }
 
-func (m *jobManager) marshalJobsPayloadLocked() []byte {
-	list := m.listLocked()
-	var active *JobSnapshot
-	for i := range list {
-		if list[i].Status == "running" {
-			cp := list[i]
-			active = &cp
-			break
-		}
-	}
-	payload, err := json.Marshal(map[string]any{
-		"version": m.version,
-		"jobs":    list,
-		"active":  active,
-	})
-	if err != nil {
-		return nil
-	}
-	return payload
-}
-
+// Subscribers fetch a full snapshot after waking. A slow client needs only one pending notification.
 func (m *jobManager) broadcastLocked() {
-	if len(m.subs) == 0 {
-		return
-	}
-	payload := m.marshalJobsPayloadLocked()
-	if len(payload) == 0 {
-		return
-	}
 	for _, ch := range m.subs {
 		select {
-		case ch <- payload:
+		case ch <- struct{}{}:
 		default:
-			// Drop oldest unread snapshot so slow clients always observe freshest state
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- payload:
-			default:
-			}
 		}
 	}
 }
@@ -295,7 +258,7 @@ func (m *jobManager) SeedUnits(id string, filenames []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tj, ok := m.jobs[id]
-	if !ok {
+	if !ok || tj.snap.Status != "running" {
 		return
 	}
 	now := time.Now()
@@ -398,7 +361,7 @@ func (m *jobManager) RecordUnitError(id string, index int, filename string, page
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tj, ok := m.jobs[id]
-	if !ok {
+	if !ok || tj.snap.Status != "running" {
 		return
 	}
 	now := time.Now()
@@ -415,7 +378,7 @@ func (m *jobManager) RecordUnitError(id string, index int, filename string, page
 func (m *jobManager) SetSourceKind(id, kind string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if tj, ok := m.jobs[id]; ok {
+	if tj, ok := m.jobs[id]; ok && tj.snap.Status == "running" {
 		tj.snap.SourceKind = kind
 		m.version++
 		tj.snap.Version = m.version
@@ -453,7 +416,7 @@ func (m *jobManager) Finish(id string, workID int64, pageIDs []int64, runErr err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tj, ok := m.jobs[id]
-	if !ok {
+	if !ok || tj.snap.Status != "running" {
 		return
 	}
 	now := time.Now()
@@ -501,12 +464,19 @@ func (m *jobManager) Finish(id string, workID int64, pageIDs []int64, runErr err
 	tj.snap.Version = m.version
 	tj.snap.UpdatedAt = now.Format(time.RFC3339)
 	tj.snap.ElapsedMS = now.Sub(tj.started).Milliseconds()
+	m.pruneLocked()
 	m.broadcastLocked()
 }
 
 func (m *jobManager) Cancel(id string) (JobSnapshot, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var cancel context.CancelFunc
+	defer func() {
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}()
 	tj, ok := m.jobs[id]
 	if !ok {
 		return JobSnapshot{}, false
@@ -519,7 +489,7 @@ func (m *jobManager) Cancel(id string) (JobSnapshot, bool) {
 		appendJobLog(&tj.snap, now, "canceling", "", "warn", "用户请求中止任务")
 		m.version++
 		tj.snap.Version = m.version
-		tj.cancel()
+		cancel = tj.cancel
 		m.broadcastLocked()
 	}
 	return cloneJobSnapshot(tj.snap), true
@@ -539,36 +509,53 @@ func (m *jobManager) Get(id string) (JobSnapshot, bool) {
 	return snap, true
 }
 
-func (m *jobManager) listLocked() []JobSnapshot {
-	out := make([]JobSnapshot, 0, min(20, len(m.order)))
-	for i := len(m.order) - 1; i >= 0 && len(out) < 20; i-- {
-		if tj, ok := m.jobs[m.order[i]]; ok {
-			snap := cloneJobSnapshot(tj.snap)
-			if snap.Status == "running" {
-				snap.ElapsedMS = time.Since(tj.started).Milliseconds()
-			}
-			out = append(out, snap)
-		}
-	}
-	return out
+type jobFeed struct {
+	Version uint64        `json:"version"`
+	Jobs    []JobSnapshot `json:"jobs"`
+	Active  *JobSnapshot  `json:"active"`
 }
 
-func (m *jobManager) List() []JobSnapshot {
+// Polling and SSE share one consistent snapshot. Include running jobs even when
+// newer completed jobs fill the history window.
+func (m *jobManager) snapshot() jobFeed {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.listLocked()
+	const recent = 20
+	feed := jobFeed{Version: m.version, Jobs: make([]JobSnapshot, 0, min(recent, len(m.order)))}
+	for i := len(m.order) - 1; i >= 0; i-- {
+		tj := m.jobs[m.order[i]]
+		if len(feed.Jobs) >= recent && tj.snap.Status != "running" {
+			continue
+		}
+		snap := cloneJobSnapshot(tj.snap)
+		if snap.Status == "running" {
+			snap.ElapsedMS = time.Since(tj.started).Milliseconds()
+			if feed.Active == nil {
+				feed.Active = &snap
+			}
+		}
+		feed.Jobs = append(feed.Jobs, snap)
+	}
+	return feed
 }
 
 func (m *jobManager) pruneLocked() {
 	const maxHistory = 50
-	for len(m.order) > maxHistory {
-		oldest := m.order[0]
-		if tj, ok := m.jobs[oldest]; ok && tj.snap.Status == "running" {
-			break
-		}
-		m.order = m.order[1:]
-		delete(m.jobs, oldest)
+	// Keep every running job and the most recent terminal jobs.
+	excess := len(m.order) - maxHistory
+	if excess <= 0 {
+		return
 	}
+	kept := m.order[:0]
+	for _, id := range m.order {
+		if excess > 0 && m.jobs[id].snap.Status != "running" {
+			delete(m.jobs, id)
+			excess--
+		} else {
+			kept = append(kept, id)
+		}
+	}
+	m.order = kept
 }
 
 func cloneJobSnapshot(in JobSnapshot) JobSnapshot {

@@ -102,7 +102,7 @@ func TestTranslationShrinksBatchAndRetriesInterruptedStream(t *testing.T) {
 		if user.Nodes[0].Badge == 2 {
 			text = "第二句译文"
 		}
-		writeChatStream(w, fmt.Sprintf(`{"turns":[{"badge":%d,"intent":"ok","target_segments":[%q],"rubies":[]}]}`, user.Nodes[0].Badge, text))
+		writeChatStream(w, fmt.Sprintf(`{"turns":[{"badge":%d,"target_segments":[%q]}]}`, user.Nodes[0].Badge, text))
 	}))
 	defer server.Close()
 	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}

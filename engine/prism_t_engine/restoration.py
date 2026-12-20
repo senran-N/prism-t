@@ -20,6 +20,44 @@ from .schemas import RestorationPath
 SPECTRAL_FALSE_ALARM = 1e-6
 
 
+def separate_paper_ink(rgb: np.ndarray, domain: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Recover a minority ink mode on a statistically flat light or dark label.
+
+    A detector can report the entire white backing of a small caption on a
+    screen. Verify the dominant paper mode inside it before removing anything.
+    """
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    cut, eta = otsu_threshold_and_eta(gray[domain])
+    if eta <= 0:
+        return None
+    dark = domain & (gray <= cut)
+    paper = dark if dark.sum() > domain.sum()/2 else domain & ~dark
+    foreground = domain & ~paper
+    if not foreground.any() or not paper.any():
+        return None
+    center = np.median(rgb[paper], axis=0)
+    sigma = estimate_substrate_noise(rgb, paper)
+    distances = substrate_squared_distance(rgb, center, sigma)
+    # The upper quartile must fit the paper noise model. The foreground
+    # median must reject that same null even after multiple comparisons.
+    critical = chi2.isf(.05 / domain.sum(), 3)
+    if (np.quantile(distances[paper], .75) > chi2.ppf(.75, 3)
+            or np.median(distances[foreground]) <= critical):
+        return None
+    seeds = foreground & (distances > critical)
+    # Keep the AA fringe only where its pigment projects toward the ink.
+    pigment = np.median(rgb[seeds], axis=0) - center
+    projection = (rgb.astype(float) - center) @ pigment
+    candidate = domain & (distances > chi2.isf(.01, 3)) & (projection > 0)
+    count, labels = cv2.connectedComponents(candidate.astype(np.uint8))
+    hits = np.bincount(labels[seeds], minlength=count) > 0
+    hits[0] = False
+    ink = hits[labels]
+    if not ink.any() or ink.sum() >= paper.sum():
+        return None
+    return ink, np.rint(center).astype(np.uint8)
+
+
 def recover_flat_substrate_ink(
     rgb: np.ndarray,
     domain: np.ndarray,

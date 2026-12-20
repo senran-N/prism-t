@@ -1,7 +1,7 @@
 ; Prism-T Windows Installer Script (Inno Setup 7)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.2.0"
 #endif
 
 #ifndef StageDir

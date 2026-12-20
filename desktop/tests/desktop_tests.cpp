@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <source_location>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -481,7 +482,7 @@ void test_domain_fixtures() {
                 "id": "job_1733500000_1",
                 "version": 19,
                 "status": "running",
-                "source_kind": "mangadex",
+                "source_kind": "plugin",
                 "work_title": "Sakuga Test",
                 "chapter_title": "Ch.01",
                 "work_id": 11,
@@ -513,10 +514,14 @@ void test_domain_fixtures() {
             }
         })");
         CHECK(pj.ok);
-        std::vector<JobSnapshot> jobs;
-        std::optional<JobSnapshot> active;
-        uint64_t ver = 0;
-        parse_jobs_response(pj.value, jobs, active, &ver);
+        const auto feed = parse_jobs_response(pj.value);
+        CHECK(feed.has_value());
+        if (!feed) return;
+        const auto& active = feed->active_job;
+        const auto ver = feed->version;
+        const auto& jobs = feed->jobs;
+        CHECK(!parse_jobs_response(parse_json(R"({"jobs":[],"active":null})").value));
+        CHECK(!parse_jobs_response(parse_json(R"({"version":1,"active":null})").value));
         CHECK(ver == 19);
         CHECK(jobs.size() == 1);
         CHECK(jobs[0].id == "job_1733500000_1");
@@ -652,6 +657,9 @@ void test_domain_fixtures() {
         CHECK(is_local_server_url("http://localhost:3090/api"));
         CHECK(is_local_server_url("http://[::1]:3090"));
         CHECK(!is_local_server_url("https://api.example.com:3090"));
+        CHECK(!is_local_server_url("http://localhost:3090@example.com"));
+        CHECK(!is_local_server_url("http://[::1]@example.com"));
+        CHECK(is_local_server_url("http://[::1]"));
     }
 
     {
@@ -770,28 +778,25 @@ void test_domain_fixtures() {
 
     {
         const auto psrc = parse_json(R"({
-            "sources": [{"id":5,"name":"Local Komga","kind":"opds","base_url":"http://127.0.0.1:25600/opds","headers":{"Authorization":"Basic abc"},"default_profile":"manga_rtl"}],
-            "builtin": [{"kind":"mangadex","name":"MangaDex","base_url":"https://api.mangadex.org","description":"v5"}]
+            "sources": [{"id":5,"name":"Local Komga","kind":"opds","base_url":"http://127.0.0.1:25600/opds","headers":{"Authorization":"Basic abc"},"default_profile":"manga_rtl"}]
         })");
         CHECK(psrc.ok);
         std::vector<ComicSource> srcs;
-        std::vector<BuiltinSourceKind> builtins;
-        parse_sources_response(psrc.value, srcs, builtins);
+        parse_sources_response(psrc.value, srcs);
         CHECK(srcs.size() == 1 && srcs[0].id == 5 && srcs[0].headers.empty());
-        CHECK(builtins.size() == 1 && builtins[0].kind == "mangadex");
 
         const auto pbr = parse_json(R"({
             "kind": "chapters",
             "title": "Sample Manga",
-            "source_kind": "mangadex",
+            "source_kind": "plugin",
             "chapters": [{
                 "id": "ch_1",
                 "title": "Ch.1 Awakening",
                 "chapter_num": "1",
                 "language": "ja",
                 "page_count": 18,
-                "source_kind": "mangadex",
-                "url": "https://mangadex.org/chapter/ch_1",
+                "source_kind": "plugin",
+                "url": "https://library.example/chapter/ch_1",
                 "pages": [{"index": 0, "filename": "001.jpg", "url": "https://cdn.example/001.jpg"}]
             }]
         })");
@@ -803,6 +808,17 @@ void test_domain_fixtures() {
         CHECK(pbox.ok);
         const TranslateBoxResult tbr = parse_translate_box_result(pbox.value);
         CHECK(tbr.is_text && tbr.source_text == "危ない！" && tbr.target_text == "小心！");
+        StagedBubble moved;
+        moved.in_flight.vision = tbr;
+        moved.in_flight.vision->bbox = {10, 12, 14, 16};
+        moved.finish(false);
+        TextNodeView different;
+        different.bbox = {13, 12, 14, 16};
+        moved.apply_to(different);
+        CHECK(different.source_text.empty() && different.target_text.empty());
+        different.bbox = {10, 12, 14, 16};
+        moved.apply_to(different);
+        CHECK(different.target_text == tbr.target_text);
     }
 }
 
@@ -864,7 +880,9 @@ void test_theme_gpu_shaders_and_inbox() {
     CHECK(etch::is_font_loaded(ctx, fonts.sans));
 
     const StudioIcons icons = init_studio_icons(ctx);
-    CHECK(icons.prism_logo != etch::kInvalidIcon);
+    CHECK(icons.prism_logo != etch::kInvalidSprite);
+    const auto logo_size = etch::sprite_size(ctx, icons.prism_logo);
+    CHECK(logo_size.x == logo_size.y && logo_size.x >= 52.0f);
     CHECK(icons.manga_page != etch::kInvalidIcon);
     CHECK(icons.slash_split != etch::kInvalidIcon);
     CHECK(icons.loupe != etch::kInvalidIcon);
@@ -1067,8 +1085,8 @@ void test_theme_gpu_shaders_and_inbox() {
 
             DaemonEvent e2;
             e2.ok = true;
-            auto& p2 = e2.payload.emplace<JobsUpdatedPayload>();
-            p2.sse_version = 99;
+            auto& p2 = e2.payload.emplace<JobFeed>();
+            p2.version = 99;
             bridge.post_event(std::move(e2));
         });
         producer.join();
@@ -1078,8 +1096,8 @@ void test_theme_gpu_shaders_and_inbox() {
         CHECK(events.size() == 2u);
         const auto* b0 = std::get_if<BootstrapLoadedPayload>(&events[0].payload);
         CHECK(b0 != nullptr && events[0].ok && b0->health.gpu_name == "Test RTX" && b0->stats.pages == 42);
-        const auto* j1 = std::get_if<JobsUpdatedPayload>(&events[1].payload);
-        CHECK(j1 != nullptr && j1->sse_version == 99u);
+        const auto* j1 = std::get_if<JobFeed>(&events[1].payload);
+        CHECK(j1 != nullptr && j1->version == 99u);
         CHECK(bridge.pending_events() == 0u);
 
         MultipartFile mf_path;
@@ -1512,6 +1530,42 @@ void test_studio_inlay_panels() {
     etch::set_current_context(nullptr);
 }
 
+void test_reading_progress() {
+    using namespace prismt;
+    const auto dir = build_artifact_path("reading-progress-test");
+    std::filesystem::create_directories(dir);
+    ReaderState reader;
+    reader.pages.resize(20);
+    {
+        ReadingProgress progress(dir);
+        progress.resume(reader, "library/test");
+        reader.mode = ReaderMode::Strip;
+        reader.offset = .375f;
+        reader.zoom = 1.5f;
+        reader.fit_width = reader.raw = true;
+        for (int i = 0; i < reader.count(); ++i) {
+            reader.index = i;
+            progress.save(reader);
+        }
+        CHECK(progress.bookmark("library/test", 20) == 20);
+        CHECK(progress.flush());
+        reader.index = 6;
+        progress.save(reader);
+    }
+    ReadingProgress reopened(dir);
+    ReaderState next;
+    next.pages.resize(20);
+    reopened.resume(next, "library/test");
+    CHECK(next.index == 6 && next.mode == ReaderMode::Strip && next.offset == .375f);
+    CHECK(next.zoom == 1.5f && next.fit_width && next.raw);
+    CHECK(reopened.bookmark("library/test", 6) == 0);
+    std::ofstream(next.progress_path) << "4 1 1 0 0.1 1.0 0\n";
+    CHECK(reopened.bookmark("library/test", 20) == 5);
+    std::ofstream(next.progress_path) << "4 1 1 0 0.1 1.0";
+    CHECK(reopened.bookmark("library/test", 20) == 0);
+    std::filesystem::remove_all(dir);
+}
+
 void test_studio_app_end_to_end() {
     using namespace prismt;
 
@@ -1756,6 +1810,34 @@ void test_studio_app_end_to_end() {
     CHECK(dark_ink_px > 6000u);
     CHECK(bright_paper_px > 50000u);
 
+    app.state().left_dock_open = app.state().right_dock_open = true;
+    app.state().jobs_drawer_open = false;
+    app.state().view_mode = StageViewMode::Split;
+    for (const auto lang : {UiLang::Zh, UiLang::En}) {
+        app.set_language(lang, false);
+        for (uint32_t width : {1024u, 1366u, 1440u, 1920u}) {
+            for (int i = 0; i < 4; ++i) {
+                etch::begin_frame(ctx, {.viewport_w = width, .viewport_h = 640, .dt_seconds = dt});
+                app.tick_and_render(dt, {float(width), 640.f});
+                etch::end_frame(ctx);
+            }
+            const auto bar = etch::element_bounds(etch::id("prismt_stage_toolbar"));
+            float right = bar.x;
+            for (auto name : {"prismt_vm_final", "prismt_vm_raw", "prismt_vm_clean", "prismt_vm_split", "prismt_vm_diff"}) {
+                const auto tab = etch::element_bounds(etch::id(name));
+                CHECK(tab.w >= 28 && tab.x >= right && tab.x + tab.w <= bar.x + bar.w);
+                right = tab.x + tab.w;
+            }
+            const auto button = etch::element_bounds(etch::id("prismt_export_menu"));
+            CHECK(button.w >= 22 && button.x + button.w <= bar.x + bar.w);
+        }
+    }
+    for (int i = 0; i < 4; ++i) step_frame();
+    click_id(etch::id("prismt_export_menu"));
+    for (auto name : {"prismt_act_png", "prismt_act_psd", "prismt_act_cbz", "prismt_act_batch"})
+        CHECK(etch::element_bounds(etch::id(name)).w > 100);
+    step_frame(etch::Mod_None, SDLK_ESCAPE);
+
     app.shutdown();
     etch::destroy_context(ctx);
     etch::set_current_context(nullptr);
@@ -1999,10 +2081,11 @@ void test_winhttp_sse_small_frame_delivery() {
     const auto parsed = parse_json(received.data);
     CHECK(parsed.ok);
     if (parsed.ok) {
-        std::vector<JobSnapshot> jobs;
-        std::optional<JobSnapshot> active;
-        uint64_t ver = 0;
-        parse_jobs_response(parsed.value, jobs, active, &ver);
+        const auto feed = parse_jobs_response(parsed.value);
+        CHECK(feed.has_value());
+        if (!feed) return;
+        const auto& active = feed->active_job;
+        const auto ver = feed->version;
         CHECK(ver == 7u);
         CHECK(active.has_value() && active->id == "job_sse_1");
     }
@@ -2292,12 +2375,12 @@ void test_import_preview_and_completion_flow() {
         CHECK(app.canvas().page_width() == 96u && app.canvas().page_height() == 128u);
         CHECK(is_canvas_busy_for_active_job(app.state()));
 
-        // Failed JobsUpdatedPayload (e.g. fallback poll transient error) must NOT wipe active_job or preview
+        // Failed JobFeed (e.g. fallback poll transient error) must NOT wipe active_job or preview
         {
             DaemonEvent ev;
             ev.ok = false;
             ev.error = "transient timeout";
-            ev.payload.emplace<JobsUpdatedPayload>();
+            ev.payload.emplace<JobFeed>();
             app.bridge().post_event(std::move(ev));
         }
         step_frame();
@@ -2321,8 +2404,9 @@ void test_import_preview_and_completion_flow() {
         {
             DaemonEvent ev;
             ev.ok = true;
-            auto& p = ev.payload.emplace<JobsUpdatedPayload>();
+            auto& p = ev.payload.emplace<JobFeed>();
             JobSnapshot running;
+            p.version = 10;
             running.id = "job_imp_99";
             running.status = "running";
             running.work_id = 22;
@@ -2344,18 +2428,19 @@ void test_import_preview_and_completion_flow() {
         CHECK(app.state().selected_page_id == 701);
         CHECK(!app.state().pages_review_only);
         CHECK(app.state().left_tab == LeftDockTab::Pages);
-        CHECK(app.state().view_mode == StageViewMode::Split);
+        CHECK(app.state().view_mode == StageViewMode::Final);
         CHECK(!is_canvas_busy_for_active_job(app.state()));
 
-        // Job completes -> forces review filter off, switches to Pages tab & selects page_ids[0] in Split mode
+        // Job completes -> forces review filter off, switches to Pages tab & selects page_ids[0] in Final mode
         app.state().pages_review_only = true;
         app.state().left_tab = LeftDockTab::Works;
         app.state().view_mode = StageViewMode::Raw;
         {
             DaemonEvent ev;
             ev.ok = true;
-            auto& p = ev.payload.emplace<JobsUpdatedPayload>();
+            auto& p = ev.payload.emplace<JobFeed>();
             JobSnapshot done;
+            p.version = 11;
             done.id = "job_imp_99";
             done.status = "completed";
             done.work_id = 22;
@@ -2373,7 +2458,7 @@ void test_import_preview_and_completion_flow() {
         CHECK(app.state().selected_work_id == 22);
         CHECK(app.state().left_tab == LeftDockTab::Pages);
         CHECK(app.state().selected_page_id == 701);
-        CHECK(app.state().view_mode == StageViewMode::Split);
+        CHECK(app.state().view_mode == StageViewMode::Final);
 
         // Failed job while previewing clears preview state cleanly
         {
@@ -2392,8 +2477,9 @@ void test_import_preview_and_completion_flow() {
         {
             DaemonEvent fail_ev;
             fail_ev.ok = true;
-            auto& p = fail_ev.payload.emplace<JobsUpdatedPayload>();
+            auto& p = fail_ev.payload.emplace<JobFeed>();
             JobSnapshot failed;
+            p.version = 13;
             failed.id = "job_fail_1";
             failed.status = "failed";
             failed.error = "simulated failure";
@@ -2719,7 +2805,6 @@ void test_daemon_bridge_mark_page_reviewed() {
             CHECK(p0->review_only);
             CHECK(p0->page_id == 42);
             CHECK(p0->work_id == 7);
-            CHECK(p0->composite_png.empty());
             CHECK(p0->dom_model.summary.status == "reviewed");
             CHECK(!p0->dom_model.summary.needs_review);
             CHECK(p0->dom_model.metrics.needs_review_nodes == 0);
@@ -2867,14 +2952,20 @@ void test_studio_app_catalog_sync_behavior() {
         ev.ok = true;
         auto& p = ev.payload.emplace<PersonasUpdatedPayload>();
         p.work_id = 1;
-        p.label = "glossary";
         p.personas = app.state().personas;
-        p.personas.characters.push_back(Character{.id = 99, .work_id = 1, .name_raw = "シン", .name_target = "真"});
-        p.personas.glossary.push_back(GlossaryTerm{.id = 99, .work_id = 1, .source_term = "光輪", .target_term = "光轮"});
+        p.personas->characters.push_back(Character{.id = 99, .work_id = 1, .name_raw = "シン", .name_target = "真"});
+        p.personas->glossary.push_back(GlossaryTerm{.id = 99, .work_id = 1, .source_term = "光輪", .target_term = "光轮"});
         app.bridge().post_event(std::move(ev));
         step_frame();
         CHECK(app.state().stats.characters == before_chars + 1);
         CHECK(app.state().stats.glossary_size == before_gloss + 1);
+        DaemonEvent incomplete;
+        incomplete.ok = true;
+        incomplete.payload.emplace<PersonasUpdatedPayload>().work_id = 1;
+        app.bridge().post_event(std::move(incomplete));
+        step_frame();
+        CHECK(app.state().stats.glossary_size == before_gloss + 1);
+        CHECK(!app.state().personas.glossary.empty());
     }
 
     // 6. PageDeletedPayload immediately updates pages, work counts, and stats without waiting for refetch
@@ -2940,10 +3031,12 @@ void test_studio_app_catalog_sync_behavior() {
         std::atomic<int> dom_hits{0};
         std::atomic<int> review_hits{0};
         std::atomic<int> rerender_hits{0};
-        std::atomic<bool> hold_reads{false};
+        std::atomic<bool> hold_reads{false}, hold_vision{false};
         std::atomic<bool> echo_edits{false}, reject_edit{false};
-        std::atomic<bool> peer_edit{false};
-        std::atomic<int> clean_hits{0}, held_reads{0};
+        std::atomic<bool> peer_edit{false}, no_text{false}, fail_composite{false}, omit_translation{false};
+        std::atomic<int> ocr_hits{0}, fail_ocr_at{-1};
+        std::atomic<int> clean_hits{0}, held_reads{0}, preview_hits{0}, last_size{0};
+        std::atomic<bool> hold_preview{false}, latest_spacing{false}, fail_preview{false};
         std::thread srv([&]() {
             const std::string page_one("\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x03\x00\x00\x00\x02\x08\x00\x00\x00\x00\xb8\x1f\x39\xc6\x00\x00\x00\x0b\x49\x44\x41\x54\x78\x9c\x63\x60\x80\x00\x00\x00\x08\x00\x01\xb7\x58\x73\x95\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82", 68);
             const std::string page_two("\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x04\x00\x00\x00\x03\x08\x00\x00\x00\x00\x91\x9f\xf1\x1a\x00\x00\x00\x0b\x49\x44\x41\x54\x78\x9c\x63\x60\x40\x01\x00\x00\x0f\x00\x01\xb5\x56\x29\x3e\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82", 68);
@@ -2953,7 +3046,7 @@ void test_studio_app_catalog_sync_behavior() {
             u_long nonblock = 1;
             ioctlsocket(listen_sock, FIONBIO, &nonblock);
             while (!stop_srv.load(std::memory_order_acquire)) {
-                if (!hold_reads && !held.empty()) {
+                if (!hold_reads && !hold_vision && !hold_preview && !held.empty()) {
                     for (auto& [socket, response] : held) {
                         send(socket, response.data(), static_cast<int>(response.size()), 0);
                         closesocket(socket);
@@ -2998,7 +3091,7 @@ void test_studio_app_catalog_sync_behavior() {
                     body = R"({"pages":[{"id":701,"work_id":22,"filename":"001.png","status":"translated","needs_review":true,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},{"id":702,"work_id":22,"filename":"002.png","status":"reviewed","needs_review":false,"total_nodes":1,"bit_exact_unmasked_ratio":1.0}]})";
                 } else if (req.find("GET /api/v1/pages/701/dom") == 0u) {
                     dom_hits.fetch_add(1, std::memory_order_relaxed);
-                    body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"translated","needs_review":true,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"原文1","uncertainty":{"needs_review":true}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"target_text":"原文2","uncertainty":{"needs_review":true}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":2,"bit_exact_unmasked_ratio":1.0}}})";
+                    body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"translated","needs_review":true,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"原文1","uncertainty":{"needs_review":true}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"recognition_pending":true,"target_text":"原文2","uncertainty":{"needs_review":true}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":2,"bit_exact_unmasked_ratio":1.0}}})";
                     auto page = parse_json(stored_page.empty() ? body : stored_page).value;
                     page.set("revision", std::to_string(revision));
                     body = page.dump();
@@ -3007,6 +3100,8 @@ void test_studio_app_catalog_sync_behavior() {
                 } else if (req.starts_with("GET /api/v1/pages/701/") || req.starts_with("GET /api/v1/pages/702/")) {
                     if (req.find("/clean ") != std::string::npos) ++clean_hits;
                     body = req.starts_with("GET /api/v1/pages/702/") ? page_two : page_one;
+                    if (req.starts_with("GET /api/v1/pages/701/composite ") && fail_composite.exchange(false))
+                        status_line = "HTTP/1.1 503 Unavailable";
                 } else if (req.find("POST /api/v1/pages/701/review") == 0u) {
                     review_hits.fetch_add(1, std::memory_order_relaxed);
                     if (fail_review.load(std::memory_order_acquire)) {
@@ -3015,6 +3110,24 @@ void test_studio_app_catalog_sync_behavior() {
                     } else {
                         body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"reviewed","needs_review":false,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"原文1","uncertainty":{"needs_review":false}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"target_text":"原文2","uncertainty":{"needs_review":false}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":0,"bit_exact_unmasked_ratio":1.0}}})";
                     }
+                } else if (req.starts_with("POST /api/v1/pages/701/preview ")) {
+                    const auto data = parse_json(req.substr(hdr_end + 4)).value;
+                    const auto& style = data.at("dom").at("nodes").as_array()[0].at("style");
+                    last_size = int(style.get_double("size_override_px"));
+                    latest_spacing = std::abs(style.get_double("tracking_em") - .15) < 1e-5 &&
+                                     std::abs(style.get_double("leading_em") - 1.6) < 1e-5;
+                    status_line += last_size == 51 ? "\r\nX-Prism-Font-Sizes: [13,21]" : "\r\nX-Prism-Font-Sizes: [29,21]";
+                    body = page_one;
+                    if (fail_preview.exchange(false)) {
+                        status_line = "HTTP/1.1 503 Unavailable";
+                        body = R"({"error":"Preview unavailable"})";
+                    }
+                    ++preview_hits;
+                } else if (req.starts_with("POST /api/v1/pages/701/translate-box ")) {
+                    if (++ocr_hits == fail_ocr_at) {
+                        status_line = "HTTP/1.1 502 Bad Gateway";
+                        body = R"({"error":"recognizer unavailable"})";
+                    } else body = no_text ? R"({"is_text":false})" : R"({"is_text":true,"source_text":"Recognized","target_text":"Vision result","target_segments":["Vision","result"]})";
                 } else if (req.find("POST /api/v1/pages/701/rerender") == 0u) {
                     rerender_hits.fetch_add(1, std::memory_order_relaxed);
                     body = R"({"summary":{"id":701,"work_id":22,"filename":"001.png","status":"reviewed","needs_review":false,"total_nodes":2,"bit_exact_unmasked_ratio":1.0},"dom":{"width":800,"height":1200,"format_profile":"manga_rtl","target_lang":"zh-CN","nodes":[{"id":"n1","reading_order":1,"bbox":[10,10,80,80],"target_text":"改稿后","uncertainty":{"needs_review":false}},{"id":"n2","reading_order":2,"bbox":[100,100,80,80],"target_text":"原文2","uncertainty":{"needs_review":false}}],"metrics":{"unmasked_linf":0,"total_nodes":2,"needs_review_nodes":0,"render_ms":12.4,"bit_exact_unmasked_ratio":1.0}}})";
@@ -3035,6 +3148,8 @@ void test_studio_app_catalog_sync_behavior() {
                         } else {
                             auto saved = parse_json(body).value;
                             saved.set("dom", submitted.at("dom"));
+                            if (omit_translation.exchange(false))
+                                saved.find("dom")->find("nodes")->as_array()[6].set("target_text", "");
                             saved.set("revision", std::to_string(++revision));
                             body = stored_page = saved.dump();
                         }
@@ -3042,21 +3157,23 @@ void test_studio_app_catalog_sync_behavior() {
                 } else if (req.find("GET /api/v1/works/22/personas") == 0u) {
                     body = R"({"characters":[],"relations":[],"glossary":[]})";
                 } else if (req.find("GET /api/v1/works") == 0u) {
-                    body = R"({"works":[{"id":22,"title":"Live Job Work","page_count":2,"review_count":1,"reviewed_count":1}]})";
+                    body = R"({"works":[{"id":22,"title":"Live Job Work","page_count":2,"cover_page_id":701,"review_count":1,"reviewed_count":1}]})";
                 } else if (req.find("GET /api/v1/stats") == 0u) {
                     body = R"({"works":1,"pages":2,"needs_review":1})";
                 } else if (req.find("GET /api/v1/jobs") == 0u) {
-                    body = R"({"version":1,"jobs":[]})";
+                    body = R"({"version":1,"jobs":[],"active":null})";
                 } else if (req.find("GET /api/v1/sources") == 0u) {
-                    body = R"({"sources":[],"builtin":[]})";
+                    body = R"({"sources":[]})";
                 } else if (req.find("GET /api/v1/setup/status") == 0u) {
                     body = R"({"ready":true,"runtime_ready":true,"models_ready":true})";
                 }
                 const std::string resp =
                     status_line + "\r\nContent-Type: application/json\r\nContent-Length: " +
                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-                if (hold_reads && (req.starts_with("GET /api/v1/pages/701/clean ") ||
-                                   req.starts_with("GET /api/v1/pages/702/dom ") || req.starts_with("POST /api/v1/pages/701/rerender "))) {
+                if ((hold_preview && req.starts_with("POST /api/v1/pages/701/preview ")) ||
+                    (hold_vision && req.starts_with("POST /api/v1/pages/701/translate-box ")) ||
+                    (hold_reads && (req.starts_with("GET /api/v1/pages/701/clean ") ||
+                                   req.starts_with("GET /api/v1/pages/702/dom ") || req.starts_with("POST /api/v1/pages/701/rerender ")))) {
                     held.emplace_back(client, resp);
                     ++held_reads;
                     continue;
@@ -3217,8 +3334,9 @@ void test_studio_app_catalog_sync_behavior() {
         {
             DaemonEvent ev;
             ev.ok = true;
-            auto& p = ev.payload.emplace<JobsUpdatedPayload>();
+            auto& p = ev.payload.emplace<JobFeed>();
             JobSnapshot running;
+            p.version = 2;
             running.id = "job_multi_22";
             running.status = "running";
             running.work_id = 22;
@@ -3239,16 +3357,39 @@ void test_studio_app_catalog_sync_behavior() {
         CHECK(health_hits.load() > baseline_health);
         CHECK(pages_hits.load() > baseline_pages);
 
+        // A late poll and a partial bootstrap must not replace a newer job feed or empty the catalog.
+        const auto work_count = live_app.state().works.size();
+        DaemonEvent late;
+        late.ok = true;
+        late.payload.emplace<JobFeed>().version = 1;
+        live_app.bridge().post_event(std::move(late));
+        DaemonEvent partial;
+        partial.ok = true;
+        auto& refresh = partial.payload.emplace<BootstrapLoadedPayload>();
+        refresh.feed.emplace().version = 1;
+        live_app.bridge().post_event(std::move(partial));
+        step_live();
+        CHECK(live_app.state().works.size() == work_count);
+        CHECK(live_app.state().last_active_job_completed_units == 2);
+        CHECK(live_app.state().active_job && live_app.state().active_job->id == "job_multi_22");
+
         // Delay the old clean plate and the new editor DOM independently of the new page image.
-        auto until = [&](auto ready) {
+        auto until = [&](auto ready, std::source_location site = std::source_location::current()) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             while (!ready() && std::chrono::steady_clock::now() < deadline) {
                 step_live();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-            CHECK(ready());
+            if (!ready()) {
+                const auto& s = live_app.state();
+                std::fprintf(stderr, "[FAIL] wait at %u: page=%lld node=%d vision=%u save=%u drafts=%zu reads=%d writes=%d\n",
+                             site.line(), static_cast<long long>(s.selected_page_id), s.selected_node_idx,
+                             s.vision.request, s.vision.save, s.unsaved_bubbles(701), dom_hits.load(), rerender_hits.load());
+                check_impl(false, "expected UI state before timeout", static_cast<int>(site.line()));
+            }
         };
-        CHECK(clean_hits == 0); // Split needs only raw and composite.
+        CHECK(clean_hits == 0); // Final needs only the composite.
+        CHECK(live_app.state().view_mode == StageViewMode::Final);
         live_app.state().left_tab = LeftDockTab::Pages;
         hold_reads = true;
         live_app.set_view_mode(StageViewMode::CleanZ0);
@@ -3304,7 +3445,56 @@ void test_studio_app_catalog_sync_behavior() {
         st.right_tab = RightDockTab::Bubble;
         const int writes_before = rerender_hits.load();
         page(701);
-        node(0); type("first draft"); node(1); type("second draft"); node(0);
+        // A burst of changes schedules one render. Keep its reply in flight while
+        // the next gesture changes both tracking and size, then release it late.
+        node(0);
+        auto& form = st.node_draft;
+        const auto saved_texture = live_app.canvas().reader_texture(false).texture;
+        const auto old_revision = st.active_dom->revision;
+        const auto old_text = st.active_dom->nodes[0].target_text;
+        st.active_dom->width = 3; st.active_dom->height = 2; // match the fixture PNG
+        hold_preview = true;
+        type("first draft");
+        for (int k = 1; k <= 12; ++k) {
+            form.size_override_px = float(20 + k);
+            form.dirty = true;
+            step_live();
+        }
+        CHECK(form.dirty && st.active_dom->nodes[0].style.size_override_px == 0);
+        until([&]{ return preview_hits == 1; });
+        CHECK(last_size == 32);
+        form.size_override_px = 51;
+        form.tracking_em = .15f;
+        form.leading_em = 1.6f;
+        step_live();
+        hold_preview = false;
+        until([&]{ return preview_hits == 2 && live_app.canvas().has_preview(); });
+        CHECK(last_size == 51 && latest_spacing && form.dirty);
+        CHECK(etch::automation_assert_node(ctx, {.label_contains = etch::str_lit("缩至 13 px")}));
+        CHECK(st.active_dom->revision == old_revision && st.active_dom->nodes[0].target_text == old_text);
+        CHECK(live_app.canvas().reader_texture(false).texture == saved_texture && rerender_hits == writes_before);
+        click_element(etch::id("preview_compare")); step_live();
+        CHECK(etch::automation_assert_node(ctx, {.label_contains = etch::str_lit("看草稿")}));
+        click_element(etch::id("preview_compare"));
+        fail_preview = true;
+        form.size_override_px = 42;
+        step_live();
+        until([&]{ return preview_hits == 3 && etch::element_bounds(etch::id("preview_retry")).w > 0; });
+        CHECK(!live_app.canvas().has_preview() && form.dirty && form.size_override_px == 42);
+        click_element(etch::id("preview_retry"));
+        until([&]{ return preview_hits == 4 && live_app.canvas().has_preview(); });
+        CHECK(last_size == 42 && rerender_hits == writes_before);
+        click_element(etch::id("preview_restore_style")); step_live();
+        CHECK(form.size_override_px == 0 && form.tracking_em == -1 && form.leading_em == 0);
+        CHECK(std::string(form.target_text.data()) == "first draft" && st.unsaved_bubbles(701) == 1);
+        hold_preview = true;
+        until([&]{ return preview_hits == 5; });
+        page(702);
+        hold_preview = false;
+        step_live();
+        CHECK(!live_app.canvas().has_preview() && rerender_hits == writes_before);
+        page(701);
+        node(1); type("second draft"); node(0);
         CHECK(std::string(st.node_draft.target_text.data()) == "first draft");
         page(702); page(701); node(1);
         CHECK(std::string(st.node_draft.target_text.data()) == "second draft");
@@ -3355,6 +3545,136 @@ void test_studio_app_catalog_sync_behavior() {
         page(702); page(701);
         CHECK(st.active_dom->nodes[0].target_text == "peer edit" && st.active_dom->nodes[1].target_text == "queued two");
 
+        // A version conflict must retain the OCR source and segment boundaries for manual retry.
+        node(1);
+        const int old_reads = dom_hits.load();
+        const int old_writes = rerender_hits.load();
+        peer_edit = true;
+        click_element(etch::id("prismt_btn_vision_ocr"));
+        until([&] { return dom_hits > old_reads && !st.busy_translate_box() && !st.writing_page() &&
+                           st.active_dom->nodes[1].target_text == "queued two"; });
+        CHECK(st.unsaved_bubbles(701) == 1);
+        CHECK(st.node_draft.baseline.source_text == "Recognized");
+        CHECK(std::string(st.node_draft.target_text.data()) == "Vision result");
+        commit();
+        until([&] { return !st.writing_page() && !st.unsaved_bubbles(701); });
+        page(702); page(701); node(1);
+        CHECK(rerender_hits == old_writes + 2);
+        CHECK(st.active_dom->nodes[0].target_text == "peer edit");
+        CHECK(st.active_dom->nodes[1].source_text == "Recognized");
+        CHECK(st.active_dom->nodes[1].target_text == "Vision result");
+        CHECK(st.active_dom->nodes[1].target_segments.size() == 2);
+        CHECK(!st.active_dom->raw_dom.at("nodes").at(1).get_bool("recognition_pending", true));
+        no_text = true;
+        click_element(etch::id("prismt_btn_vision_ocr"));
+        until([&] { return !st.busy_translate_box(); });
+        CHECK(st.active_dom->nodes[1].target_text == "Vision result" && rerender_hits == old_writes + 2);
+        no_text = false;
+        type("manual correction");
+        click_element(etch::id("prismt_btn_vision_ocr"));
+        until([&] { return !st.busy_translate_box(); });
+        CHECK(std::string(st.node_draft.target_text.data()) == "manual correction");
+        CHECK(st.unsaved_bubbles(701) == 1 && rerender_hits == old_writes + 2);
+
+        // A partial page opens on a translation. Fill only empty boxes, one acknowledged revision at a time.
+        commit();
+        until([&] { return !st.writing_page() && !st.unsaved_bubbles(701); });
+        auto add_box = [&](int x, bool keep = false) {
+            TextNodeView blank;
+            blank.bbox = {x, 5, 24, 75};
+            blank.reading_order = static_cast<int>(st.active_dom->nodes.size() + 1);
+            blank.recognition_pending = true;
+            blank.keep_original = keep;
+            st.active_dom->add_manual_node(blank);
+        };
+        add_box(210); add_box(310, true); add_box(410);
+        const auto before_fill = rerender_hits.load();
+        const auto before_ocr = ocr_hits.load();
+        live_app.set_view_mode(StageViewMode::Raw);
+        fail_ocr_at = before_ocr + 2;
+        fail_composite = true;
+        click_element(etch::id("vision_fill"));
+        until([&] { return !st.busy_translate_box() && !st.writing_page() && !st.page_image_request; });
+        CHECK(st.view_mode == StageViewMode::Final && live_app.canvas().has_layer(PageImageLayer::Composite));
+        CHECK(!fail_composite && st.page_image_error.empty());
+        CHECK(st.selected_node_idx == 4 && rerender_hits == before_fill + 1 && ocr_hits == before_ocr + 2);
+        CHECK(st.active_dom->nodes.size() == 5);
+        if (st.active_dom->nodes.size() == 5) {
+            CHECK(st.active_dom->nodes[0].target_text == "peer edit");
+            CHECK(st.active_dom->nodes[1].target_text == "manual correction");
+            CHECK(st.active_dom->nodes[2].target_text == "Vision result");
+            CHECK(st.active_dom->nodes[3].keep_original && st.active_dom->nodes[3].target_text.empty());
+            CHECK(st.active_dom->nodes[4].target_text.empty());
+            click_element(etch::id("vision_fill"));
+            until([&] { return !st.busy_translate_box() && !st.writing_page(); });
+            CHECK(rerender_hits == before_fill + 2 && ocr_hits == before_ocr + 3);
+            CHECK(st.active_dom->nodes[4].target_text == "Vision result");
+        }
+        // Cancel after the current box and keep a later edit while its save is in flight.
+        add_box(510); add_box(610);
+        const auto held_at = held_reads.load();
+        hold_reads = true;
+        click_element(etch::id("vision_fill"));
+        until([&] { return held_reads > held_at; });
+        click_element(etch::id("vision_stop"));
+        type("typed during OCR save");
+        hold_reads = false;
+        until([&] { return !st.busy_translate_box() && !st.writing_page(); });
+        CHECK(std::string(st.node_draft.target_text.data()) == "typed during OCR save");
+        CHECK(st.unsaved_bubbles(701) == 1 && ocr_hits == before_ocr + 4);
+        commit();
+        until([&] { return !st.writing_page() && !st.unsaved_bubbles(701); });
+        add_box(710);
+        node(7);
+        reject_edit = true;
+        const auto before_load = dom_hits.load();
+        click_element(etch::id("prismt_btn_vision_ocr"));
+        until([&] { return dom_hits > before_load && !st.writing_page() && !st.busy_translate_box() &&
+                           st.active_dom->nodes.back().target_text.empty(); });
+        CHECK(st.selected_node_idx == 7 && st.unsaved_bubbles(701) == 1);
+        CHECK(std::string(st.node_draft.target_text.data()) == "Vision result");
+        reject_edit = false;
+        commit();
+        until([&] { return !st.writing_page() && !st.unsaved_bubbles(701); });
+        page(702); page(701);
+        CHECK(st.active_dom->nodes.size() == 8 && st.active_dom->nodes.back().target_text == "Vision result");
+
+        // A malformed success receipt must leave the draft available for explicit retry.
+        node(6);
+        const int before_receipt = dom_hits.load();
+        omit_translation = true;
+        click_element(etch::id("vision_fill"));
+        until([&] { return dom_hits > before_receipt && !st.busy_translate_box() && !st.writing_page() &&
+                           st.active_dom->nodes[6].target_text.empty(); });
+        CHECK(st.unsaved_bubbles(701) == 1 && st.selected_node_idx == 6);
+        CHECK(std::string(st.node_draft.target_text.data()) == "Vision result");
+        commit();
+        until([&] { return !st.writing_page() && !st.unsaved_bubbles(701); });
+        CHECK(st.active_dom->nodes[6].target_text == "Vision result");
+
+        // A stalled vision provider must not block navigation or write into a later selection.
+        const int before_slow = ocr_hits.load();
+        const int writes_before_switch = rerender_hits.load();
+        hold_vision = true;
+        click_element(etch::id("prismt_btn_vision_ocr"));
+        until([&] { return ocr_hits > before_slow; });
+        page(702);
+        CHECK(!st.busy_translate_box());
+        hold_vision = false;
+        page(701);
+        CHECK(rerender_hits == writes_before_switch);
+        click_element(etch::id("workspace_read"));
+        click_element(etch::id("shelf_read"));
+        until([&] { return live_app.reader().active; });
+        click_element(etch::id("reader_next"));
+        CHECK(live_app.reader().index == 1);
+        click_element(etch::id("reader_edit_current"));
+        until([&] { return st.page == StudioPage::Translate && st.active_dom && st.active_dom->summary.id == 702; });
+        CHECK(st.view_mode == StageViewMode::Final && !live_app.reader().active);
+        click_element(etch::id("workspace_read"));
+        click_element(etch::id_index(etch::id("shelf_edit"), 22));
+        until([&] { return st.page == StudioPage::Translate && st.active_dom && st.active_dom->summary.id == 701; });
+
         live_app.shutdown();
         stop_srv.store(true, std::memory_order_release);
         srv.join();
@@ -3362,6 +3682,60 @@ void test_studio_app_catalog_sync_behavior() {
     }
 #endif
 
+    etch::destroy_context(ctx);
+    etch::set_current_context(nullptr);
+}
+
+void test_shelf_layout_and_progress() {
+    using namespace prismt;
+    auto* ctx = etch::create_context({.headless = true, .respect_reduced_motion = true});
+    CHECK(ctx != nullptr);
+    if (!ctx) return;
+    StudioApp app;
+    LaunchOptions options;
+    options.demo_mode = true;
+    options.initial_page = StudioPage::Read;
+    app.init(ctx, nullptr, options);
+    auto& state = app.state();
+    state.reading.bookmarks[1] = 9;
+    for (int i = 4; i <= 160; ++i) {
+        auto copy = state.works[size_t(i) % 3];
+        copy.id = i;
+        if (i == 4) copy.title = std::string(220, 'W');
+        state.works.push_back(std::move(copy));
+    }
+    auto step = [&](etch::Vec2 ptr = {NAN, NAN}, bool down = false) {
+        etch::begin_frame(ctx, {.viewport_w = 1024, .viewport_h = 640, .dt_seconds = 1.f / 60,
+                                .pointer_pos = ptr, .pointer_down = down});
+        app.tick_and_render(1.f / 60, {1024, 640});
+        etch::end_frame(ctx);
+    };
+    auto click = [&](uint32_t id) {
+        const auto b = etch::element_bounds(id);
+        CHECK(b.w > 0 && b.h > 0);
+        const etch::Vec2 point{b.x + b.w / 2, b.y + b.h / 2};
+        step(point); step(point, true); step(point); step();
+    };
+    const auto book = [](int i) { return etch::id_index(etch::id("shelf_work"), uint32_t(i)); };
+    for (int i = 0; i < 5; ++i) step();
+    auto first = etch::element_bounds(book(1));
+    auto fourth = etch::element_bounds(book(4));
+    auto fifth = etch::element_bounds(book(5));
+    CHECK(first.w >= 200 && first.h > 280 && first.y + first.h < 640);
+    CHECK(fourth.x + fourth.w <= 1024 && fourth.y == first.y);
+    CHECK(fifth.y > first.y + first.h && etch::element_bounds(book(160)).w == 0);
+    CHECK(etch::render_headless_png(ctx, 1024, 640, build_artifact_path("shelf-check.png").c_str(), app.palette().canvas));
+    click(etch::id("shelf_layout"));
+    CHECK(state.reading.compact_list && etch::element_bounds(book(1)).h < first.h);
+    click(etch::id("shelf_layout"));
+    CHECK(!state.reading.compact_list && state.reading.bookmarks.at(1) == 9);
+    etch::begin_frame(ctx, {.viewport_w = 1024, .viewport_h = 640, .dt_seconds = 1.f / 60});
+    etch::set_virtual_list_scroll_offset(etch::id("reading_books"), 3500);
+    app.tick_and_render(1.f / 60, {1024, 640});
+    etch::end_frame(ctx);
+    step(); step();
+    CHECK(etch::element_bounds(book(1)).w == 0);
+    app.shutdown();
     etch::destroy_context(ctx);
     etch::set_current_context(nullptr);
 }
@@ -3418,6 +3792,34 @@ void test_settings_modal_tabs_and_controls() {
     CHECK(etch::element_bounds(etch::id("prismt_set_llm_url")).w > 100.0f);
     CHECK(etch::element_bounds(etch::id("prismt_set_preserve_art")).h > 10.0f);
 
+    auto& settings = app.state().settings_draft;
+    CHECK(etch::element_bounds(etch::id("models_fetch")).w > 60);
+    auto send_ids = [&](uint32_t request) {
+        DaemonEvent event;
+        event.ok = true;
+        event.request_id = request;
+        event.payload.emplace<ModelsListedPayload>().ids = {"provider/text", "provider/Vision"};
+        app.bridge().post_event(std::move(event));
+        step();
+    };
+    settings.catalog.request = 50;
+    settings.connection_changed();
+    send_ids(50);
+    CHECK(!settings.catalog.loaded);
+    settings.catalog.request = 51;
+    send_ids(51);
+    CHECK(settings.catalog.open && settings.catalog.ids.size() == 2);
+    step();
+    copy_str_to_buf("vision", settings.catalog.query, sizeof(settings.catalog.query));
+    settings.catalog.indexed = false;
+    step();
+    CHECK(settings.catalog.matches.size() == 1);
+    click_id(etch::id_index(etch::id("model_option"), 1));
+    CHECK(!settings.catalog.open && std::string_view(settings.llm_model) == "provider/Vision");
+    settings.preset_idx = 0;
+    CHECK(settings.build_payload().get_string("preset_model") == "gpt-4.1-mini");
+    CHECK(settings.build_payload().get_string("llm_model") == "provider/Vision");
+
     // Tab 1: Performance & Concurrency
     click_id(etch::id("prismt_set_nav_perf"));
     CHECK(app.state().settings_draft.active_tab == SettingsTab::Performance);
@@ -3461,7 +3863,7 @@ struct JsonLoopback {
     std::vector<std::string> requests;
     std::thread worker;
 
-    explicit JsonLoopback(std::vector<std::string> responses, bool raw_http = false) {
+    explicit JsonLoopback(std::vector<std::string> responses, bool raw_http = false, bool barrier = false) {
         WSADATA wsa = {};
         CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
         SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -3481,22 +3883,27 @@ struct JsonLoopback {
         CHECK(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
         port = ntohs(bound.sin_port);
 
-        worker = std::thread([this, listen_sock, raw_http, responses = std::move(responses)]() {
+        worker = std::thread([this, listen_sock, raw_http, barrier, responses = std::move(responses)]() {
+            SOCKET held = INVALID_SOCKET;
+            std::string held_resp;
             for (const auto& body : responses) {
                 fd_set readable;
                 FD_ZERO(&readable);
                 FD_SET(listen_sock, &readable);
                 timeval timeout{5, 0};
-                if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) break;
+                if (select(0, &readable, nullptr, nullptr, &timeout) <= 0)
+                    break;
                 SOCKET client = accept(listen_sock, nullptr, nullptr);
-                if (client == INVALID_SOCKET) break;
+                if (client == INVALID_SOCKET)
+                    break;
                 std::string req;
                 char buf[4096];
                 size_t content_len = 0u;
                 size_t hdr_end = std::string::npos;
                 for (;;) {
                     const int n = recv(client, buf, sizeof(buf), 0);
-                    if (n <= 0) break;
+                    if (n <= 0)
+                        break;
                     req.append(buf, static_cast<size_t>(n));
                     if (hdr_end == std::string::npos) {
                         hdr_end = req.find("\r\n\r\n");
@@ -3516,13 +3923,23 @@ struct JsonLoopback {
                 const std::string resp = raw_http ? body :
                     "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\nContent-Length: " +
                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                if (barrier && requests.size() == 1) {
+                    held = client;
+                    held_resp = resp;
+                    continue;
+                }
                 size_t sent = 0;
                 while (sent < resp.size()) {
-                    const int n = send(client, resp.data()+sent, static_cast<int>(resp.size()-sent), 0);
-                    if (n <= 0) break;
+                    const int n = send(client, resp.data() + sent, static_cast<int>(resp.size() - sent), 0);
+                    if (n <= 0)
+                        break;
                     sent += static_cast<size_t>(n);
                 }
                 closesocket(client);
+            }
+            if (held != INVALID_SOCKET) {
+                send(held, held_resp.data(), int(held_resp.size()), 0);
+                closesocket(held);
             }
             closesocket(listen_sock);
         });
@@ -3531,6 +3948,53 @@ struct JsonLoopback {
     void finish() { if (worker.joinable()) worker.join(); }
     ~JsonLoopback() { finish(); WSACleanup(); }
 };
+
+void test_model_discovery_bridge() {
+    using namespace prismt;
+    JsonLoopback server({R"({"models":["vision/a","text/b"]})", R"({"other":[]})"});
+    DaemonBridge bridge(server.url(), "test-token");
+    bridge.start(nullptr, false);
+    JsonValue draft = JsonValue::object();
+    draft.set("llm_base_url", "https://example.invalid/v1");
+    const auto first = bridge.list_models(draft);
+    bridge.list_models(draft);
+    server.finish();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (bridge.pending_events() < 2 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    auto events = bridge.poll_events();
+    bridge.stop();
+    CHECK(server.requests.size() == 2 && server.requests.front().starts_with("POST /api/v1/settings/models "));
+    CHECK(events.size() == 2);
+    if (events.size() == 2) {
+        CHECK(events[0].ok && events[0].request_id == first && !events[1].ok);
+        auto* models = std::get_if<ModelsListedPayload>(&events[0].payload);
+        CHECK(models && models->ids.size() == 2 && models->ids.front() == "vision/a");
+    }
+}
+
+void test_endpoint_switch_discards_old_work() {
+    using namespace prismt;
+    JsonLoopback next({R"({"version":3,"jobs":[],"active":null})"});
+    DaemonBridge bridge("http://127.0.0.1:1", "original");
+    bridge.delete_work(23);
+    bridge.set_endpoint(next.url(), "new-token");
+    bridge.start(nullptr, false);
+    bridge.fetch_jobs();
+    next.finish();
+    bridge.stop();
+    CHECK(next.requests.size() == 1);
+    if (!next.requests.empty()) {
+        CHECK(next.requests.front().starts_with("GET /api/v1/jobs "));
+        CHECK(next.requests.front().find("original") == std::string::npos);
+    }
+    DaemonBridge replies;
+    replies.post_event(DaemonEvent{});
+    replies.set_endpoint(next.url(), "new-token");
+    const auto id = replies.post_event(DaemonEvent{});
+    const auto events = replies.poll_events();
+    CHECK(events.size() == 1 && events.front().request_id == id);
+}
 
 void test_export_files_and_partial_work() {
     using namespace prismt;
@@ -3684,32 +4148,35 @@ void test_source_catalog_to_analysis_job() {
     StudioApp app;
     app.init(ctx, nullptr, opts);
     JsonLoopback fixture({
-        R"({"kind":"comics","source_kind":"mangadex","title":"Search","comics":[{"id":"book-id","title":"Atlas","source_kind":"mangadex"}]})",
-        R"({"kind":"chapters","source_kind":"mangadex","title":"Atlas","chapters":[],"next_offset":96})",
-        R"({"kind":"chapters","source_kind":"mangadex","title":"Atlas","chapters":[]})",
+        R"({"kind":"comics","source_kind":"plugin","title":"Search","comics":[{"id":"book-id","title":"Atlas","source_kind":"plugin"}]})",
+        R"({"kind":"chapters","source_kind":"plugin","title":"Atlas","chapters":[],"next_offset":96})",
+        R"({"kind":"chapters","source_kind":"plugin","title":"Atlas","chapters":[]})",
         R"({"id":41,"name":"Shelf","kind":"direct_urls","base_url":"https://lib.test/catalog","default_profile":"comic_ltr"})",
-        catalog, catalog, preview_png,
+        catalog, catalog, preview_png, preview_png, preview_png,
         R"({"job":{"id":"source-import","status":"queued","work_title":"Ink studies","chapter_title":"Issue two"}})"
     });
     app.bridge().set_endpoint(fixture.url(), "source-test-token");
     app.bridge().start(ctx, false);
     auto& state = app.state();
     state.demo_mode = false;
+    state.headless_mode = true;
     state.daemon_online = true;
     state.health.engine_connected = true;
     state.health.llm_configured = false;
     state.active_job.reset();
-    state.left_tab = LeftDockTab::Sources;
+    state.page = StudioPage::Read;
+    state.reading.tab = ReadingTab::Sources;
+    state.works.clear();
     state.sources.clear();
     auto step = [&](etch::Vec2 ptr = {NAN, NAN}, bool down = false, etch::Vec2 scroll = {}) {
         etch::begin_frame(ctx, {
-            .viewport_w = kW,
-            .viewport_h = kH,
-            .dt_seconds = 1.0f / 60.0f,
-            .pointer_pos = ptr,
-            .pointer_down = down,
-            .scroll_delta = scroll,
-        });
+                                   .viewport_w = kW,
+                                   .viewport_h = kH,
+                                   .dt_seconds = 1.0f / 60.0f,
+                                   .pointer_pos = ptr,
+                                   .pointer_down = down,
+                                   .scroll_delta = scroll,
+                               });
         app.tick_and_render(1.0f / 60.0f, vp);
         etch::end_frame(ctx);
     };
@@ -3734,15 +4201,27 @@ void test_source_catalog_to_analysis_job() {
         CHECK(sd.probe_request == 0);
     };
     click_id(etch::id("prismt_src_search"));
+    copy_str_to_buf("Local", sd.query, sizeof(sd.query));
+    click_id(etch::id("reading_search_go"));
+    CHECK(state.reading.query == "Local" && state.reading.groups.empty());
+    state.sources = {{.id = 7, .name = "Library", .kind = "plugin"}};
     copy_str_to_buf("Atlas", sd.query, sizeof(sd.query));
-    click_id(etch::id("prismt_src_open"));
-    wait_for_probe();
+    click_id(etch::id("reading_search_go"));
+    const auto search_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!state.reading.groups.empty() && state.reading.groups[0].request &&
+           std::chrono::steady_clock::now() < search_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(state.reading.groups.size() == 1 && state.reading.groups[0].size() == 1);
+    click_id(etch::id("saved_7", etch::id("group_action")));
     click_id(etch::id_index(etch::id("prismt_src_comic"), 0));
     wait_for_probe();
     click_id(etch::id("prismt_src_next"));
     wait_for_probe();
     CHECK(sd.path.size() == 3);
     for (int page = 0; page < 3; ++page) click_id(etch::id("prismt_src_back"));
+    state.sources.clear();
     click_id(etch::id("prismt_src_links"));
     copy_str_to_buf("https://lib.test/catalog", sd.link, sizeof(sd.link));
     click_id(etch::id("prismt_src_bookmark"));
@@ -3764,6 +4243,7 @@ void test_source_catalog_to_analysis_job() {
     click_id(etch::id_index(etch::id("prismt_src_saved"), 41));
     wait_for_probe();
     CHECK(sd.path.size()==1 && sd.path.back().result.comics.size()==1);
+    CHECK(etch::element_bounds(etch::id("reading_hub")).w>1000);
     click_id(etch::id_index(etch::id("prismt_src_comic"),0));
     CHECK(sd.path.size()==2 && sd.path.back().result.chapters.size()==1);
     click_id(etch::id_index(etch::id("prismt_src_entry"),0));
@@ -3783,13 +4263,49 @@ void test_source_catalog_to_analysis_job() {
         step();
     }
     CHECK(thumb.width_px == 3 && thumb.height_px == 2 && thumb.texture);
+    click_id(etch::id("reader_online"));
+    CHECK(app.reader().active && app.reader().online && app.reader().count() == 2);
+    const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto loaded = [&]() {
+        for (const auto& [_, frame] : app.reader().frames)
+            if (frame.tiles.empty())
+                return false;
+        return app.reader().frames.size() == 2;
+    };
+    while (!loaded() && std::chrono::steady_clock::now() < read_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(loaded());
+    click_id(etch::id("reader_fit"));
+    CHECK(app.reader().fit_width);
+    click_id(etch::id("reader_double"));
+    CHECK(app.reader().mode == ReaderMode::Spread);
+    click_id(etch::id("reader_strip"));
+    CHECK(app.reader().mode == ReaderMode::Strip);
+    click_id(etch::id("reader_next"));
+    CHECK(app.reader().index == 1);
+    click_id(etch::id("reader_exit"));
+    CHECK(!app.reader().active && app.reader().frames.empty() && sd.path.size()==3);
+    click_id(etch::id("read_import_options"));
     click_id(etch::id("prismt_src_analyze"));
     fixture.finish();
-    CHECK(fixture.requests.size() == 8);
-    if (fixture.requests.size() == 8) {
+    // The socket can close before the worker posts its job-started event.
+    const auto job_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (sd.job_request && std::chrono::steady_clock::now() < job_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(!sd.job_request && state.active_job && state.page == StudioPage::Translate);
+    click_id(etch::id("workspace_read"));
+    CHECK(state.page == StudioPage::Read);
+    CHECK(fixture.requests.size() == 10);
+    if (fixture.requests.size() == 10) {
+        CHECK(fixture.requests[0].find(R"("source_id":7)") != std::string::npos);
+        CHECK(fixture.requests[0].find(R"("action":"search")") != std::string::npos);
         const auto& lookup = fixture.requests[1];
-        CHECK(lookup.find(R"("kind":"mangadex_chapters")") != std::string::npos);
-        CHECK(lookup.find(R"("manga_id":"book-id")") != std::string::npos);
+        CHECK(lookup.find(R"("action":"chapters")") != std::string::npos);
+        CHECK(lookup.find(R"("id":"book-id")") != std::string::npos);
         CHECK(lookup.find(R"("query")") == std::string::npos);
         CHECK(fixture.requests[2].find(R"("offset":96)") != std::string::npos);
         CHECK(fixture.requests[3].starts_with("POST /api/v1/sources "));
@@ -3801,7 +4317,8 @@ void test_source_catalog_to_analysis_job() {
         const auto preview_body = parse_json(preview.substr(preview.find("\r\n\r\n")+4));
         CHECK(preview_body.value.get_int64("source_id") == 41);
         CHECK(preview_body.value.at("page").get_string("url") == "https://lib.test/9");
-        const auto& job = fixture.requests[7];
+        for (int n:{7,8}) CHECK(fixture.requests[n].starts_with("POST /api/v1/sources/read "));
+        const auto& job = fixture.requests[9];
         CHECK(probe.starts_with("POST /api/v1/sources/probe "));
         CHECK(job.starts_with("POST /api/v1/jobs/source-translate "));
         CHECK(probe.find(R"("source_id":41)")!=std::string::npos);
@@ -3823,6 +4340,248 @@ void test_source_catalog_to_analysis_job() {
     app.bridge().post_event(std::move(stale));
     step();
     CHECK(!sd.path.empty() && sd.path.back().label=="Issue two");
+    // A JS source can provide a large chapter list directly. Only visible rows
+    // should have layout boxes; navigation must keep the source and chapter IDs.
+    SourceView plugin;
+    plugin.source_id = 77;
+    plugin.label = "Plugin";
+    plugin.request = JsonValue::object({{"source_id", 77}});
+    plugin.result.kind = SourceBrowseKind::Chapters;
+    plugin.result.source_kind = "plugin";
+    for (int n = 0; n < 5000; ++n)
+        plugin.result.chapters.push_back(
+            {.id = std::to_string(n), .title = "Chapter " + std::to_string(n), .source_kind = "plugin"});
+    sd.path.clear();
+    sd.path.push_back(std::move(plugin));
+    state.active_job.reset();
+    state.page = StudioPage::Read;
+    state.reading.tab=ReadingTab::Sources;
+    step();
+    step();
+    CHECK(etch::element_bounds(etch::id_index(etch::id("prismt_src_entry"), 4999)).w == 0);
+    // A 4 x 8200 lossless grayscale PNG exercises the boundary between GPU tiles.
+    const std::string strip_png(
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x04\x00\x00\x20\x08\x08\x00"
+        "\x00\x00\x00\x34\xe5\x38\x45\x00\x00\x00\x3e\x49\x44\x41\x54\x78\x9c\xed\xc1\x01\x01\x00\x00\x00\x82\x20"
+        "\xff\xaf\x6e\x48\x40\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x8f\x01\xa0\x28\x00\x01\x89"
+        "\xf9\x37\x47\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82",
+        119);
+    JsonLoopback chapter_api(
+        {R"({"kind":"pages","source_kind":"plugin","pages":[{"url":"https://lib.test/first.png"}]})", strip_png});
+    app.bridge().set_endpoint(chapter_api.url(), "source-test-token");
+    click_id(etch::id_index(etch::id("prismt_src_entry"), 0));
+    wait_for_probe();
+    click_id(etch::id("reader_online"));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (app.reader().active && std::chrono::steady_clock::now() < until &&
+           (app.reader().frames.empty() || app.reader().frames.begin()->second.request)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(app.reader().mode == ReaderMode::Strip && !app.reader().frames.empty() &&
+          app.reader().frames.begin()->second.tiles.size() == 3);
+    step({700, 400}, false, {0, -1});
+    step();
+    CHECK(app.reader().offset > 0);
+    click_id(etch::id("reader_exit"));
+    chapter_api.finish();
+    CHECK(chapter_api.requests.size() == 2);
+    if (!chapter_api.requests.empty()) {
+        const auto& req = chapter_api.requests[0];
+        const auto body = parse_json(req.substr(req.find("\r\n\r\n") + 4)).value;
+        CHECK(body.get_int("source_id") == 77 && body.get_string("action") == "pages" &&
+              body.get_string("id") == "0");
+    }
+    CHECK(sd.path.size() == 2 && sd.path.back().chapter_index == 0 && sd.path.back().result.pages.size() == 1);
+    // Preview the exact bytes that will be installed. Installation requires a
+    // second, explicit click, and does not reopen the original file.
+    sd.path.clear();
+    sd.show_bookmark = false;
+    sd.link[0] = 0;
+    state.active_job.reset();
+    JsonLoopback extensions({R"({"name":"Tiny","origins":["https://lib.test","https://images.test"]})",
+                             R"({"id":99,"name":"Tiny","kind":"plugin","base_url":"https://lib.test/"})",
+                             R"({"id":"ABCDE","digest":"example","count":1})", preview_png, "{}"});
+    app.bridge().set_endpoint(extensions.url(), "source-test-token");
+    const auto temp =
+        std::filesystem::temp_directory_path() / ("prism-source-" + std::to_string(extensions.port) + ".js");
+    const auto path_utf8 = temp.u8string();
+    const std::string path(path_utf8.begin(), path_utf8.end());
+    std::ofstream(temp) << "// @name Tiny\n// @origin https://lib.test\n// @origin https://images.test\nconst "
+                           "source={home(){},pages(){}};";
+    sd.save_request = app.bridge().inspect_plugin(path);
+    const auto wait_for_update = [&]() {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (sd.save_request && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            step();
+        }
+        CHECK(!sd.save_request);
+    };
+    wait_for_update();
+    CHECK(sd.plugin_origins.size() == 2 && !sd.pending_script.empty());
+    std::ofstream(temp) << "changed";
+    click_id(etch::id("src_js_accept"));
+    wait_for_update();
+    CHECK(sd.pending_script.empty() && !state.sources.empty() && state.sources.front().id == 99);
+    app.open_modal(ActiveModal::ImportTranslate);
+    const auto image_path = temp.parent_path() / (temp.stem().string() + ".png");
+    std::ofstream(image_path, std::ios::binary).write(preview_png.data(), preview_png.size());
+    const auto image_utf8 = image_path.u8string();
+    state.import_draft.files = {"translation-only.png"};
+    state.file_draft().files = {std::string(image_utf8.begin(), image_utf8.end())};
+    step();
+    step();
+    click_id(etch::id("imp_read"));
+    const auto book_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < book_deadline &&
+           (app.reader().frames.empty() || app.reader().frames.begin()->second.request)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(app.reader().book == "ABCDE" && app.reader().count() == 1 && !app.reader().frames.empty() &&
+          !app.reader().frames.begin()->second.tiles.empty());
+    click_id(etch::id("reader_exit"));
+    CHECK(state.import_draft.files.size() == 1 && state.import_draft.files[0] == "translation-only.png");
+    extensions.finish();
+    std::filesystem::remove(temp);
+    std::filesystem::remove(image_path);
+    CHECK(extensions.requests.size() == 5);
+    if (extensions.requests.size() == 5) {
+        CHECK(extensions.requests[0].starts_with("POST /api/v1/sources/plugins?inspect=1 "));
+        CHECK(extensions.requests[1].starts_with("POST /api/v1/sources/plugins "));
+        CHECK(extensions.requests[1].find("const source") != std::string::npos);
+        CHECK(extensions.requests[2].starts_with("POST /api/v1/reader/books "));
+        CHECK(extensions.requests[3].starts_with("GET /api/v1/reader/books/ABCDE/0 "));
+        CHECK(extensions.requests[4].starts_with("DELETE /api/v1/reader/books/ABCDE "));
+    }
+    // The mock withholds the first response until the second request arrives.
+    // A serial implementation cannot complete both within this test's deadline.
+    sd.path.clear();
+    state.sources.clear();
+    state.works.clear();
+    state.reading.disabled_sources.clear();
+    state.sources = {{.id = 101, .name = "First", .kind = "plugin"}, {.id = 102, .name = "Second", .kind = "opds"}};
+    JsonLoopback parallel({R"({"kind":"comics","comics":[{"id":"a","title":"Newest","source_kind":"plugin"}]})",
+                           R"({"error":"offline"})"},
+                          false, true);
+    app.bridge().set_endpoint(parallel.url(), "source-test-token");
+    copy_str_to_buf("Parallel", sd.query, sizeof(sd.query));
+    const auto original_page = state.selected_page_id;
+    click_id(etch::id("reading_search_go"));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto& groups = state.reading.groups;
+    while (groups.size() == 2 && (groups[0].request || groups[1].request) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(groups.size() == 2 && !groups[0].request && !groups[1].request);
+    if (groups.size() == 2) {
+        CHECK(groups[0].size() + groups[1].size() == 1);
+        CHECK(groups[0].error.empty() != groups[1].error.empty());
+    }
+    parallel.finish();
+    CHECK(parallel.requests.size() == 2);
+    if (parallel.requests.size() == 2) {
+        const auto combined = parallel.requests[0] + parallel.requests[1];
+        CHECK(combined.find(R"("source_id":101)") != std::string::npos);
+        CHECK(combined.find(R"("source_id":102)") != std::string::npos);
+    }
+    if (groups.size() == 2) {
+        const int failed = groups[0].error.empty() ? 1 : 0;
+        auto& group = groups[failed];
+        JsonLoopback retry(
+            {R"({"kind":"chapters","chapters":[{"title":"Retry hit","pages":[{"url":"https://lib.test/retry.png"}]}]})",
+             preview_png});
+        app.bridge().set_endpoint(retry.url(), "source-test-token");
+        click_id(etch::id(group.key.c_str(), etch::id("provider_filter")));
+        CHECK(state.reading.filter == group.key);
+        click_id(etch::id(group.key.c_str(), etch::id("group_action")));
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (group.request && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            step();
+        }
+        CHECK(group.error.empty() && group.size() == 1 && groups[1 - failed].size() == 1);
+        click_id(etch::id_index(etch::id(group.key.c_str(), etch::id("search_hit")), 0));
+        CHECK(app.reader().active && app.reader().online && app.reader().count() == 1);
+        click_id(etch::id("reader_exit"));
+        retry.finish();
+        CHECK(retry.requests.size() == 2 && retry.requests[0].find("Parallel") != std::string::npos &&
+              retry.requests[1].starts_with("POST /api/v1/sources/read "));
+        click_id(etch::id("prismt_src_back"));
+        click_id(etch::id("prismt_src_back"));
+        CHECK(sd.path.empty() && state.reading.filter == group.key);
+    }
+    click_id(etch::id("workspace_translate"));
+    CHECK(state.page == StudioPage::Translate && state.selected_page_id == original_page);
+    state.selected_node_idx = 0;
+    step();
+    CHECK(state.active_dom.has_value());
+    if (state.active_dom)
+        state.undo_stack.push(*state.active_dom, 0);
+    state.node_draft.target_text = {'D', 'r', 'a', 'f', 't', 0};
+    state.node_draft.dirty = true;
+    click_id(etch::id("workspace_read"));
+    CHECK(state.page == StudioPage::Read && state.reading.query == "Parallel" && groups.size() == 2);
+    DaemonEvent old;
+    old.ok = true;
+    old.request_id = 0xffff;
+    auto& obsolete = old.payload.emplace<SourceProbedPayload>();
+    obsolete.search = true;
+    obsolete.browse_result.title = "Obsolete";
+    app.bridge().post_event(std::move(old));
+    step();
+    for (const auto& group : groups)
+        CHECK(group.view.result.title != "Obsolete");
+    const auto original_work = state.selected_work_id;
+    const auto original_count = state.pages.size();
+    JsonLoopback shelf(
+        {R"({"pages":[{"id":1729,"work_id":42,"filename":"chapter.png","chapter_title":"Other","format_profile":"comic_ltr"}]})",
+         preview_png});
+    app.bridge().set_endpoint(shelf.url(), "source-test-token");
+    state.works.push_back({.id = 42, .title = "Other title", .page_count = 1});
+    click_id(etch::id("read_shelf"));
+    click_id(etch::id_index(etch::id("shelf_work"), 42));
+    const auto until_read = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < until_read &&
+           (!app.reader().active || app.reader().frames.empty() || app.reader().frames.begin()->second.request)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    CHECK(app.reader().active && app.reader().work_id == 42 && app.reader().count() == 1 &&
+          app.reader().pages.front().library_id == 1729);
+    click_id(etch::id("reader_translate"));
+    CHECK(!app.reader().active && state.page == StudioPage::Translate);
+    CHECK(state.selected_page_id == original_page && state.selected_work_id == original_work &&
+          state.pages.size() == original_count);
+    CHECK(state.undo_stack.can_undo() && state.unsaved_bubbles(original_page) == 1 &&
+          std::string(state.node_draft.target_text.data()) == "Draft");
+    shelf.finish();
+    CHECK(shelf.requests.size() == 2 && shelf.requests.front().starts_with("GET /api/v1/pages?work_id=42 "));
+    // Exercise the live settings UI against an isolated provider catalog.
+    JsonLoopback models({R"({"models":["atlas-chat","atlas-vision","reader-ocr","studio/translate"]})"});
+    app.bridge().set_endpoint(models.url(), "model-test-token");
+    state.settings_draft.llm_model[0] = 0;
+    state.active_modal = ActiveModal::Settings;
+    for (int i = 0; i < 12; ++i) step();
+    click_id(etch::id("models_fetch"));
+    const auto models_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (state.settings_draft.catalog.request && std::chrono::steady_clock::now() < models_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        step();
+    }
+    models.finish();
+    CHECK(models.requests.size() == 1 && models.requests.front().starts_with("POST /api/v1/settings/models "));
+    CHECK(state.settings_draft.catalog.open && state.settings_draft.catalog.ids.size() == 4);
+    if (state.settings_draft.catalog.open) {
+        step();
+        CHECK(etch::render_headless_png(ctx, kW, kH, build_artifact_path("model-selection.png").c_str(), app.palette().canvas));
+        click_id(etch::id_index(etch::id("model_option"), 1));
+        CHECK(std::string_view(state.settings_draft.llm_model) == "atlas-vision");
+    }
     app.shutdown();
     etch::destroy_context(ctx);
     etch::set_current_context(nullptr);
@@ -4152,7 +4911,19 @@ void test_keep_original_and_font_weight_controls() {
     CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).get_bool("keep_original", false) == true);
     CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).at("style").get_int("font_weight", -1) == 720);
 
-    // Click Weight Auto reset chip and commit
+    // Bring the size control into view in the inspector (the preview and save actions stay pinned).
+    const auto scroll = etch::id("prismt_bubble_scroll");
+    etch::scroll_into_view(scroll, etch::id("prismt_fweight_auto"), 20.f);
+    step();
+    const auto rail = etch::element_bounds(etch::id("prismt_sl_fsize"));
+    CHECK(rail.w > 80);
+    step({rail.x + rail.w / 4, rail.y + rail.h - 9}, true);
+    const auto grabbed = app.state().node_draft.size_override_px;
+    step({rail.x + rail.w / 2, rail.y + rail.h - 9}, true);
+    CHECK(grabbed > 0 && app.state().node_draft.size_override_px > grabbed);
+    step({rail.x + rail.w / 2, rail.y + rail.h - 9}, false);
+    click_id(etch::id("preview_restore_style"));
+    CHECK(app.state().node_draft.size_override_px == app.state().active_dom->nodes[0].style.size_override_px);
     click_id(etch::id("prismt_fweight_auto"));
     CHECK(app.state().node_draft.font_weight == 0);
     CHECK(app.state().node_draft.dirty == true);
@@ -4162,6 +4933,97 @@ void test_keep_original_and_font_weight_controls() {
     CHECK(app.state().active_dom->nodes[0].style.font_weight == 0);
     CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).at("style").get_int("font_weight", -1) == 0);
 
+    // Free color controls share the draft, and never mutate the saved page before commit.
+    etch::scroll_into_view(scroll, etch::id("ink_alpha"), 44.f);
+    step(); step();
+    const auto original_ink = app.state().active_dom->nodes[0].style.fg_color_rgba;
+    auto& draft_color = app.state().node_draft;
+    const auto pad = etch::element_bounds(etch::id("ink_sv"));
+    CHECK(pad.w > 120 && pad.h > 100);
+    step({pad.x + pad.w * .25f, pad.y + pad.h * .3f}, true);
+    const auto color_a = draft_color.fg_rgba;
+    step({pad.x + pad.w * .75f, pad.y + pad.h * .7f}, true);
+    CHECK(draft_color.fg_rgba != color_a && draft_color.dirty);
+    step({pad.x + pad.w * .75f, pad.y + pad.h * .7f}, false);
+    const auto set_input = [&](uint32_t id, const char* value) {
+        CHECK(etch::perform_a11y_action(id, etch::A11yAction::SetValue, 0, etch::str_cstr(value), ctx));
+        step(); step();
+    };
+    const auto fill = etch::id("fill", draft_color.input_id());
+    set_input(etch::id("ink_hex", fill), "#118CDD80");
+    CHECK(draft_color.fg_rgba == (std::array<int,4>{17,140,221,128}));
+    set_input(etch::id("ink_hex", fill), "#NOTHEX");
+    CHECK(draft_color.fg_rgba == (std::array<int,4>{17,140,221,128}));
+    const auto red = etch::id_index(etch::id("ink_channel", fill), 0);
+    set_input(red, "999");
+    CHECK(draft_color.fg_rgba[0] == 17);
+    set_input(red, "43");
+    CHECK(draft_color.fg_rgba[0] == 43);
+    etch::scroll_into_view(scroll, etch::id("ink_pin"), 30.f);
+    step(); click_id(etch::id("ink_pin"));
+    click_id(etch::id("ink_outline"));
+    const auto favorite = etch::id_index(etch::id("ink_swatch"), 0);
+    etch::scroll_into_view(scroll, favorite, 12.f);
+    step(); click_id(favorite);
+    CHECK(draft_color.outline_rgba == draft_color.fg_rgba);
+    const auto stroke = etch::id("stroke", draft_color.input_id());
+    set_input(etch::id("ink_hex", stroke), "ff996640");
+    CHECK(draft_color.outline_rgba == (std::array<int,4>{255,153,102,64}));
+    CHECK(draft_color.fg_rgba == (std::array<int,4>{43,140,221,128}));
+    CHECK(app.state().active_dom->nodes[0].style.fg_color_rgba == original_ink);
+    step({NAN, NAN}, false, etch::Mod_Primary, SDLK_RETURN);
+    step();
+    const auto& colors = app.state().active_dom->raw_dom.at("nodes").at(0).at("style");
+    CHECK(colors.get_bool("manual_ink") && colors.get_bool("manual_outline"));
+    CHECK(colors.at("fg_color_rgba").at(3).as_int() == 128 && colors.at("outline_color_rgba").at(3).as_int() == 64);
+    etch::set_scroll_offset(scroll, {});
+    step();
+    auto* surface = app.inlay_panels().type_surface();
+    CHECK(surface && !inlay_surface_stats(surface).has_error);
+    const std::string face(64, 'a');
+    app.state().imported_fonts.push_back({face, "Test Face"});
+    step();
+    const auto press_control = [&](etch::A11yRole role, std::string_view label) {
+        for (const auto& item : etch::frame_a11y_nodes(ctx)) {
+            if (item.role != role ||
+                (!label.empty() && std::string_view(item.label.chars, item.label.length) != label))
+                continue;
+            click_id(item.id);
+            return true;
+        }
+        return false;
+    };
+    CHECK(press_control(etch::A11yRole::Radio, "横排"));
+    CHECK(press_control(etch::A11yRole::Button, "右侧"));
+    CHECK(press_control(etch::A11yRole::ComboBox, {}));
+    step({NAN, NAN}, false, etch::Mod_None, SDLK_HOME);
+    step();
+    CHECK(press_control(etch::A11yRole::ListItem, "Test Face"));
+    CHECK(app.state().node_draft.font_id == face && app.state().node_draft.text_align == "end");
+    CHECK(press_control(etch::A11yRole::Slider, "字距"));
+    CHECK(app.state().node_draft.tracking_em >= 0);
+    CHECK(press_control(etch::A11yRole::Slider, "行距"));
+    CHECK(app.state().node_draft.leading_em > 0);
+    app.state().node_draft.size_override_px = 36;
+    app.state().node_draft.tracking_em = 0;
+    app.state().node_draft.leading_em = 1.5f;
+    const auto measured = app.state().active_dom->nodes[0].style.source_font_size_px;
+    step({NAN, NAN}, false, etch::Mod_Primary, SDLK_RETURN);
+    step();
+    const auto& styled = app.state().active_dom->nodes[0].style;
+    CHECK(styled.manual_style && styled.size_override_px == 36 && styled.source_font_size_px == measured);
+    CHECK(styled.font_id == face && styled.text_align == "end" && styled.tracking_em == 0 &&
+          styled.leading_em == 1.5);
+    CHECK(app.state().active_dom->raw_dom.at("nodes").at(0).at("style").get_string("font_id") == face);
+    step({NAN, NAN}, false, etch::Mod_None, SDLK_R);
+    step();
+    CHECK(app.reader().active && app.reader().count() > 1);
+    step({NAN, NAN}, false, etch::Mod_None, SDLK_PAGEDOWN);
+    step();
+    CHECK(app.reader().index == 1);
+    step({NAN, NAN}, false, etch::Mod_None, SDLK_ESCAPE);
+    step();
+    CHECK(!app.reader().active && app.state().node_draft.font_id == face);
     app.shutdown();
     etch::destroy_context(ctx);
     etch::set_current_context(nullptr);
@@ -4253,6 +5115,7 @@ int main() {
     test_theme_gpu_shaders_and_inbox();
     test_sakuga_vfx_and_canvas_stage();
     test_studio_inlay_panels();
+    test_reading_progress();
     test_studio_app_end_to_end();
     test_tooltip_wcag_contrast_and_render();
 #ifdef _WIN32
@@ -4263,11 +5126,14 @@ int main() {
     test_studio_state_catalog_sync_units();
 #ifdef _WIN32
     test_daemon_bridge_mark_page_reviewed();
+    test_model_discovery_bridge();
+    test_endpoint_switch_discards_old_work();
     test_export_files_and_partial_work();
     test_daemon_bridge_setup_mirror_and_cancel();
     test_source_catalog_to_analysis_job();
 #endif
     test_studio_app_catalog_sync_behavior();
+    test_shelf_layout_and_progress();
     test_settings_modal_tabs_and_controls();
     test_setup_ux_welcome_and_settings_controls();
     test_keep_original_and_font_weight_controls();

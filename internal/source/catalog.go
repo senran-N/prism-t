@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 
 	"prism-t/internal/archive"
@@ -417,4 +418,23 @@ func parseOPDSAtom(baseURL string, body []byte) (BrowseResult, error) {
 		res.Kind = "chapters"
 	}
 	return res, nil
+}
+
+func pickLocalized(m map[string]string) string {
+	for _, k := range []string{"zh", "zh-hk", "ja", "en", "ja-ro", "ko"} {
+		if v := strings.TrimSpace(m[k]); v != "" {
+			return v
+		}
+	}
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if v := strings.TrimSpace(m[key]); v != "" {
+			return v
+		}
+	}
+	return ""
 }

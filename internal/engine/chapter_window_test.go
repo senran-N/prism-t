@@ -92,7 +92,6 @@ func (b *chapterWindowMockBackend) LocalizeScript(_ context.Context, _ string, i
 		}
 		out[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "颁奖宣布",
 			TargetSegments: []string{txt},
 		}
 	}
@@ -141,8 +140,8 @@ func TestTranslatePagesRunsWindowedChapterPlannerWithNextPageLookahead(t *testin
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/detect_layout":
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
 			var req AnalyzeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
@@ -167,7 +166,7 @@ func TestTranslatePagesRunsWindowedChapterPlannerWithNextPageLookahead(t *testin
 					Nodes: []dom.TextNode{makeNode("node_p1", 0, false)},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
@@ -302,7 +301,6 @@ func (b *singlePageConcurrentBackend) LocalizeScript(_ context.Context, _ string
 	for i, n := range input.Nodes {
 		out[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "解说战况",
 			TargetSegments: []string{"埃德塞尔·福特很强！"},
 		}
 	}
@@ -319,8 +317,8 @@ func TestSinglePageTranslatePagesRunsSinglePassRestoreAndConcurrentStage2Stage3(
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/detect_layout":
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
 			var req AnalyzeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			skipOCRSeen.Store(req.SkipSourceOCR)
@@ -344,7 +342,7 @@ func TestSinglePageTranslatePagesRunsSinglePassRestoreAndConcurrentStage2Stage3(
 					},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()

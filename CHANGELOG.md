@@ -4,6 +4,28 @@ All notable changes to Prism-T are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- A cover-based bookshelf and a reader for local files, CBZ/ZIP archives and online chapters. Reading position, direction, zoom and layout are saved locally. Open the current page in Studio to edit its translation.
+- Multi-source search, catalog browsing and JavaScript source plugins with declared HTTPS origins. The default library has no preconfigured online sources.
+- Live bubble previews, editable line breaks, imported TTF/OTF fonts, alignment, spacing, and reusable styles. Studio shows the fitted font size and lets you compare a draft with the saved page.
+- Independent fill and stroke colors with an HSV picker, HEX and RGBA inputs, an original-page eyedropper and session swatches.
+- Model discovery in Settings, single-box recognition and sequential translation of missing bubbles with a save after each box.
+- Authenticated `POST /api/v1/pages/{id}/preview` for read-only typesetting. The response contains the composite PNG and, when available, fitted font sizes.
+
+### Changed
+
+- The native desktop client now uses Etch and Inlay 0.3.1. Service discovery runs alongside graphics initialization, and runtime checks run in the background.
+- Reading, previewing and saving use separate requests. Obsolete preview results are discarded when the page or draft changes.
+
+### Fixed
+
+- Single-box recognition no longer advances the saved page revision before the edit is committed. Failed saves retain session drafts, and editing a partially translated page preserves unread bubbles.
+- Manual ink and outline choices survive rendering. Fill and stroke alpha are applied independently, including on double outlines.
+- Webtoon seam detection reports operator failures. Page and archive handling include additional checks for ownership, ordering and resource limits.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed

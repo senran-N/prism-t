@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/Release-v0.1.1-5B50F0?style=flat-square" alt="Release v0.1.1" /></a>
+  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-5B50F0?style=flat-square" alt="Release v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-00B4D8?style=flat-square" alt="Platform Windows x64" />
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/Community-LINUX%20DO-1D1A4A?style=flat-square" alt="LINUX DO Community" /></a>
@@ -20,6 +20,8 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
 ---
 
 ## Key Capabilities
+
+- **Read and Translate**: switch workspaces with `Ctrl+1` / `Ctrl+2`. Read from your shelf, search your own sources in parallel, or open images, folders and CBZ/ZIP files with `Ctrl+O`. Choose single pages, spreads or continuous scrolling. Search is local until you add catalogs or JavaScript plugins under Read → Sources. Import TTF/OTF faces in the translation inspector. [Reader and plugin guide (Chinese)](docs/reader-and-sources.md).
 
 - **Scale-Invariant Preflight & Seamless Webtoon Stitching**
   - Estimates image noise $\hat{\sigma}_n$ via 2D Haar wavelet lower-quartile MAD and classifies layout profiles (`manga_rtl`, `webtoon_vertical`, `comic_ltr`) from image statistics.
@@ -45,7 +47,7 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
   - Supports constant-memory streaming directory translation (`--stream --resume --continue-on-error`), parallelized single-page operators, concurrent workers (`PRISM_T_CONCURRENCY`), optional reasoning effort (`PRISM_T_LLM_REASONING_EFFORT`), and visual audit (`PRISM_T_LLM_VISION_AUDIT`).
 
 - **Native GPU Desktop Studio (`Prism-T.exe`) & Multi-Format Export**
-  - Built in C++20 on `Etch 0.1.3`, `Inlay 0.1.3`, and `SDL3` with hidden-until-first-frame presentation (zero startup black flash), asynchronous non-blocking local `prismtd.exe` startup, and Windows Job Object process-tree cleanup on exit.
+  - Built in C++20 on `Etch 0.3.1`, `Inlay 0.3.1`, and `SDL3` with drawable frame submission after the window opens, asynchronous non-blocking local `prismtd.exe` startup, and Windows Job Object process-tree cleanup on exit.
   - Provides bookshelf management, folder and `.cbz` drag-and-drop import with instant preview, Raw / Final / Clean `Z0` / Split / Optical Diff views, Undo/Redo, bubble inspector (**Keep Original**, Font Size, continuous **Weight**, original color preservation, reading-order step), 4-tab Settings with built-in LLM presets, guided in-app runtime/model setup (live progress, cancel cleanup, optional CN mirrors), and About/Update checks.
   - Encodes native Adobe Photoshop `.psd` v1 files in pure Go (PackBits RLE + UTF-16BE `8BIMluni` layer names) ordered as `00_Original_Raw` -> `01_Restored_Clean_Z0` -> `02..N_Node_Z1` -> `99_Foreground_Occluders_Z2`, plus single-page PNG, batch folder PNG, and `.cbz` export.
 
@@ -78,12 +80,12 @@ Prism-T is a local-first localization and typesetting pipeline for Japanese mang
 
 ### Windows Desktop Release (Recommended)
 
-Download the `v0.1.1` packages from [GitHub Releases (`v0.1.1`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.1):
+Download the `v0.2.0` packages from [GitHub Releases (`v0.2.0`)](https://github.com/senran-N/prism-t/releases/tag/v0.2.0):
 
 | Asset | Purpose |
 | --- | --- |
-| `Prism-T-0.1.1-Setup.exe` | Windows 10/11 (x64) installer (Simplified Chinese & English wizard, app-local MSVC CRT, standalone `uv.exe`) |
-| `Prism-T-0.1.1-win64-portable.zip` | Portable x64 archive (extract and launch `Prism-T.exe`) |
+| `Prism-T-0.2.0-Setup.exe` | Windows 10/11 (x64) installer (Simplified Chinese & English wizard, app-local MSVC CRT, standalone `uv.exe`) |
+| `Prism-T-0.2.0-win64-portable.zip` | Portable x64 archive (extract and launch `Prism-T.exe`) |
 | `SHA256SUMS.txt` | SHA-256 verification checksums |
 
 First-run workflow:
@@ -92,14 +94,27 @@ First-run workflow:
 2. Click **Initialize Now** in the Welcome screen or **Settings** to create the isolated Python runtime (NVIDIA CUDA or CPU) and download SHA-256-verified visual model weights. Enable **CN Mirror** when needed for faster PyPI, PyTorch, and Hugging Face downloads.
 3. Select a built-in LLM preset in **Settings -> Model & AI**, enter your API key (plus optional HTTP/SOCKS5 proxy), and drop a manga folder or `.cbz` onto the window.
 
+### Translate a page
+
+Choose **Edit translation** on the shelf or **Edit page** in the reader. Use **Recognize box** for a single selection or **Fill N missing** to process empty boxes in reading order. The latter skips existing translations and boxes marked **Keep Original**. Each box is saved before the next one starts. If a save fails and a draft remains, review it and press **Ctrl+Enter** to save without calling the model again. Save drafts before closing the app.
+
+Recognition sends image context to the configured provider. Enable **Use visual context** and choose a vision-capable model. Press **1** to see the full result or **4** to compare it with the original.
+
+### Preview text and color
+
+Edit the translation or drag a size or spacing slider to see an immediate estimate on the canvas. When you pause, the typesetter replaces it with a preview of the saved result. **Fit to** shows the actual size if the requested size would overflow the bubble. Compare **Saved** and **Draft**, or choose **Reset style** to keep your text and undo the styling. Press **Ctrl+Enter** to save the page. Previewing does not call the translation model or modify the work.
+
+Choose **Fill** or **Stroke**. Drag the hue strip and color field, enter `#RRGGBB` or `#RRGGBBAA`, or type individual RGBA values from 0 to 255. **Pick** samples the original page; press **Esc** to cancel. **Add** saves a swatch for the current session. Right-click a saved swatch to remove it.
+
 ### Desktop Studio Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
+| `R` / `Esc` | Open reader / return to Studio (`H` hides controls, `F11` toggles fullscreen) |
 | `1` / `2` / `3` / `4` / `5` | Stage views: Final / Raw / Clean `Z0` / Split Curtain / Optical Diff (`L_inf`) |
 | `B` / `F` / `Z` / `N` / `0` | Bubble boxes / Reading flow / Optical loupe / Draw manual box / Fit zoom |
 | `[` / `]` | Previous / Next manga page |
-| `Ctrl+Enter` | Commit selected bubble edits and re-render `Z1` |
+| `Ctrl+Enter` | Commit page drafts and re-render `Z1` |
 | `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo page edits |
 | `Ctrl+O` / `Ctrl+,` / `Ctrl+K` | Import manga / Open Settings / Open Command Palette |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+J` | Toggle Left Catalog / Right Inspector / Jobs Drawer |
@@ -109,7 +124,7 @@ First-run workflow:
 
 ## Building from Source
 
-Requirements: **Go 1.24+**, **Python 3.11+** with [`uv`](https://docs.astral.sh/uv/), and a **C++20 toolchain** (CMake 3.24+, Ninja, Windows x64 Native Tools / `vcvars64.bat`, and sibling `Etch 0.1.3` and `Inlay 0.1.3` repositories). Inno Setup 7 is required to compile the Windows installer.
+Requirements: **Go 1.25+**, **Python 3.11+** with [`uv`](https://docs.astral.sh/uv/), and a **C++20 toolchain** (CMake 3.24+, Ninja, Windows x64 Native Tools / `vcvars64.bat`, and sibling `Etch 0.3.1` and `Inlay 0.3.1` repositories). Inno Setup 7 is required to compile the Windows installer.
 
 ```powershell
 # 1. Install Python vision and math operator dependencies
@@ -125,9 +140,9 @@ $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build desktop/build
 
-# 5. Launch Prism-T, or build the 0.1.1 Windows installer and portable ZIP
+# 5. Launch Prism-T, or build the 0.2.0 Windows installer and portable ZIP
 .\desktop\build\Prism-T.exe
-.\scripts\build-release.ps1 -Version 0.1.1
+.\scripts\build-release.ps1 -Version 0.2.0
 ```
 
 > On Linux or macOS, build the control plane with `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`. If `PRISM_T_ADMIN_TOKEN` is unset on first launch, `prismtd` writes a random admin token to `admin.key` in the user data directory.
@@ -206,7 +221,7 @@ Pretrained weights are downloaded on demand into the local user data directory a
 - [AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting) (fine-tuned [LaMa](https://github.com/advimman/lama))
 - [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) (weights licensed under CC BY-NC-SA 4.0; see downloaded `NOTICE`)
 
-Desktop UI and core components: `Etch 0.1.3`, `Inlay 0.1.3`, `SDL3`, `HarfBuzz`, `SQLite`.
+Desktop UI and core components: `Etch 0.3.1`, `Inlay 0.3.1`, `SDL3`, `HarfBuzz`, `SQLite`.
 
 ---
 

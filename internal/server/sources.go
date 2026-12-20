@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -100,6 +101,10 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 		writeJSON(w, narrative.ErrNoTranslationBackend.Status, narrative.ErrNoTranslationBackend)
 		return
 	}
+	if !s.compiler.Config().LLMVision {
+		writeFailure(w, http.StatusUnprocessableEntity, apperr.New(422, "vision_required", "请在模型设置中选择支持图片的模型并开启「结合画面翻译」"))
+		return
+	}
 	var req struct {
 		BBox        []int  `json:"bbox"`
 		Orientation string `json:"orientation"`
@@ -130,7 +135,8 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 			orient = "horizontal"
 		}
 	}
-	tempDOM := rec.DOM
+	// This crop is a preview. Do not reuse the page's checkpoints or mutate its nodes.
+	tempDOM := dom.PageDOM{Width: rec.DOM.Width, Height: rec.DOM.Height, FormatProfile: rec.DOM.FormatProfile}
 	tempDOM.Nodes = []dom.TextNode{{
 		ID:           "manual_probe",
 		ReadingOrder: 0,
@@ -142,7 +148,7 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 		},
 	}}
 	if err := s.compiler.CompilePageTranslations(
-		r.Context(),
+		narrative.WithPageCompileOptions(r.Context(), narrative.PageCompileOptions{Preview: true, TargetLang: lang}),
 		s.store,
 		rec.Summary.WorkID,
 		rec.Summary.ChapterTitle,
@@ -187,26 +193,6 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sources": saved,
-		"builtin": []map[string]any{
-			{
-				"kind":        "mangadex",
-				"name":        "MangaDex 公开漫源 (API v5)",
-				"base_url":    source.DefaultMangaDexBase,
-				"description": "按书名搜索或粘贴 MangaDex 漫画/章节链接，支持边下载边翻译。",
-			},
-			{
-				"kind":        "opds",
-				"name":        "OPDS / JSON 自定义书源",
-				"base_url":    "",
-				"description": "浏览 OPDS 目录、CBZ 获取链接或包含章节和图片的 JSON 清单。",
-			},
-			{
-				"kind":        "direct_urls",
-				"name":        "直链 / 远程 CBZ / 图集网页",
-				"base_url":    "",
-				"description": "直接粘贴图片 URL 列表、远程 .cbz/.zip 链接或单话图集网页。",
-			},
-		},
 	})
 }
 
@@ -240,6 +226,13 @@ func (s *Server) sourceSession(ctx context.Context, id int64, requestHeaders map
 		if err != nil {
 			return nil, cs, err
 		}
+		if cs.Kind == "plugin" {
+			plugin, e := source.ParsePlugin(cs.PluginScript)
+			if e != nil {
+				return nil, cs, e
+			}
+			return plugin.Client(client), cs, nil
+		}
 		if len(requestHeaders) == 0 {
 			requestHeaders = cs.Headers
 		}
@@ -260,6 +253,41 @@ func (s *Server) sourceSession(ctx context.Context, id int64, requestHeaders map
 	return client, cs, nil
 }
 
+func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
+	script, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	if err != nil {
+		writeErr(w, 413, "plugin exceeds 256 KiB")
+		return
+	}
+	plugin, err := source.ParsePlugin(string(script))
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if !validSourceProfile(plugin.Profile) {
+		writeErr(w, 400, "unsupported plugin @profile")
+		return
+	}
+	if r.URL.Query().Get("inspect") == "1" {
+		origins := make([]string, 0, len(plugin.Origins))
+		for _, u := range plugin.Origins {
+			origins = append(origins, u.Scheme+"://"+u.Host)
+		}
+		writeJSON(w, 200, map[string]any{"name": plugin.Name, "origins": origins})
+		return
+	}
+	if err = plugin.Validate(r.Context()); err != nil {
+		writeErr(w, 400, "JavaScript: "+err.Error())
+		return
+	}
+	cs, err := s.store.CreateComicSource(r.Context(), store.ComicSource{Name: plugin.Name, Kind: "plugin", BaseURL: plugin.BaseURL, DefaultProfile: plugin.Profile, PluginScript: plugin.Script})
+	if err != nil {
+		writeFailure(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, publicSource(cs))
+}
+
 func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 	var req store.ComicSource
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -272,7 +300,7 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
 	switch req.Kind {
-	case "", "opds", "json_manifest", "direct", "direct_urls", "mangadex":
+	case "", "opds", "json_manifest", "direct", "direct_urls":
 	default:
 		writeErr(w, http.StatusBadRequest, "unsupported saved source kind")
 		return
@@ -308,15 +336,15 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProbeSource(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Kind      string            `json:"kind"` // "mangadex_search" | "mangadex_chapters" | "opds" | "direct"
-		Query     string            `json:"query"`
-		URL       string            `json:"url"`
-		MangaID   string            `json:"manga_id"`
-		Language  string            `json:"language"`
-		Headers   map[string]string `json:"headers"`
-		SourceID  int64             `json:"source_id"`
-		DataSaver bool              `json:"data_saver"`
-		Offset    int               `json:"offset"`
+		Action   string            `json:"action"`
+		ItemID   string            `json:"id"`
+		Kind     string            `json:"kind"`
+		Query    string            `json:"query"`
+		URL      string            `json:"url"`
+		Language string            `json:"language"`
+		Headers  map[string]string `json:"headers"`
+		SourceID int64             `json:"source_id"`
+		Offset   int               `json:"offset"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -325,14 +353,11 @@ func (s *Server) handleProbeSource(w http.ResponseWriter, r *http.Request) {
 
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	targetURL := strings.TrimSpace(req.URL)
-	entry := targetURL
-	if entry == "" {
-		entry = strings.TrimSpace(req.Query)
+	if req.Action == "search" && req.SourceID <= 0 {
+		writeErr(w, 400, "select a saved source to search")
+		return
 	}
-	if kind == "mangadex_search" || kind == "mangadex_chapters" || kind == "mangadex" {
-		entry = source.DefaultMangaDexBase
-	}
-	cl, saved, err := s.sourceSession(r.Context(), req.SourceID, req.Headers, entry)
+	cl, saved, err := s.sourceSession(r.Context(), req.SourceID, req.Headers, targetURL)
 	if err != nil {
 		writeFailure(w, 500, err)
 		return
@@ -347,41 +372,26 @@ func (s *Server) handleProbeSource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "offset must be non-negative")
 		return
 	}
-	opts := source.BrowseOptions{Language: strings.TrimSpace(req.Language), DataSaver: req.DataSaver, Offset: req.Offset}
 	var res source.BrowseResult
+	if saved.Kind == "plugin" {
+		kind = "plugin"
+	}
 	switch kind {
-	case "mangadex_search", "mangadex":
-		q := strings.TrimSpace(req.Query)
-		if q == "" {
-			q = targetURL
+	case "plugin":
+		plugin, e := source.ParsePlugin(saved.PluginScript)
+		if e != nil {
+			writeErr(w, 400, "select an installed plugin")
+			return
 		}
-		opts.Limit = 12
-		res, err = cl.BrowseMangaDex(r.Context(), q, opts)
-	case "mangadex_chapters":
-		id := strings.TrimSpace(req.MangaID)
-		if id == "" {
-			id = targetURL
-		}
-		res, err = cl.BrowseMangaDexChapters(r.Context(), id, opts)
+		res, err = plugin.Browse(r.Context(), s.sourceClient(), source.PluginRequest{Action: req.Action, ID: req.ItemID, Query: req.Query, Offset: req.Offset, Language: req.Language})
 	case "opds", "json_manifest":
 		if _, err := source.ValidateHTTPURL(targetURL); err != nil {
 			writeFailure(w, 400, err)
 			return
 		}
 		res, err = cl.BrowseOPDSOrJSON(r.Context(), targetURL, nil)
-	case "", "direct", "direct_urls", "direct_archive", "direct_gallery", "webtoon", "xkcd":
-		input := strings.TrimSpace(req.URL)
-		if input == "" {
-			input = strings.TrimSpace(req.Query)
-		}
-		if input == "" {
-			input = saved.BaseURL
-		}
-		if input == "" {
-			writeErr(w, 400, "enter a chapter, catalog, archive or image URL")
-			return
-		}
-		res, err = cl.BrowseDirect(r.Context(), input, nil, opts)
+	case "", "direct", "direct_urls", "direct_archive", "direct_gallery":
+		res, err = cl.ResolveDirectInput(r.Context(), targetURL, nil)
 	default:
 		writeErr(w, 400, "unsupported source probe kind")
 		return
@@ -389,6 +399,28 @@ func (s *Server) handleProbeSource(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeFailure(w, http.StatusBadGateway, err)
 		return
+	}
+	// Saved OPDS feeds and direct catalogs may have no search API. Filter the
+	// current feed page locally; keep its next link and never send search terms as URLs.
+	if req.Action == "search" && saved.ID > 0 && saved.Kind != "plugin" {
+		q := strings.ToLower(strings.TrimSpace(req.Query))
+		comics := res.Comics[:0]
+		for _, v := range res.Comics {
+			if strings.Contains(strings.ToLower(v.Title), q) {
+				comics = append(comics, v)
+			}
+		}
+		res.Comics = comics
+		chapters := res.Chapters[:0]
+		for _, v := range res.Chapters {
+			if strings.Contains(strings.ToLower(v.Title), q) {
+				chapters = append(chapters, v)
+			}
+		}
+		res.Chapters = chapters
+		if (len(res.Pages) > 0 || res.ArchiveURL != "") && !strings.Contains(strings.ToLower(res.Title+" "+saved.Name), q) {
+			res = source.BrowseResult{Kind: "comics", SourceKind: res.SourceKind}
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }

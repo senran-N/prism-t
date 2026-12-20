@@ -21,7 +21,11 @@ func (s *Server) handleSourcePreview(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, 500, err)
 		return
 	}
-	thumbnail, err := cl.PreviewPage(r.Context(), req.Page)
+	load := cl.PreviewPage
+	if r.URL.Path == "/api/v1/sources/read" {
+		load = cl.ReadPage
+	}
+	thumbnail, err := load(r.Context(), req.Page)
 	if err != nil {
 		writeFailure(w, 502, err)
 		return

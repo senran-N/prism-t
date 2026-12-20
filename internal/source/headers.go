@@ -28,7 +28,7 @@ func (c *Client) WithOriginHeaders(baseURL string, headers map[string]string) *C
 		transport = http.DefaultTransport
 	}
 	client.Transport = originHeaders{origin: origin, headers: bound, base: transport}
-	return &Client{HTTP: &client, MangaDexBase: c.mdBase()}
+	return &Client{HTTP: &client}
 }
 
 type originHeaders struct {

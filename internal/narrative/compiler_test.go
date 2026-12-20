@@ -73,13 +73,11 @@ func (sb *stubBackend) LocalizeScript(_ context.Context, _ string, input ScriptL
 		if n.ID == "node_1" {
 			out[i] = ScriptTurnResult{
 				ID:             n.ID,
-				Intent:         "warn",
 				TargetSegments: []string{"前辈小心！"},
 			}
 		} else {
 			out[i] = ScriptTurnResult{
 				ID:             n.ID,
-				Intent:         "tease",
 				TargetSegments: []string{"笨蛋宿敌！"},
 				Rubies:         []RubyTranslation{{TargetBase: "宿敌", TargetRuby: "挚友"}},
 			}
@@ -228,7 +226,6 @@ func (b *alwaysOverflowBackend) LocalizeScript(_ context.Context, _ string, inpu
 	for i, n := range input.Nodes {
 		out[i] = ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "overflow",
 			TargetSegments: []string{"宿敌还是宿敌，太长无法压缩！"},
 			Rubies: []RubyTranslation{
 				{TargetBase: "宿敌", TargetRuby: "对手A"},

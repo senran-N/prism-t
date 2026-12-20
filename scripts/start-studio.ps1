@@ -10,19 +10,13 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DaemonExe = Join-Path $RepoRoot "prismtd.exe"
 $DesktopExe = Join-Path $RepoRoot "desktop\build\Prism-T.exe"
-if (-not (Test-Path $DesktopExe)) {
-    $LegacyDesktopExe = Join-Path $RepoRoot "desktop\build\prismt-desktop.exe"
-    if (Test-Path $LegacyDesktopExe) {
-        $DesktopExe = $LegacyDesktopExe
-    }
-}
 $ServerUrl = "http://$ListenAddr"
-$HealthUrl = "$ServerUrl/api/v1/health"
+$ServiceUrl = "$ServerUrl/"
 
 function Test-PrismDaemon {
     try {
-        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300)
+        $resp = Invoke-RestMethod -Uri $ServiceUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        return ($resp.service -eq "Prism-T Control Plane")
     } catch {
         return $false
     }

@@ -79,8 +79,8 @@ func TestTargetedMicroVerificationRejectsFalsePositiveAndFixesBrackets(t *testin
 			_ = json.Unmarshal([]byte(textBody), &payload)
 			if len(payload.Nodes) == 2 {
 				writeChatStream(w, `{"turns":[
-					{"badge":1,"intent":"友好问候","target_segments":["你好！"],"rubies":[]},
-					{"badge":2,"intent":"内心暗惊","target_segments":["（这可不妙"],"rubies":[]}
+					{"badge":1,"target_segments":["你好！"]},
+					{"badge":2,"target_segments":["（这可不妙"]}
 				]}`)
 				return
 			}
@@ -88,7 +88,7 @@ func TestTargetedMicroVerificationRejectsFalsePositiveAndFixesBrackets(t *testin
 				stage3RepairBadges = append(stage3RepairBadges, n.Badge)
 			}
 			writeChatStream(w, `{"turns":[
-				{"badge":2,"intent":"补全闭合括号","target_segments":["（这可不妙）"],"rubies":[]}
+				{"badge":2,"target_segments":["（这可不妙）"]}
 			]}`)
 		default:
 			t.Errorf("unexpected schema %q", name)
@@ -191,9 +191,9 @@ func TestTargetedMicroVerificationSkippedOnCleanPageAndCrossNodeSplit(t *testing
 		case "comic_page_script_localization":
 			scriptCalls++
 			writeChatStream(w, `{"turns":[
-				{"badge":1,"intent":"疾风闪动声","target_segments":["刷！"],"rubies":[]},
-				{"badge":2,"intent":"内心怀疑起句","target_segments":["（难道说"],"rubies":[]},
-				{"badge":3,"intent":"内心怀疑结句","target_segments":["是真的吗）"],"rubies":[]}
+				{"badge":1,"target_segments":["刷！"]},
+				{"badge":2,"target_segments":["（难道说"]},
+				{"badge":3,"target_segments":["是真的吗）"]}
 			]}`)
 		}
 	}))
@@ -302,13 +302,13 @@ func TestTargetedMicroVerificationTriggersWhenCrossNodeSplitDropsClosingBracket(
 			scriptCallBadges = append(scriptCallBadges, badges)
 			if len(scriptCallBadges) == 1 {
 				writeChatStream(w, `{"turns":[
-					{"badge":1,"intent":"起句","target_segments":["（难道"],"rubies":[]},
-					{"badge":2,"intent":"漏了闭括号","target_segments":["是真的吗"],"rubies":[]}
+					{"badge":1,"target_segments":["（难道"]},
+					{"badge":2,"target_segments":["是真的吗"]}
 				]}`)
 				return
 			}
 			writeChatStream(w, `{"turns":[
-				{"badge":1,"intent":"修正括号配对","target_segments":["（难道）"],"rubies":[]}
+				{"badge":1,"target_segments":["（难道）"]}
 			]}`)
 		}
 	}))

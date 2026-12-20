@@ -37,7 +37,7 @@ func TestFullDialogueSurvivesReadableReflowAndRejectedCondensation(t *testing.T)
 	page := dom.PageDOM{Nodes: []dom.TextNode{node}}
 	for _, size := range []float64{25, 12} {
 		page.Nodes[0].Layout.FontSize = size
-		got, err := c.CompressShrunkNodes(context.Background(), nil, 0, "", 0, "zh-CN", &page, nil)
+		got, err := c.CompressShrunkNodes(context.Background(), nil, 0, "", 0, "zh-CN", &page)
 		if err != nil || len(got) != 0 || (size == 25 && len(backend.calls) != 0) {
 			t.Fatalf("size %v: changes=%v calls=%d err=%v", size, got, len(backend.calls), err)
 		}
@@ -76,7 +76,6 @@ func (b *fidelityBackend) LocalizeScript(_ context.Context, _ string, input Scri
 		}
 		turns[i] = ScriptTurnResult{
 			ID:             r.ID,
-			Intent:         r.Reason,
 			TargetSegments: segs,
 			Rubies:         r.Rubies,
 		}
@@ -219,11 +218,11 @@ func TestLayoutCompressionKeepsMatchedSoundAcrossCapsules(t *testing.T) {
 		{ID: base.ID, SourceText: base.SourceText, TargetText: "咔—", TargetSegments: []string{"咔—"}},
 	}}}
 	c := &Compiler{backend: backend}
-	result, err := c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{base, peer}}, nil)
+	result, err := c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{base, peer}})
 	if err != nil || len(result) != 0 || len(backend.calls) != 0 {
 		t.Fatalf("a layout rewrite would break the matched sound: %+v, %v", result, err)
 	}
-	result, err = c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{base}}, nil)
+	result, err = c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{base}})
 	if err != nil || len(result) != 1 || len(backend.calls) != 1 {
 		t.Fatalf("an isolated sound should retain the existing fitting behavior: %+v, %v", result, err)
 	}
@@ -238,13 +237,13 @@ func TestLayoutCompressionKeepsExistingPrintedPause(t *testing.T) {
 		{ID: node.ID, SourceText: node.SourceText, TargetText: "啊", TargetSegments: []string{"啊"}},
 	}}}
 	c := &Compiler{backend: backend}
-	result, err := c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}}, nil)
+	result, err := c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}})
 	if err != nil || len(result) != 0 || len(backend.calls) != 0 {
 		t.Fatalf("impossible pause-preserving compression was attempted: %+v, %v", result, err)
 	}
 	node.CharBudgetMax = 3
 	node.TargetText = "啊呀啊……"
-	result, err = c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}}, nil)
+	result, err = c.CompressShrunkNodes(context.Background(), nil, 0, "chapter", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}})
 	if err != nil || len(result) != 0 || len(backend.calls) != 1 {
 		t.Fatalf("compression dropped the printed pause: %+v, %v", result, err)
 	}
@@ -274,7 +273,7 @@ func TestLayoutCompressionRecallsNamesFromAnEarlierChapter(t *testing.T) {
 		{ID: node.ID, SourceText: node.SourceText, TargetText: "回星港", TargetSegments: []string{"回", "星港"}},
 	}}}
 	c := &Compiler{backend: backend}
-	result, err := c.CompressShrunkNodes(ctx, st, work.ID, "Chapter 2", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}}, nil)
+	result, err := c.CompressShrunkNodes(ctx, st, work.ID, "Chapter 2", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}})
 	if err != nil || len(result) != 1 || len(backend.turns) != 1 || len(backend.turns[0]) != 1 || backend.turns[0][0].TargetText != prior.TargetText {
 		t.Fatalf("previous naming evidence did not reach compression: turns=%+v result=%+v err=%v", backend.turns, result, err)
 	}

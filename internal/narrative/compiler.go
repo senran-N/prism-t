@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -44,7 +45,6 @@ var ErrNoTranslationBackend = apperr.New(http.StatusUnprocessableEntity, "no_tra
 
 var errTranslationBatchLimit = errors.New("translation request exceeded an upstream size or time limit")
 
-type pageImageKey struct{}
 type temperatureOverrideKey struct{}
 
 //go:embed compiler.go
@@ -52,6 +52,9 @@ var compilerImplementation []byte
 
 //go:embed script_pipeline.go
 var scriptPipelineImplementation []byte
+
+//go:embed localization.go
+var localizationImplementation []byte
 
 //go:embed fidelity.go
 var fidelityImplementation []byte
@@ -61,6 +64,16 @@ var transcriptionImplementation []byte
 
 //go:embed vision.go
 var visionImplementation []byte
+
+// Source fingerprints are constant for the lifetime of the daemon.
+var (
+	compilerDigest       = sha256.Sum256(compilerImplementation)
+	scriptPipelineDigest = sha256.Sum256(scriptPipelineImplementation)
+	transcriptionDigest  = sha256.Sum256(transcriptionImplementation)
+	visionDigest         = sha256.Sum256(visionImplementation)
+	localizationDigest   = sha256.Sum256(localizationImplementation)
+	fidelityDigest       = sha256.Sum256(fidelityImplementation)
+)
 
 type translationCheckpoint struct {
 	progress *dom.TranslationProgress
@@ -138,7 +151,6 @@ type NodeTranslationRequest struct {
 	SourceTextLocked           bool                 `json:"source_text_locked"`
 	DraftTranslation           string               `json:"draft_translation,omitempty"`
 	DraftIsText                *bool                `json:"draft_is_text,omitempty"`
-	DraftReason                string               `json:"draft_reason,omitempty"`
 	Correction                 string               `json:"correction,omitempty"`
 	BBox                       []int                `json:"bbox"`
 	SourceLines                [][]int              `json:"source_lines,omitempty"`
@@ -304,17 +316,13 @@ func (c *Compiler) CompilePageTranslations(
 		n.RecognitionPending = true
 	}
 	if c.cfg.LLMVision && len(rawPNG) > 0 {
-		ctx = context.WithValue(ctx, pageImageKey{}, rawPNG)
-		if decoded, _, decErr := image.Decode(bytes.NewReader(rawPNG)); decErr == nil {
-			ctx = context.WithValue(ctx, parsedPageImageKey{}, decoded)
-		}
+		ctx = withPageImage(ctx, rawPNG)
 	}
 	if targetLang == "" {
 		targetLang = c.cfg.TargetLang
 	}
 
-	// Route OpenAI-compatible and script-pipeline backends through the streamlined
-	return c.compilePageScriptPipeline(ctx, st, workID, chapterTitle, pageIndex, targetLang, pageDOM, rawPNG, c.backend)
+	return c.compilePageScriptPipeline(ctx, st, workID, chapterTitle, pageIndex, targetLang, pageDOM, rawPNG)
 }
 
 // CompressShrunkNodes performs closed-loop editorial compression on nodes whose rendered
@@ -328,7 +336,6 @@ func (c *Compiler) CompressShrunkNodes(
 	pageIndex int,
 	targetLang string,
 	pageDOM *dom.PageDOM,
-	rawPNG []byte,
 ) (map[string]NodeTranslationResult, error) {
 	c = c.snapshot()
 	if c.backend == nil || pageDOM == nil || len(pageDOM.Nodes) == 0 {
@@ -424,12 +431,6 @@ func (c *Compiler) CompressShrunkNodes(
 	if targetLang == "" {
 		targetLang = c.cfg.TargetLang
 	}
-	if c.cfg.LLMVision && len(rawPNG) > 0 {
-		ctx = context.WithValue(ctx, pageImageKey{}, rawPNG)
-		if decoded, _, decErr := image.Decode(bytes.NewReader(rawPNG)); decErr == nil {
-			ctx = context.WithValue(ctx, parsedPageImageKey{}, decoded)
-		}
-	}
 
 	var priorTurns []store.DialogueTurn
 	var matchedGlossary []store.GlossaryTerm
@@ -488,19 +489,12 @@ func (c *Compiler) CompressShrunkNodes(
 		return nil, nil
 	}
 
-	focus := make(map[string]NodeTranslationRequest, len(compressReqs))
-	for _, req := range compressReqs {
-		focus[req.ID] = req
-	}
 	domByID := make(map[string]dom.TextNode, len(pageDOM.Nodes))
 	for _, n := range pageDOM.Nodes {
 		domByID[n.ID] = n
 	}
 	allScript := buildScriptNodeInputs(pageDraft, domByID)
-	compScript := make([]ScriptNodeInput, 0, len(compressReqs))
-	for idx, cr := range compressReqs {
-		compScript = append(compScript, buildSingleScriptNodeInput(idx+1, cr, domByID[cr.ID]))
-	}
+	compScript := selectScriptNodes(allScript, compressReqs)
 	var glossBriefs []GlossaryBrief
 	for _, g := range matchedGlossary {
 		glossBriefs = append(glossBriefs, GlossaryBrief{Source: g.SourceTerm, Target: g.TargetTerm, Notes: g.Notes})
@@ -518,16 +512,13 @@ func (c *Compiler) CompressShrunkNodes(
 	if cErr != nil {
 		return nil, cErr
 	}
-	results := make([]NodeTranslationResult, 0, len(compressReqs))
-	for _, cr := range compressReqs {
-		if res, found := compMap[cr.ID]; found {
-			results = append(results, res)
-		}
-	}
-	out := make(map[string]NodeTranslationResult, len(results))
+	out := make(map[string]NodeTranslationResult, len(compressReqs))
 	var candidates []CompressionCandidate
-	for _, res := range results {
-		req := focus[res.ID]
+	for _, req := range compressReqs {
+		res, ok := compMap[req.ID]
+		if !ok {
+			continue
+		}
 		if (res.IsText == nil || *res.IsText) && strings.TrimSpace(res.TargetText) != "" && trailingDotCount(res.TargetText) >= observedPauses[res.ID] && utf8.RuneCountInString(res.TargetText) < utf8.RuneCountInString(req.DraftTranslation) {
 			out[res.ID] = res
 			candidates = append(candidates, CompressionCandidate{res.ID, req.SourceText, req.DraftTranslation, res.TargetText})
@@ -894,7 +885,6 @@ func buildPostPassPageDraft(
 		postPass[i].DraftTranslation = res.TargetText
 		postPass[i].CaptionOrdinal = res.CaptionOrdinal
 		postPass[i].DraftIsText = res.IsText
-		postPass[i].DraftReason = res.Reason
 	}
 	annotateDiscourseTopology(postPass)
 	return postPass
@@ -1402,14 +1392,6 @@ func sourceLineAtlas(source image.Image, node NodeTranslationRequest) (*image.RG
 
 // Preserve page and complete-node context, with all owned lines in an indexed
 // native-pixel atlas. Many small crops no longer each consume an image input.
-func nodeImageEvidence(raw []byte, nodes []NodeTranslationRequest) ([]map[string]any, error) {
-	source, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	return nodeImageEvidenceFromImage(source, nodes)
-}
-
 func nodeImageEvidenceFromImage(source image.Image, nodes []NodeTranslationRequest) ([]map[string]any, error) {
 	content := make([]map[string]any, 0, 2*len(nodes))
 	for _, node := range nodes {

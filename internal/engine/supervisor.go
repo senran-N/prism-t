@@ -54,7 +54,7 @@ func VenvPython(venv string) string {
 	return filepath.Join(venv, "bin", "python")
 }
 
-// ResolveEnginePython prefers the activated profile, then the legacy install, then a development venv.
+// ResolveEnginePython prefers the activated profile over a development venv.
 func ResolveEnginePython(dataDir, engineDir string) (pythonPath, profile string, ok bool) {
 	if d := strings.TrimSpace(dataDir); d != "" {
 		if raw, err := os.ReadFile(filepath.Join(d, "runtime", "active-profile")); err == nil {
@@ -64,19 +64,6 @@ func ResolveEnginePython(dataDir, engineDir string) (pythonPath, profile string,
 				if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() {
 					return cand, p, true
 				}
-			}
-		}
-		installingMarker := filepath.Join(d, "runtime", ".installing")
-		if _, mErr := os.Stat(installingMarker); os.IsNotExist(mErr) {
-			cand := VenvPython(filepath.Join(d, "runtime", "venv"))
-			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-				prof := "installed"
-				if raw, rErr := os.ReadFile(filepath.Join(d, "runtime", "profile.txt")); rErr == nil {
-					if trimmed := strings.ToLower(strings.TrimSpace(string(raw))); trimmed != "" {
-						prof = trimmed
-					}
-				}
-				return cand, prof, true
 			}
 		}
 	}
@@ -555,5 +542,5 @@ func buildEngineCmd(cfg config.Config, absEngineDir, host, port string) (*exec.C
 			), nil
 		}
 	}
-	return nil, fmt.Errorf("%w (checked %s/runtime/venv and %s/.venv)", ErrRuntimeNotInstalled, cfg.DataDir, absEngineDir)
+	return nil, fmt.Errorf("%w (checked %s/runtime/active-profile and %s/.venv)", ErrRuntimeNotInstalled, cfg.DataDir, absEngineDir)
 }

@@ -1,6 +1,6 @@
 # CLI 与配置参考
 
-`prismtd` 是 Prism-T 的控制平面与 CLI 单二进制入口，涵盖本地 HTTP JSON API 服务、批量翻译、断点续译、分层导出、术语管理与统计查询。交互式桌面工作台由 `desktop/build/prismt-desktop.exe` 与启动脚本 `start-studio.bat` / `scripts/start-studio.ps1` 提供。
+`prismtd` 是 Prism-T 的控制平面与 CLI 单二进制入口，涵盖本地 HTTP JSON API 服务、批量翻译、断点续译、分层导出、术语管理与统计查询。交互式桌面工作台由 `desktop/build/Prism-T.exe` 与启动脚本 `start-studio.bat` / `scripts/start-studio.ps1` 提供。
 
 ## 1. 子命令总览
 
@@ -80,22 +80,25 @@ prismtd <command> [flags]
 
 ## 3. 原生桌面工作台（`prismt-desktop` 与启动脚本）
 
-Windows 下可通过 `start-studio.bat` 或 `scripts/start-studio.ps1` 启动桌面工作台。脚本默认探测 `127.0.0.1:3090/api/v1/health`，必要时自动拉起 `prismtd.exe serve --listen 127.0.0.1:3090`，再启动 `desktop/build/prismt-desktop.exe`（支持 `-ListenAddr`、`-SkipDaemon` 并将剩余参数透传给桌面客户端）。
+Windows 下可通过 `start-studio.bat` 或 `scripts/start-studio.ps1` 启动桌面工作台。脚本默认探测 `127.0.0.1:3090/api/v1/health`，必要时自动拉起 `prismtd.exe serve --listen 127.0.0.1:3090`，再启动 `desktop/build/Prism-T.exe`（支持 `-ListenAddr`、`-SkipDaemon` 并将剩余参数透传给桌面客户端）。
 
-`prismt-desktop.exe` 支持以下命令行标志：
+`Prism-T.exe` 支持以下命令行标志：
 
 | 标志 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--server` | `http://127.0.0.1:3090` | 控制平面 URL |
-| `--token` | `PRISM_T_ADMIN_TOKEN` 或 `data/admin.key` | 管理员令牌覆盖 |
+| `--token` | 仅本地服务自动读取 `PRISM_T_ADMIN_TOKEN` 或 `data/admin.key` | 管理员令牌覆盖 |
 | `--demo` | `false` | 启动合成光学演示工作区（不依赖后端） |
 | `--headless` | `""` | 离屏渲染输出 PNG 路径后退出 |
 | `--width` / `--height` | `1440` / `900` | 视口宽高（像素） |
 | `--lang` | `zh` | 桌面工作台界面语言（`zh` 简体中文 / `en` 英文，界面内可点击标题栏 `中/EN` 按钮或按 `Ctrl+Shift+G` 实时切换） |
 | `--dark` / `--light` | `--light` | 初始主题（默认 `--light` Sakuga Paper） |
-| `--view` | `split` | 舞台视图模式（`final`、`raw`、`split`、`diff`） |
+| `--view` | `final` | 舞台视图模式（`final`、`raw`、`clean`、`split`、`diff`） |
 | `--tab` | `bubble` | 右侧检查器页签（`bubble`、`narrative`、`telemetry`） |
-| `--left-tab` | `works` | 左侧停靠栏页签（`works`、`pages`、`sources`） |
+| `--page` | `translate` | 启动页面：`read`（书架）或 `translate`（翻译） |
+| `--search` | 无 | 在书架和用户已添加的图源中并行搜索书名；未添加图源时只查书架 |
+| `--reader` | 关闭 | 直接阅读当前作品 |
+| `--left-tab` | `works` | 翻译侧栏 `works` / `pages`；`sources` 打开阅读页的图源管理 |
 | `--palette` / `--jobs` / `--burst` | `false` | 启动时打开命令面板、打开任务/SSE 抽屉或触发 Sakuga VFX 爆发帧 |
 | `--autostart` | `false` | 本地 `prismtd.exe` 未监听时由桌面客户端自动拉起 |
 | `--renderer` | 自动选择 | 强制 SDL3 GPU 后端（`vulkan`、`direct3d12`、`metal`） |

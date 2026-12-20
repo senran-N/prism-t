@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	DefaultMangaDexBase = "https://api.mangadex.org"
-	defaultUserAgent    = "Prism-T/1.0 (Lossless Comic Localization Workbench)"
-	maxDownloadBytes    = 256 << 20 // 256 MiB safety cap for remote archives
-	maxImageBytes       = 40 << 20  // 40 MiB per page
+	defaultUserAgent = "Prism-T/1.0 (Lossless Comic Localization Workbench)"
+	maxDownloadBytes = 256 << 20 // 256 MiB safety cap for remote archives
+	maxImageBytes    = 40 << 20  // 40 MiB per page
 )
 
 // ComicEntry represents a comic book returned by a catalog or search query.
@@ -65,27 +64,19 @@ type PageAsset struct {
 	Headers  map[string]string `json:"headers,omitempty"`
 }
 
-type BrowseOptions struct {
-	Language  string
-	DataSaver bool
-	Offset    int
-	Limit     int
-}
-
 // BrowseResult is the unified response of probing/browsing any comic source.
 type BrowseResult struct {
-	WorkTitle         string         `json:"work_title,omitempty"`
-	ChapterTitle      string         `json:"chapter_title,omitempty"`
-	Kind              string         `json:"kind"` // "comics" | "chapters" | "pages" | "archive"
-	Title             string         `json:"title,omitempty"`
-	SourceKind        string         `json:"source_kind"`
-	Comics            []ComicEntry   `json:"comics,omitempty"`
-	Chapters          []ChapterEntry `json:"chapters,omitempty"`
-	Pages             []PageAsset    `json:"pages,omitempty"`
-	ArchiveURL        string         `json:"archive_url,omitempty"`
-	NextURL           string         `json:"next_url,omitempty"`
-	NextOffset        int            `json:"next_offset,omitempty"`
-	MangaDexChapterID string         `json:"mangadex_chapter_id,omitempty"`
+	WorkTitle    string         `json:"work_title,omitempty"`
+	ChapterTitle string         `json:"chapter_title,omitempty"`
+	Kind         string         `json:"kind"` // "comics" | "chapters" | "pages" | "archive"
+	Title        string         `json:"title,omitempty"`
+	SourceKind   string         `json:"source_kind"`
+	Comics       []ComicEntry   `json:"comics,omitempty"`
+	Chapters     []ChapterEntry `json:"chapters,omitempty"`
+	Pages        []PageAsset    `json:"pages,omitempty"`
+	ArchiveURL   string         `json:"archive_url,omitempty"`
+	NextURL      string         `json:"next_url,omitempty"`
+	NextOffset   int            `json:"next_offset,omitempty"`
 }
 
 // StreamedPage carries a downloaded page (or error) in reading order.
@@ -93,10 +84,9 @@ type StreamedPage = archive.StreamedPage
 
 // Client handles remote comic source discovery and streaming page downloads.
 type Client struct {
-	mu           sync.RWMutex
-	HTTP         *http.Client
-	MangaDexBase string
-	proxyURL     string
+	mu       sync.RWMutex
+	HTTP     *http.Client
+	proxyURL string
 }
 
 // NewClient creates a comic source client honoring standard HTTP(S)_PROXY settings.
@@ -111,8 +101,7 @@ func NewClientWithProxy(proxyURL string) *Client {
 			Transport: config.NewHTTPTransport(proxyURL),
 			Timeout:   45 * time.Second,
 		},
-		MangaDexBase: DefaultMangaDexBase,
-		proxyURL:     strings.TrimSpace(proxyURL),
+		proxyURL: strings.TrimSpace(proxyURL),
 	}
 }
 
@@ -145,13 +134,6 @@ func (c *Client) httpClient() *http.Client {
 		}
 	}
 	return NewClient().HTTP
-}
-
-func (c *Client) mdBase() string {
-	if c != nil && strings.TrimSpace(c.MangaDexBase) != "" {
-		return strings.TrimRight(c.MangaDexBase, "/")
-	}
-	return DefaultMangaDexBase
 }
 
 // ValidateHTTPURL ensures only http/https URLs are fetched.
@@ -384,7 +366,7 @@ func (c *Client) StreamPages(
 	return out
 }
 
-// ProxyImage fetches an external thumbnail image for safe UI display (e.g., MangaDex covers).
+// ProxyImage fetches an external thumbnail image for safe UI display.
 func (c *Client) ProxyImage(ctx context.Context, imageURL string, headers map[string]string) ([]byte, string, error) {
 	body, _, err := c.doGet(ctx, imageURL, headers, 8<<20)
 	if err != nil {

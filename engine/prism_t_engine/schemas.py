@@ -73,6 +73,18 @@ class StyleSpec(BaseModel):
     weight_scale: float = 1.0
     font_weight: int = 0
     source_font_size_px: float = 0.0
+    font_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+    text_align: Literal["auto", "start", "center", "end"] = "auto"
+    tracking_em: float | None = Field(default=None, ge=-0.1, le=1.0)
+    leading_em: float = Field(default=0.0, ge=0, le=3.0)
+    size_override_px: float = Field(default=0.0, ge=0, le=256)
+    manual_style: bool = False
+    manual_ink: bool = False
+    manual_outline: bool = False
+
+    @property
+    def font_key(self) -> str:
+        return "user:" + self.font_id if self.font_id else self.font_category
 
 
 class GlyphBox(BaseModel):

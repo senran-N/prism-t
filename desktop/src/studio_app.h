@@ -5,11 +5,15 @@
 #include "manga_canvas.h"
 #include "studio_state.h"
 #include "theme.h"
+#include "reader.h"
+#include "reading_progress.h"
 #include "vfx.h"
 
 #include <etch/etch.h>
 
+#include <chrono>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -46,6 +50,7 @@ public:
     const StudioFonts& fonts() const noexcept { return fonts_; }
     const StudioIcons& icons() const noexcept { return icons_; }
     const StudioInlayPanels& inlay_panels() const noexcept { return inlay_panels_; }
+    const ReaderState& reader() const noexcept {return reader_;}
     MangaCanvas& canvas() noexcept { return canvas_; }
     SakugaFxEngine& fx() noexcept { return fx_; }
     DaemonBridge& bridge() noexcept { return bridge_; }
@@ -90,11 +95,27 @@ public:
     std::vector<PaletteEntry> query_palette(std::string_view query) const;
 
 private:
+    ReadingProgress progress_;
+    ReaderState reader_;
+    std::vector<ReaderFrame> retired_frames_;
+    bool reader_on_start_ = false;
+    uint32_t book_request_=0;
+    std::string book_url_;
+    uint32_t reader_chapter_request_ = 0;
+    void open_reader_(bool online);
+    void reader_loaded_(uint32_t id, ReaderImagePayload& p, const std::string& error);
+    void reader_prefetch_();
+    void reader_chapter_(int delta);
+    void render_reader_(float dt);
+    void close_reader_();
+    void clear_reader_frames_();
+    void pick_extension_(PendingDialogKind kind);
     void register_commands_();
     void apply_locale_strings_() noexcept;
     void handle_triggered_commands_();
     void drain_daemon_events_();
     void handle_daemon_event_(DaemonEvent&& ev);
+    void apply_jobs_(JobFeed feed);
     void poll_file_dialogs_();
     void poll_dropped_files_();
     void tick_toasts_(float dt) noexcept;
@@ -117,7 +138,21 @@ private:
     void move_selected_node_order_(int delta);
     void commit_node_edit_(bool mark_reviewed = false, bool push_undo = true);
     void delete_selected_node_();
-    void vision_ocr_selected_node_();
+    void vision_ocr_selected_node_(bool fill_remaining = false);
+    void fill_remaining_();
+    void refresh_composite_();
+    void update_preview_();
+    void reset_preview_();
+    void restore_bubble_style_();
+    struct DraftPreview {
+        std::map<size_t, TextNodeView> edits;
+        std::chrono::steady_clock::time_point deadline;
+        uint32_t request = 0;
+        bool waiting = false, ready = false, compare = false;
+        std::string error;
+        std::vector<double> font_sizes;
+    } preview_;
+    uint32_t plate_request_ = 0, original_request_ = 0;
     void retranslate_active_page_();
     void open_folder_import_dialog_();
     void start_export_dialog_(PendingDialogKind kind);
@@ -146,12 +181,41 @@ private:
     void render_left_dock_();
     void render_works_tab_();
     void render_pages_tab_();
-    void render_sources_tab_();
+    void switch_page_(StudioPage page);
+    void render_reading_hub_();
+    void render_source_library_();
+    void render_search_results_();
+    std::string library_key_(int64_t id, int64_t first_page) const;
+    int shelf_position_(const Work& work);
+    void render_shelf_rows_();
+    InlayImageResult resolve_cover_(int64_t page, int64_t source, const std::string& url);
+    void render_bookshelf_(std::span<const Work* const> matches = {});
+    void start_search_();
+    void stop_search_();
+    void read_work_(const Work& work);
+    void edit_book_(int64_t work_id, int64_t page_id);
+    void enter_book_(int64_t work_id, const std::string& title, const std::vector<PageSummary>& pages, bool resume);
+    void render_cover_(int64_t page, int64_t source, const std::string& url, float width, float height,
+                       size_t index);
+    void source_back_();
     void render_stage_toolbar_();
     void render_setup_controls_(bool settings);
     void render_welcome_stage_();
     void render_right_dock_();
     void render_bubble_tab_();
+    void render_ink_picker_(const TextNodeView& node);
+    struct InkPicker {
+        bool outline = false, sampling = false;
+        uint32_t node = 0;
+        std::array<int, 4> last = {-1, -1, -1, -1};
+        float hue = 0, saturation = 0, value = 0;
+        char hex[12] = {};
+        char channels[4][8] = {};
+        std::vector<std::array<int,4>> swatches;
+        float texture_hue = -1;
+        etch::LoadedTexture plane, spectrum;
+        std::shared_ptr<etch::DecodedImage> original;
+    } picker_;
     void render_narrative_tab_();
     void render_quality_tab_();
     void render_jobs_drawer_();
@@ -159,6 +223,7 @@ private:
     void render_modals_();
     void render_command_palette_(float opacity);
     void render_import_modal_(float opacity);
+    void render_model_picker_();
     void render_settings_modal_(float opacity);
     void render_about_modal_(float opacity);
 

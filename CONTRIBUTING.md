@@ -4,9 +4,9 @@
 
 ## 1. 开发环境要求
 
-- **Go**：`1.24` 及以上（控制平面要求支持 `CGO_ENABLED=0` 零依赖静态构建）
+- **Go**：`1.25` 及以上（控制平面要求支持 `CGO_ENABLED=0` 零依赖静态构建）
 - **Python**：`3.11` 及以上，使用 [`uv`](https://docs.astral.sh/uv/) 管理虚拟环境与依赖锁文件
-- **C++20 / CMake / Ninja**：CMake `3.24` 及以上、Ninja、Windows x64 Native Tools（`vcvars64.bat`）或 GCC/Clang，以及同级目录 `Etch` 与 `Inlay` 仓库（用于构建 `desktop/` 原生桌面客户端）
+- **C++20 / CMake / Ninja**：CMake `3.24` 及以上、Ninja、Windows x64 Native Tools（`vcvars64.bat`）或 GCC/Clang，以及同级目录 `Etch 0.3.1` 与 `Inlay 0.3.1` 仓库（用于构建 `desktop/` 原生桌面客户端）
 
 ## 2. 本地测试与构建验证
 

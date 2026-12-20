@@ -407,6 +407,7 @@ void MangaCanvas::ensure_fallback_texture_(etch::Context* ctx) noexcept {
 }
 
 void MangaCanvas::clear_images(etch::Context* ctx) noexcept {
+    clear_preview(ctx);
     if (ctx) {
         if (raw_tex_) etch::destroy_texture(ctx, &raw_tex_);
         if (clean_tex_) etch::destroy_texture(ctx, &clean_tex_);
@@ -467,12 +468,30 @@ bool MangaCanvas::set_page_layer(etch::Context* ctx, PageImageLayer layer, const
     return true;
 }
 
-bool MangaCanvas::set_composite_image(etch::Context* ctx, const std::vector<uint8_t>& bytes) noexcept {
-    etch::DecodedImage image{};
-    const bool ok = etch::decode_image_memory(bytes.data(), bytes.size(), &image)
-        && set_page_layer(ctx, PageImageLayer::Composite, image);
-    etch::free_decoded_image(&image);
-    return ok;
+bool MangaCanvas::set_preview(etch::Context* ctx, const etch::DecodedImage& image) noexcept {
+    auto next = upload_pixels(ctx, image, "prismt_draft");
+    if (!next) return false;
+    clear_preview(ctx);
+    preview_tex_ = next;
+    needs_upload_flush_ = true;
+    ++stage_rev_;
+    return true;
+}
+
+void MangaCanvas::clear_preview(etch::Context* ctx) noexcept {
+    if (ctx && preview_tex_) etch::destroy_texture(ctx, &preview_tex_);
+    preview_tex_ = {};
+    if (last_preview_) ++stage_rev_;
+    last_preview_ = false;
+}
+
+void MangaCanvas::invalidate_composite(etch::Context* ctx) noexcept {
+    clear_preview(ctx);
+    if (clean_tex_) etch::destroy_texture(ctx, &clean_tex_);
+    clean_tex_ = {};
+    if (comp_tex_) etch::destroy_texture(ctx, &comp_tex_);
+    comp_tex_ = {};
+    ++stage_rev_;
 }
 
 bool MangaCanvas::set_page_images(
@@ -499,6 +518,7 @@ bool MangaCanvas::set_page_images(
     if (raw_tex_) etch::destroy_texture(ctx, &raw_tex_);
     if (clean_tex_) etch::destroy_texture(ctx, &clean_tex_);
     if (comp_tex_) etch::destroy_texture(ctx, &comp_tex_);
+    clear_preview(ctx);
     raw_tex_ = new_raw;
     clean_tex_ = new_clean;
     comp_tex_ = new_comp;
@@ -945,7 +965,7 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
             drag_kind_ = DragKind::Pan;
             drag_start_local_ = ptr_local;
             drag_start_pan_ = target_pan_;
-        } else if (left_just_pressed) {
+        } else if (left_just_pressed && !desc.eyedropper) {
             if (tool == CanvasTool::Pan || space_held) {
                 drag_kind_ = DragKind::Pan;
                 drag_start_local_ = ptr_local;
@@ -1150,11 +1170,14 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
         }
         const etch::LoadedTexture& slot0_tex = (view_mode == StageViewMode::CleanZ0 && clean_tex_) ? clean_tex_ : raw_tex_;
 
+        const bool preview = desc.use_preview && preview_tex_;
+        if (preview != last_preview_) { last_preview_ = preview; ++stage_rev_; }
+        const auto& composite = preview ? preview_tex_ : comp_tex_;
         const std::array<float, 16> cur_params = {
             shader_mode, split_pos_, slash_tilt, scan_progress_,
             loupe_u, loupe_v, loupe_rad, loupe_zoom,
             palette.dark ? 0.0f : 1.0f, 0.85f, pulse_time_, aspect,
-            slot0_tex ? 1.0f : 0.0f, comp_tex_ ? 1.0f : 0.0f, border_flash_, static_cast<float>(view_mode),
+            slot0_tex ? 1.0f : 0.0f, composite ? 1.0f : 0.0f, border_flash_, static_cast<float>(view_mode),
         };
         bool params_changed = (surf_w != last_surf_w_ || surf_h != last_surf_h_);
         if (!params_changed) {
@@ -1178,7 +1201,7 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
         eval.revision = stage_rev_;
         eval.enabled = true;
         eval.textures[0] = slot0_tex ? slot0_tex.texture : fallback_tex_.texture;
-        eval.textures[1] = comp_tex_ ? comp_tex_.texture : fallback_tex_.texture;
+        eval.textures[1] = composite ? composite.texture : fallback_tex_.texture;
         eval.params[0] = {cur_params[0], cur_params[1], cur_params[2], cur_params[3]};
         eval.params[1] = {cur_params[4], cur_params[5], cur_params[6], cur_params[7]};
         eval.params[2] = {cur_params[8], cur_params[9], cur_params[10], cur_params[11]};
@@ -1195,6 +1218,9 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
             });
         }
     }
+
+    if (dom && desc.draft && view_mode == StageViewMode::Final)
+        draw_draft_(*dom, *desc.draft, page_rect, sx_page_to_local, sy_page_to_local, fonts);
 
     etch::draw_rect({
         .rect = page_rect,
@@ -1365,10 +1391,10 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
             else if (node.keep_original) stroke = palette.emerald;
             else if (is_hovered) stroke = palette.cyan;
 
-            const uint8_t fill_a = is_selected ? 34u : (is_hovered ? 28u : (node.keep_original ? 12u : 18u));
+            // Do not tint the artwork or lettering under selection handles.
             etch::draw_rect({
                 .rect = nr,
-                .fill = with_alpha(stroke, fill_a),
+                .fill = etch::Color::transparent(),
                 .radius = etch::Corners::all(4.0f),
                 .border_color = stroke,
                 .border_width = is_selected ? 2.2f : (is_hovered ? 2.0f : 1.5f),
@@ -1483,6 +1509,26 @@ MangaCanvasInteraction MangaCanvas::render(const MangaCanvasRenderDesc& desc) no
                 .foreground = true,
             });
         }
+    }
+
+    if (desc.eyedropper && desc.eyedropper->rgba && desc.eyedropper->width && desc.eyedropper->height &&
+        canvas_hovered && ptr_valid && page_rect.contains(ptr_local)) {
+        etch::set_cursor(etch::Cursor::Crosshair);
+        const auto& image = *desc.eyedropper;
+        const auto x = std::min(image.width - 1, uint32_t((ptr_local.x - page_rect.x) * image.width / page_rect.w));
+        const auto y = std::min(image.height - 1, uint32_t((ptr_local.y - page_rect.y) * image.height / page_rect.h));
+        const auto* rgb = image.rgba + 4 * (size_t(y) * image.width + x);
+        if (left_just_pressed) out.sample = std::array<int, 4>{rgb[0], rgb[1], rgb[2], 255};
+        const float bx = ptr_local.x + (ptr_local.x + 116 < bounds.w ? 14 : -114);
+        const float by = ptr_local.y + (ptr_local.y > 48 ? -42 : 14);
+        etch::draw_rect({.rect = {bx, by, 100, 30}, .fill = palette.surface, .radius = etch::Corners::all(6),
+                         .border_color = palette.ink, .border_width = 1, .foreground = true});
+        etch::draw_rect({.rect = {bx + 5, by + 5, 20, 20}, .fill = etch::Color::rgba8(rgb[0], rgb[1], rgb[2]),
+                         .radius = etch::Corners::all(4), .border_color = palette.border, .border_width = 1, .foreground = true});
+        char hex[12];
+        std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", rgb[0], rgb[1], rgb[2]);
+        etch::draw_text({.text = etch::str_cstr(hex), .pos = {bx + 31, by + 15}, .font_id = fonts.mono,
+                         .size = 12, .color = palette.ink, .align_y = etch::AlignY::Center, .foreground = true});
     }
 
     if (anim_active) {

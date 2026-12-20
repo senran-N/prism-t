@@ -51,15 +51,22 @@ add_library(prismt_core STATIC
     src/theme.cpp
     src/vfx.cpp
     src/manga_canvas.cpp
+    src/draft_preview.cpp
+    src/ink_picker.cpp
     src/inlay_panels.cpp
     src/studio_app.cpp
+    src/reader.cpp
+    src/reading_progress.cpp
+    src/reading_hub.cpp
+    src/bookshelf.cpp
     src/studio_panels.cpp
+    src/stage_toolbar.cpp
     src/studio_modals.cpp
 )
 prismt_configure_cpp(prismt_core)
 target_include_directories(prismt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(prismt_core PUBLIC
-    PRISMT_APP_VERSION="0.1.1"
+    PRISMT_APP_VERSION="0.2.0"
     PRISMT_REPO_URL="https://github.com/senran-N/prism-t"
     PRISMT_RELEASES_URL="https://github.com/senran-N/prism-t/releases"
     PRISMT_ISSUES_URL="https://github.com/senran-N/prism-t/issues"

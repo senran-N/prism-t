@@ -35,22 +35,6 @@ func TestDirectIIIFUsesEveryCanvasInDeclaredOrder(t *testing.T) {
 	}
 }
 
-func TestXKCDArchivePaginatesPublishedComicsWithoutImportingNavigation(t *testing.T) {
-	var doc strings.Builder
-	doc.WriteString(`<a href="/9/">navigation</a>`)
-	for n := 25; n > 0; n-- {
-		fmt.Fprintf(&doc, `<a href="/%d/" title="2026-12-7">Title &amp; more</a>`, n)
-	}
-	first, err := xkcdChapters([]byte(doc.String()), 0)
-	if err != nil || len(first.Chapters) != 24 || first.NextOffset != 24 || first.Chapters[0].Title != "#25 Title & more" {
-		t.Fatalf("%+v, %v", first, err)
-	}
-	last, err := xkcdChapters([]byte(doc.String()), first.NextOffset)
-	if err != nil || len(last.Chapters) != 1 || last.Chapters[0].URL != "https://xkcd.com/1/" || last.NextOffset != 0 {
-		t.Fatalf("%+v, %v", last, err)
-	}
-}
-
 func TestDownloadWindowAndFailedPagePreserveReadingOrder(t *testing.T) {
 	first := make(chan struct{})
 	third := make(chan struct{})

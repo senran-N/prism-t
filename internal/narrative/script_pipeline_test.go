@@ -50,7 +50,7 @@ func (m *mockScriptBackend) LocalizeScript(_ context.Context, _ string, input Sc
 	}
 	out := make([]ScriptTurnResult, len(input.Nodes))
 	for i, n := range input.Nodes {
-		out[i] = ScriptTurnResult{ID: n.ID, Intent: "ok", TargetSegments: []string{"译文"}}
+		out[i] = ScriptTurnResult{ID: n.ID, TargetSegments: []string{"译文"}}
 	}
 	return out, nil
 }
@@ -113,9 +113,9 @@ func TestThreeStagePipelineCorrectsOrderActivatesPersonaAndLocalizesInOrder(t *t
 			ChapterSummary: "小韦恩在台上依次公布第三名和第二名的奖品。",
 		},
 		turnsQueue: [][]ScriptTurnResult{{
-			{ID: "node_001", Intent: "宣布第三名", TargetSegments: []string{"第三名是……"}},
-			{ID: "node_003", Intent: "揭晓第三名奖品是签名照", TargetSegments: []string{"昌博（人工定名）王的", "签名照！"}},
-			{ID: "node_002", Intent: "公布第二名丰厚奖品", TargetSegments: []string{"第二名是……", "A级宝物！"}},
+			{ID: "node_001", TargetSegments: []string{"第三名是……"}},
+			{ID: "node_003", TargetSegments: []string{"昌博（人工定名）王的", "签名照！"}},
+			{ID: "node_002", TargetSegments: []string{"第二名是……", "A级宝物！"}},
 		}},
 	}
 
@@ -219,7 +219,7 @@ func TestCompressionSkipsUnreasonablyTinyBudgetEstimate(t *testing.T) {
 	}
 	backend := &fidelityBackend{}
 	c := NewCompilerWithBackend(config.Config{}, backend)
-	got, err := c.CompressShrunkNodes(context.Background(), nil, 0, "Ch1", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}}, nil)
+	got, err := c.CompressShrunkNodes(context.Background(), nil, 0, "Ch1", 0, "zh-CN", &dom.PageDOM{Nodes: []dom.TextNode{node}})
 	if err != nil || len(got) != 0 || len(backend.calls) != 0 {
 		t.Fatalf("expected distorted tiny budget to skip telegraphic compression: got=%v calls=%d err=%v", got, len(backend.calls), err)
 	}
@@ -261,8 +261,8 @@ func TestStage3WireUsesVisualBadgesAndCheckpointMatchesInspectSchema(t *testing.
 			_ = json.Unmarshal(req.Messages[1].Content, &parts)
 			stage3PayloadText = parts[0].Text
 			writeChatStream(w, `{"turns":[
-				{"badge":1,"intent":"公布第三名奖品","target_segments":["是国王的照片！"],"rubies":[]},
-				{"badge":2,"intent":"公布第二名奖品","target_segments":["第二名是……宝物！"],"rubies":[]}
+				{"badge":1,"target_segments":["是国王的照片！"]},
+				{"badge":2,"target_segments":["第二名是……宝物！"]}
 			]}`)
 		}
 	}))
@@ -331,13 +331,13 @@ func TestStage3DuplicateTargetAcrossDistinctSourcesTriggersTargetedRepair(t *tes
 		turnsQueue: [][]ScriptTurnResult{
 			// First call mistakenly outputs identical translation for two different source texts!
 			{
-				{ID: "n1", Intent: "错位", TargetSegments: []string{"第二名是A级和B级的宝物！"}},
-				{ID: "n2", Intent: "第二名", TargetSegments: []string{"第二名是A级和B级的宝物！"}},
+				{ID: "n1", TargetSegments: []string{"第二名是A级和B级的宝物！"}},
+				{ID: "n2", TargetSegments: []string{"第二名是A级和B级的宝物！"}},
 			},
 			// Targeted repair fixes both cleanly.
 			{
-				{ID: "n1", Intent: "第三名奖品", TargetSegments: []string{"国王的亲笔签名照！"}},
-				{ID: "n2", Intent: "第二名奖品", TargetSegments: []string{"第二名是A级和B级的宝物！"}},
+				{ID: "n1", TargetSegments: []string{"国王的亲笔签名照！"}},
+				{ID: "n2", TargetSegments: []string{"第二名是A级和B级的宝物！"}},
 			},
 		},
 	}
@@ -417,13 +417,13 @@ func TestStage3WireOmitsDuplicatePageScriptAndUsesLowDetail768Overview(t *testin
 		_ = json.Unmarshal([]byte(seenPayloads[len(seenPayloads)-1]), &payload)
 		if len(payload.Nodes) == 2 {
 			writeChatStream(w, `{"turns":[
-				{"badge":1,"intent":"问候","target_segments":["你好"],"rubies":[]},
-				{"badge":2,"intent":"应答","target_segments":["再见"],"rubies":[]}
+				{"badge":1,"target_segments":["你好"]},
+				{"badge":2,"target_segments":["再见"]}
 			]}`)
 			return
 		}
 		writeChatStream(w, `{"turns":[
-			{"badge":2,"intent":"修正","target_segments":["再见！"],"rubies":[]}
+			{"badge":2,"target_segments":["再见！"]}
 		]}`)
 	}))
 	defer server.Close()
@@ -437,13 +437,14 @@ func TestStage3WireOmitsDuplicatePageScriptAndUsesLowDetail768Overview(t *testin
 		{ID: "n1", BBox: []int{20, 20, 120, 120}},
 		{ID: "n2", BBox: []int{200, 20, 120, 120}},
 	}
-	ctx := context.WithValue(context.Background(), pageImageKey{}, makeBlankVisionTestPNG(1520, 1152))
-	ctx = context.WithValue(ctx, stage3CalloutsKey{}, callouts)
+	ctx := withPageImage(context.Background(), makeBlankVisionTestPNG(1520, 1152))
+	overview := pageOverview(ctx, callouts)
 
 	// Full-page pass: nodes == page_script -> omit page_script, attach 768px low-detail overview.
 	if _, err := backend.LocalizeScript(ctx, "zh-CN", ScriptLocalizationInput{
 		TargetLanguage: "zh-CN",
 		PageScript:     allNodes,
+		overview:       overview,
 		Nodes:          allNodes,
 	}); err != nil {
 		t.Fatalf("full-page LocalizeScript: %v", err)
@@ -452,6 +453,7 @@ func TestStage3WireOmitsDuplicatePageScriptAndUsesLowDetail768Overview(t *testin
 	if _, err := backend.LocalizeScript(ctx, "zh-CN", ScriptLocalizationInput{
 		TargetLanguage: "zh-CN",
 		PageScript:     allNodes,
+		overview:       overview,
 		Nodes:          allNodes[1:],
 		RepairMode:     true,
 	}); err != nil {

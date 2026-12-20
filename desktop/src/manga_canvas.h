@@ -32,6 +32,9 @@ struct MangaCanvasRenderDesc {
     etch::Context* ctx = nullptr;
     etch::Rect viewport_hint = {};
     const PageDomModel* dom = nullptr;
+    const std::map<size_t, TextNodeView>* draft = nullptr;
+    bool use_preview = false;
+    const etch::DecodedImage* eyedropper = nullptr;
     int selected_node_idx = -1;
     StageViewMode view_mode = StageViewMode::Split;
     bool slash_diagonal = true;
@@ -51,6 +54,7 @@ struct MangaCanvasRenderDesc {
 struct MangaCanvasInteraction {
     int selected_node_index = -1;
     bool selection_changed = false;
+    std::optional<std::array<int, 4>> sample;
     bool node_double_clicked = false;
     bool node_bbox_committed = false;
     size_t edited_index = 0u;
@@ -74,7 +78,10 @@ public:
 
     bool has_layer(PageImageLayer layer) const noexcept;
     bool set_page_layer(etch::Context* ctx, PageImageLayer layer, const etch::DecodedImage& image) noexcept;
-    bool set_composite_image(etch::Context* ctx, const std::vector<uint8_t>& bytes) noexcept;
+    void invalidate_composite(etch::Context* ctx) noexcept;
+    bool set_preview(etch::Context* ctx, const etch::DecodedImage& image) noexcept;
+    void clear_preview(etch::Context* ctx) noexcept;
+    bool has_preview() const noexcept { return bool(preview_tex_); }
 
     void set_synthetic_demo_page(etch::Context* ctx) noexcept;
 
@@ -92,6 +99,7 @@ public:
     void trigger_scan_sweep() noexcept;
     void trigger_border_flash() noexcept;
 
+    etch::LoadedTexture reader_texture(bool raw) const noexcept { return raw ? raw_tex_ : comp_tex_; }
     bool has_images() const noexcept { return static_cast<bool>(raw_tex_) || static_cast<bool>(comp_tex_) || static_cast<bool>(clean_tex_); }
     uint32_t page_width() const noexcept { return page_w_; }
     uint32_t page_height() const noexcept { return page_h_; }
@@ -114,7 +122,11 @@ private:
     etch::ShaderSurfaceId stage_shader_ = 0u;
     etch::LoadedTexture raw_tex_ = {};
     etch::LoadedTexture clean_tex_ = {};
+    void draw_draft_(const PageDomModel& dom, const std::map<size_t, TextNodeView>& edits, etch::Rect page,
+                     float sx, float sy, const StudioFonts& fonts) const;
     etch::LoadedTexture comp_tex_ = {};
+    etch::LoadedTexture preview_tex_ = {};
+    bool last_preview_ = false;
     etch::LoadedTexture fallback_tex_ = {};
     bool needs_upload_flush_ = false;
 

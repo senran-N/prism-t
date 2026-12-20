@@ -16,10 +16,11 @@ type SourceTranscription struct {
 }
 
 type RecognitionProgress struct {
-	ContextHash string                                 `json:"context_hash"`
-	Results     map[string]json.RawMessage             `json:"results"`
-	LineParts   map[string]map[int]SourceTranscription `json:"line_parts,omitempty"`
-	Perception  json.RawMessage                        `json:"perception,omitempty"`
+	ContextHash    string                                 `json:"context_hash"`
+	Results        map[string]json.RawMessage             `json:"results"`
+	LineParts      map[string]map[int]SourceTranscription `json:"line_parts,omitempty"`
+	PerceptionHash string                                 `json:"perception_hash,omitempty"`
+	Perception     json.RawMessage                        `json:"perception,omitempty"`
 }
 
 type RubyPair struct {
@@ -30,24 +31,32 @@ type RubyPair struct {
 }
 
 type StyleSpec struct {
-	Orientation           string  `json:"orientation"`
-	FontCategory          string  `json:"font_category"`
-	StrokeWidthPx         float64 `json:"stroke_width_px"`
-	StrokeModulation      float64 `json:"stroke_modulation"`
-	TremorAmplitude       float64 `json:"tremor_amplitude"`
-	SlantDeg              float64 `json:"slant_deg"`
-	FgColorRGBA           []int   `json:"fg_color_rgba"`
-	OutlineColorRGBA      []int   `json:"outline_color_rgba"`
-	OutlineWidthPx        float64 `json:"outline_width_px"`
-	OuterOutlineColorRGBA []int   `json:"outer_outline_color_rgba,omitempty"`
-	OuterOutlineWidthPx   float64 `json:"outer_outline_width_px,omitempty"`
-	BlendAlpha            float64 `json:"blend_alpha"`
-	BlendMode             string  `json:"blend_mode"`
-	InkDensityOrig        float64 `json:"ink_density_orig"`
-	HollowMode            string  `json:"hollow_mode"`
-	WeightScale           float64 `json:"weight_scale"`
-	FontWeight            int     `json:"font_weight,omitempty"`
-	SourceFontSizePx      float64 `json:"source_font_size_px"`
+	FontID                string   `json:"font_id,omitempty"`
+	TextAlign             string   `json:"text_align,omitempty"`
+	Tracking              *float64 `json:"tracking_em,omitempty"`
+	Leading               float64  `json:"leading_em,omitempty"`
+	SizeOverride          float64  `json:"size_override_px,omitempty"`
+	ManualStyle           bool     `json:"manual_style,omitempty"`
+	ManualInk             bool     `json:"manual_ink,omitempty"`
+	ManualOutline         bool     `json:"manual_outline,omitempty"`
+	Orientation           string   `json:"orientation"`
+	FontCategory          string   `json:"font_category"`
+	StrokeWidthPx         float64  `json:"stroke_width_px"`
+	StrokeModulation      float64  `json:"stroke_modulation"`
+	TremorAmplitude       float64  `json:"tremor_amplitude"`
+	SlantDeg              float64  `json:"slant_deg"`
+	FgColorRGBA           []int    `json:"fg_color_rgba"`
+	OutlineColorRGBA      []int    `json:"outline_color_rgba"`
+	OutlineWidthPx        float64  `json:"outline_width_px"`
+	OuterOutlineColorRGBA []int    `json:"outer_outline_color_rgba,omitempty"`
+	OuterOutlineWidthPx   float64  `json:"outer_outline_width_px,omitempty"`
+	BlendAlpha            float64  `json:"blend_alpha"`
+	BlendMode             string   `json:"blend_mode"`
+	InkDensityOrig        float64  `json:"ink_density_orig"`
+	HollowMode            string   `json:"hollow_mode"`
+	WeightScale           float64  `json:"weight_scale"`
+	FontWeight            int      `json:"font_weight,omitempty"`
+	SourceFontSizePx      float64  `json:"source_font_size_px"`
 }
 
 type GlyphBox struct {

@@ -15,20 +15,18 @@ import (
 )
 
 type sourceImportRequest struct {
-	SourceKind        string             `json:"source_kind"`
-	WorkTitle         string             `json:"work_title"`
-	ChapterTitle      string             `json:"chapter_title"`
-	FormatProfile     string             `json:"format_profile"`
-	TargetLang        string             `json:"target_lang"`
-	AnalyzeOnly       bool               `json:"analyze_only"`
-	MangaDexChapterID string             `json:"mangadex_chapter_id"`
-	DataSaver         bool               `json:"data_saver"`
-	ArchiveURL        string             `json:"archive_url"`
-	DirectInput       string             `json:"direct_input"`
-	Pages             []source.PageAsset `json:"pages"`
-	Headers           map[string]string  `json:"headers"`
-	SourceID          int64              `json:"source_id"`
-	MaxPages          int                `json:"max_pages"`
+	SourceKind    string             `json:"source_kind"`
+	WorkTitle     string             `json:"work_title"`
+	ChapterTitle  string             `json:"chapter_title"`
+	FormatProfile string             `json:"format_profile"`
+	TargetLang    string             `json:"target_lang"`
+	AnalyzeOnly   bool               `json:"analyze_only"`
+	ArchiveURL    string             `json:"archive_url"`
+	DirectInput   string             `json:"direct_input"`
+	Pages         []source.PageAsset `json:"pages"`
+	Headers       map[string]string  `json:"headers"`
+	SourceID      int64              `json:"source_id"`
+	MaxPages      int                `json:"max_pages"`
 }
 
 func (r *sourceImportRequest) entryURL() string {
@@ -37,9 +35,6 @@ func (r *sourceImportRequest) entryURL() string {
 	}
 	if len(r.Pages) > 0 {
 		return r.Pages[0].URL
-	}
-	if r.MangaDexChapterID != "" {
-		return source.DefaultMangaDexBase
 	}
 	return r.DirectInput
 }
@@ -52,12 +47,6 @@ func (r *sourceImportRequest) selection(ctx context.Context, client *source.Clie
 		selected.ArchiveURL = strings.TrimSpace(r.ArchiveURL)
 	case len(r.Pages) > 0:
 		selected.Pages = r.Pages
-	case r.MangaDexChapterID != "":
-		pages, err := client.ResolveMangaDexChapterPages(ctx, r.MangaDexChapterID, r.DataSaver)
-		if err != nil {
-			return selected, err
-		}
-		selected.Pages, selected.SourceKind = pages, "mangadex"
 	default:
 		input := strings.TrimSpace(r.DirectInput)
 		if input == "" {
@@ -67,7 +56,7 @@ func (r *sourceImportRequest) selection(ctx context.Context, client *source.Clie
 			return selected, apperr.New(400, "invalid_request", "select a chapter, an archive, or a list of images")
 		}
 		var err error
-		selected, err = client.BrowseDirect(ctx, input, nil, source.BrowseOptions{DataSaver: r.DataSaver})
+		selected, err = client.ResolveDirectInput(ctx, input, nil)
 		if err != nil {
 			return selected, err
 		}
@@ -119,9 +108,6 @@ func (r *sourceImportRequest) options(selected source.BrowseResult, saved store.
 	if opts.FormatProfile == "" {
 		opts.FormatProfile = "auto"
 	}
-	if opts.FormatProfile == "auto" && selected.SourceKind == "webtoon" {
-		opts.FormatProfile = "webtoon_vertical"
-	}
 	if opts.WorkTitle == "" {
 		opts.WorkTitle = selected.WorkTitle
 	}
@@ -133,9 +119,6 @@ func (r *sourceImportRequest) options(selected source.BrowseResult, saved store.
 	}
 	if opts.ChapterTitle == "" {
 		opts.ChapterTitle = selected.Title
-	}
-	if opts.ChapterTitle == "" {
-		opts.ChapterTitle = r.MangaDexChapterID
 	}
 	location := selected.ArchiveURL
 	if location == "" && len(selected.Pages) > 0 {

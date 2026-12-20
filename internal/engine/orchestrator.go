@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"prism-t/internal/apperr"
 	"prism-t/internal/archive"
 	"prism-t/internal/config"
 	"prism-t/internal/dom"
@@ -23,11 +24,21 @@ import (
 	"prism-t/internal/store"
 )
 
+// PageOperators is the compute boundary used by imports and edits. Process
+// supervision and health checks belong to the daemon, outside this pipeline.
+type PageOperators interface {
+	CheckSeam(ctx context.Context, top, bottom []byte) (bool, error)
+	Analyze(ctx context.Context, raw, ref []byte, profile string, slices []dom.SeamSlice, recognize bool) (AnalyzeResponse, error)
+	DetectLayout(ctx context.Context, raw, ref []byte, profile string, slices []dom.SeamSlice, recognize bool) (DetectLayoutResponse, error)
+	RestorePage(ctx context.Context, token string, raw, ref []byte, profile string, slices []dom.SeamSlice, recognize bool, excluded []string) (AnalyzeResponse, error)
+	Render(ctx context.Context, raw []byte, page dom.PageDOM, lang string) (RenderResponse, error)
+}
+
 type Orchestrator struct {
 	mu       sync.RWMutex
 	cfg      config.Config
 	store    *store.Store
-	client   *Client
+	client   PageOperators
 	compiler *narrative.Compiler
 }
 
@@ -73,16 +84,42 @@ func (opts TranslateBatchOptions) retainedResult(result TranslatedUnitResult) Tr
 	return result
 }
 
+const maxCanvasHeight = 16384
 const renderPendingStatus = "render_pending"
 
-func analysisStorageStatus(analyzeOnly bool) string {
-	if analyzeOnly {
-		return "analyzed"
+// Persist the layout before any network-bound narrative work. Imports and streams
+// use the same page revision and the same operator protocol.
+func (o *Orchestrator) detectAndSave(ctx context.Context, workID int64, idx int, u archive.VirtualUnit, ref []byte, opts TranslateBatchOptions, recognize bool) (int64, string, dom.PageDOM, error) {
+	det, err := o.client.DetectLayout(ctx, u.PNGBytes, ref, opts.FormatProfile, u.SeamSlices, recognize)
+	if err != nil {
+		return 0, "", dom.PageDOM{}, fmt.Errorf("detect layout %s: %w", u.Name, err)
 	}
-	return "translation_pending"
+	adaptTargetTypography(&det.DOM, opts.TargetLang)
+	id, err := o.store.SavePage(ctx, workID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, det.DOM, u.PNGBytes, []byte{}, "layout_detected")
+	if err != nil {
+		return 0, "", dom.PageDOM{}, fmt.Errorf("save layout %s: %w", u.Name, err)
+	}
+	return id, det.LayoutToken, det.DOM, nil
 }
 
-func NewOrchestrator(cfg config.Config, st *store.Store, client *Client, comp *narrative.Compiler) *Orchestrator {
+func (o *Orchestrator) analyzeAndSave(ctx context.Context, workID int64, idx int, u archive.VirtualUnit, ref []byte, opts TranslateBatchOptions, recognize bool) (TranslatedUnitResult, error) {
+	resp, err := o.client.Analyze(ctx, u.PNGBytes, ref, opts.FormatProfile, u.SeamSlices, recognize)
+	if err != nil {
+		return TranslatedUnitResult{}, fmt.Errorf("analyze %s: %w", u.Name, err)
+	}
+	adaptTargetTypography(&resp.DOM, opts.TargetLang)
+	preview, err := base64.StdEncoding.DecodeString(resp.CleanPreviewPNGB64)
+	if err != nil {
+		return TranslatedUnitResult{}, fmt.Errorf("decode analysis %s: %w", u.Name, err)
+	}
+	id, err := o.store.SavePage(ctx, workID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, resp.DOM, u.PNGBytes, preview, "analyzed")
+	if err != nil {
+		return TranslatedUnitResult{}, fmt.Errorf("save analysis %s: %w", u.Name, err)
+	}
+	return TranslatedUnitResult{PageID: id, Filename: u.Name, DOM: resp.DOM, CompositePNG: preview}, nil
+}
+
+func NewOrchestrator(cfg config.Config, st *store.Store, client PageOperators, comp *narrative.Compiler) *Orchestrator {
 	return &Orchestrator{
 		cfg:      cfg,
 		store:    st,
@@ -139,13 +176,11 @@ func (o *Orchestrator) TranslatePages(
 		return store.Work{}, nil, err
 	}
 
-	// Build seamless Virtual Continuous Canvases when Webtoon slice boundaries bisect active bubbles/panels!
-	units, err := archive.BuildVirtualUnits(inputPages, 16384, func(topPNG, botPNG []byte) bool {
+	units, err := archive.BuildVirtualUnits(inputPages, maxCanvasHeight, func(topPNG, botPNG []byte) (bool, error) {
 		if !allowSeamStitch(opts.FormatProfile) {
-			return false
+			return false, nil
 		}
-		stitch, sErr := o.client.CheckSeam(ctx, topPNG, botPNG)
-		return sErr == nil && stitch
+		return o.client.CheckSeam(ctx, topPNG, botPNG)
 	})
 	if err != nil {
 		return store.Work{}, nil, fmt.Errorf("build virtual units: %w", err)
@@ -159,300 +194,115 @@ func (o *Orchestrator) TranslatePages(
 
 	refPerUnit := resolveRefPNGsForUnits(inputPages, units, opts.RefPages)
 
-	type unitPipelineState struct {
-		layoutReady  chan struct{}
-		restoreDone  chan struct{}
-		usedFallback bool
-		layoutToken  string
-		pageID       int64
-		layoutDOM    dom.PageDOM
-		layoutErr    error
-		anaResp      AnalyzeResponse
-		restoreResp  AnalyzeResponse
-		restoreErr   error
+	maxConc := min(max(1, cfg.MaxConcurrency), len(units))
+	if opts.AnalyzeOnly {
+		results, err := o.analyzeUnits(ctx, work, units, refPerUnit, opts, maxConc)
+		return work, results, err
 	}
-	states := make([]*unitPipelineState, len(units))
-	for i := range units {
-		states[i] = &unitPipelineState{
-			layoutReady: make(chan struct{}),
-			restoreDone: make(chan struct{}),
+	if len(units) == 1 {
+		res, err := o.translateSinglePageScriptPipeline(ctx, work, units[0], refPerUnit[0], opts, !cfg.LLMVision)
+		if err != nil {
+			return work, nil, err
 		}
+		return work, []TranslatedUnitResult{res}, nil
 	}
-
-	maxConc := cfg.MaxConcurrency
-	if maxConc < 1 {
-		maxConc = 1
-	}
-	if maxConc > len(units) {
-		maxConc = len(units)
-	}
-
-	recognizeText := opts.AnalyzeOnly || !cfg.LLMVision
-	skipSourceOCR := !recognizeText && o.compiler.SupportsScriptPipeline()
 	const chapterPlanWindowSize = 10
-	if !opts.AnalyzeOnly && o.compiler.SupportsScriptPipeline() {
-		if len(units) >= 2 {
-			results, wErr := o.translatePagesWindowed(ctx, work, units, refPerUnit, opts, maxConc, recognizeText, skipSourceOCR, chapterPlanWindowSize)
-			return work, results, wErr
-		}
-		if len(units) == 1 {
-			res, sErr := o.translateSinglePageScriptPipeline(ctx, work, units[0], refPerUnit[0], opts, recognizeText, skipSourceOCR)
-			if sErr != nil {
-				return work, nil, sErr
-			}
-			return work, []TranslatedUnitResult{res}, nil
-		}
-	}
+	results, err := o.translatePagesWindowed(ctx, work, units, refPerUnit, opts, maxConc, !cfg.LLMVision, chapterPlanWindowSize)
+	return work, results, err
+}
 
-	var completedUnits atomic.Int32
-	workerCtx, cancelWorkers := context.WithCancel(ctx)
+// Analysis has no translation or rendering stage. Persist the clean preview
+// once, then release results in input order regardless of worker completion.
+func (o *Orchestrator) analyzeUnits(ctx context.Context, work store.Work, units []archive.VirtualUnit, refs [][]byte, opts TranslateBatchOptions, workers int) ([]TranslatedUnitResult, error) {
+	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	defer func() {
-		cancelWorkers()
-		wg.Wait()
-	}()
-
-	// Dispatch units strictly in page order (0, 1, ..., N-1) to a fixed worker pool
-	// so max_concurrency=1 never suffers head-of-line starvation by running page 12 before page 0.
-	workCh := make(chan int, len(units))
-	for idx := range units {
-		workCh <- idx
+	defer wg.Wait()
+	defer cancel()
+	results := make([]TranslatedUnitResult, len(units))
+	done := make([]chan error, len(units))
+	jobs := make(chan int, len(units))
+	for i := range units {
+		done[i] = make(chan error, 1)
+		jobs <- i
 	}
-	close(workCh)
-
-	for w := 0; w < maxConc; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range workCh {
-				u := units[i]
-				refPNG := refPerUnit[i]
-				state := states[i]
-
-				if workerCtx.Err() != nil {
-					state.layoutErr = workerCtx.Err()
-					close(state.layoutReady)
-					close(state.restoreDone)
-					continue
-				}
-
-				emitProgress(opts, TranslateProgressEvent{
-					Stage:          "analyzing",
-					TotalUnits:     len(units),
-					CompletedUnits: int(completedUnits.Load()),
-					UnitIndex:      i,
-					Filename:       u.Name,
-					Message:        fmt.Sprintf("正在分析与物理去字 (%d/%d): %s", i+1, len(units), u.Name),
-				})
-
-				runFallbackAnalyze := func() {
-					resp, aErr := o.client.Analyze(workerCtx, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText)
-					if aErr != nil {
-						state.layoutErr = fmt.Errorf("analyze %s: %w", u.Name, aErr)
-						close(state.layoutReady)
-						close(state.restoreDone)
-						return
-					}
-					pd := resp.DOM
-					adaptTargetTypography(&pd, opts.TargetLang)
-					preview, decodeErr := base64.StdEncoding.DecodeString(resp.CleanPreviewPNGB64)
-					if decodeErr != nil {
-						state.layoutErr = fmt.Errorf("decode analysis %s: %w", u.Name, decodeErr)
-						close(state.layoutReady)
-						close(state.restoreDone)
-						return
-					}
-					pageID, saveErr := o.store.SavePage(workerCtx, work.ID, opts.ChapterTitle, i, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, analysisStorageStatus(opts.AnalyzeOnly))
-					if saveErr != nil {
-						state.layoutErr = fmt.Errorf("save analysis %s: %w", u.Name, saveErr)
-						close(state.layoutReady)
-						close(state.restoreDone)
-						return
-					}
-					state.usedFallback = true
-					state.pageID = pageID
-					state.anaResp = resp
-					state.layoutDOM = pd
-					close(state.layoutReady)
-					close(state.restoreDone)
-					emitProgress(opts, TranslateProgressEvent{
-						Stage:          "analyzed",
-						TotalUnits:     len(units),
-						CompletedUnits: int(completedUnits.Load()),
-						UnitIndex:      i,
-						Filename:       u.Name,
-						Message:        fmt.Sprintf("完成物理反编译 (%d/%d): %s", i+1, len(units), u.Name),
-					})
-				}
-
-				if opts.AnalyzeOnly {
-					runFallbackAnalyze()
-					continue
-				}
-
-				detResp, dErr := o.client.DetectLayout(workerCtx, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText, skipSourceOCR)
-				if dErr != nil {
-					if IsEndpointNotFound(dErr) {
-						runFallbackAnalyze()
-						continue
-					}
-					state.layoutErr = fmt.Errorf("detect layout %s: %w", u.Name, dErr)
-					close(state.layoutReady)
-					close(state.restoreDone)
-					continue
-				}
-
-				layoutDOM := detResp.DOM
-				adaptTargetTypography(&layoutDOM, opts.TargetLang)
-				pageID, saveErr := o.store.SavePage(workerCtx, work.ID, opts.ChapterTitle, i, u.Name, u.Blake3Hash, layoutDOM, u.PNGBytes, []byte{}, "layout_detected")
-				if saveErr != nil {
-					state.layoutErr = fmt.Errorf("save layout %s: %w", u.Name, saveErr)
-					close(state.layoutReady)
-					close(state.restoreDone)
-					continue
-				}
-				state.pageID = pageID
-				state.layoutToken = detResp.LayoutToken
-				state.layoutDOM = layoutDOM
-				close(state.layoutReady)
-
-				resResp, rErr := o.client.RestorePage(workerCtx, detResp.LayoutToken, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText, collectExcludedNodeIDs(layoutDOM))
-				if rErr != nil {
-					state.restoreErr = fmt.Errorf("restore page %s: %w", u.Name, rErr)
-				} else {
-					adaptTargetTypography(&resResp.DOM, opts.TargetLang)
-					state.restoreResp = resResp
-				}
-				close(state.restoreDone)
-				if rErr == nil {
-					emitProgress(opts, TranslateProgressEvent{
-						Stage:          "analyzed",
-						TotalUnits:     len(units),
-						CompletedUnits: int(completedUnits.Load()),
-						UnitIndex:      i,
-						Filename:       u.Name,
-						Message:        fmt.Sprintf("完成物理反编译 (%d/%d): %s", i+1, len(units), u.Name),
-					})
-				}
-			}
-		}()
+	close(jobs)
+	var completed atomic.Int32
+	analyze := func(i int) error {
+		u := units[i]
+		emitProgress(opts, TranslateProgressEvent{
+			Stage:          "analyzing",
+			TotalUnits:     len(units),
+			CompletedUnits: int(completed.Load()),
+			UnitIndex:      i,
+			Filename:       u.Name,
+			Message:        fmt.Sprintf("正在分析与物理去字 (%d/%d): %s", i+1, len(units), u.Name),
+		})
+		result, err := o.analyzeAndSave(ctx, work.ID, i, u, refs[i], opts, true)
+		if err != nil {
+			return err
+		}
+		emitProgress(opts, TranslateProgressEvent{
+			Stage:          "analyzed",
+			TotalUnits:     len(units),
+			CompletedUnits: int(completed.Load()),
+			UnitIndex:      i,
+			Filename:       u.Name,
+			Message:        fmt.Sprintf("完成物理反编译 (%d/%d): %s", i+1, len(units), u.Name),
+		})
+		entries, err := archive.SliceCompositePNG(result.CompositePNG, u.SeamSlices, u.Name)
+		if err != nil {
+			return fmt.Errorf("slice clean preview %s: %w", u.Name, err)
+		}
+		result.SliceEntries = entries
+		if opts.OnPageDone == nil {
+			result = opts.retainedResult(result)
+		}
+		results[i] = result
+		return nil
 	}
-
-	results := make([]TranslatedUnitResult, 0, len(units))
-	for idx := range units {
-		unit := units[idx]
-		st := states[idx]
-		<-st.layoutReady
-		if st.layoutErr != nil {
-			<-st.restoreDone
-			return work, nil, st.layoutErr
-		}
-		pageDOM := st.layoutDOM
-		pageID := st.pageID
-		pageStatus := "analyzed"
-		if !opts.AnalyzeOnly {
-			emitProgress(opts, TranslateProgressEvent{
-				Stage:          "translating",
-				TotalUnits:     len(units),
-				CompletedUnits: int(completedUnits.Load()),
-				UnitIndex:      idx,
-				Filename:       unit.Name,
-				Message:        fmt.Sprintf("正在进行剧本本地化与润色 (%d/%d): %s", idx+1, len(units), unit.Name),
-			})
-			compileErr := o.compiler.CompilePageTranslations(ctx, o.store, work.ID, opts.ChapterTitle, idx, opts.TargetLang, &pageDOM, unit.PNGBytes)
-			<-st.restoreDone
-			if compileErr != nil {
-				return work, nil, o.recordFailedCompilation(ctx, unit.Name, pageID, pageDOM, st.restoreResp, compileErr, st.restoreErr, st.usedFallback)
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				done[i] <- analyze(i)
 			}
-			if st.restoreErr != nil {
-				return work, nil, st.restoreErr
-			}
-			restored := st.restoreResp.DOM
-			if st.usedFallback {
-				restored = st.anaResp.DOM
-			}
-			pageDOM, err = o.finishRestoration(ctx, unit, refPerUnit[idx], opts, st.layoutToken, recognizeText, restored, pageDOM)
+		})
+	}
+	for i, ch := range done {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case err := <-ch:
 			if err != nil {
-				return work, nil, err
-			}
-			pageStatus = "translated"
-			if err := o.store.UpdatePageDOMAndStatus(ctx, pageID, pageDOM, []byte{}, renderPendingStatus); err != nil {
-				return work, nil, err
-			}
-		} else {
-			<-st.restoreDone
-		}
-
-		var compBytes []byte
-		var sliceOutputs []archive.OutputEntry
-		if opts.AnalyzeOnly {
-			cleanBytes, dErr := base64.StdEncoding.DecodeString(st.anaResp.CleanPreviewPNGB64)
-			if dErr != nil {
-				return work, nil, fmt.Errorf("decode clean preview PNG: %w", dErr)
-			}
-			compBytes = cleanBytes
-			sliceOutputs, err = archive.SliceCompositePNG(compBytes, unit.SeamSlices, unit.Name)
-			if err != nil {
-				return work, nil, fmt.Errorf("slice clean preview %s: %w", unit.Name, err)
-			}
-			if err := o.store.UpdatePageDOMAndStatus(ctx, pageID, pageDOM, compBytes, pageStatus); err != nil {
-				return work, nil, fmt.Errorf("save page %s: %w", unit.Name, err)
-			}
-		} else {
-			emitProgress(opts, TranslateProgressEvent{
-				Stage:          "rendering",
-				TotalUnits:     len(units),
-				CompletedUnits: int(completedUnits.Load()),
-				UnitIndex:      idx,
-				Filename:       unit.Name,
-				Message:        fmt.Sprintf("正在进行 SDF 嵌字与无缝回贴 (%d/%d): %s", idx+1, len(units), unit.Name),
-			})
-			renResp, rErr := o.client.Render(ctx, unit.PNGBytes, pageDOM, opts.TargetLang)
-			if rErr != nil {
-				return work, nil, fmt.Errorf("render %s: %w", unit.Name, rErr)
-			}
-			renResp = o.applyRenderFeedbackCompression(ctx, work.ID, opts.ChapterTitle, idx, opts.TargetLang, unit.PNGBytes, renResp)
-			pageDOM = renResp.DOM
-			var dErr error
-			compBytes, sliceOutputs, dErr = decodeRenderSlices(renResp, unit.SeamSlices, unit.Name)
-			if dErr != nil {
-				return work, nil, dErr
-			}
-			if err := o.store.UpdatePageDOMAndStatus(ctx, pageID, pageDOM, compBytes, pageStatus); err != nil {
-				return work, nil, fmt.Errorf("save page %s: %w", unit.Name, err)
+				return nil, err
 			}
 		}
-
-		doneCount := int(completedUnits.Add(1))
+		if opts.OnPageDone != nil {
+			if err := opts.OnPageDone(results[i]); err != nil {
+				return nil, err
+			}
+			results[i] = opts.retainedResult(results[i])
+		}
+		count := int(completed.Add(1))
 		emitProgress(opts, TranslateProgressEvent{
 			Stage:          "page_done",
 			WorkID:         work.ID,
 			TotalUnits:     len(units),
-			CompletedUnits: doneCount,
-			UnitIndex:      idx,
-			Filename:       unit.Name,
-			PageID:         pageID,
-			Message:        fmt.Sprintf("已完成 (%d/%d): %s", doneCount, len(units), unit.Name),
+			CompletedUnits: count,
+			UnitIndex:      i,
+			Filename:       units[i].Name,
+			PageID:         results[i].PageID,
+			Message:        fmt.Sprintf("已完成 (%d/%d): %s", count, len(units), units[i].Name),
 		})
-
-		results = append(results, opts.retainedResult(TranslatedUnitResult{
-			PageID:       pageID,
-			Filename:     unit.Name,
-			CompositePNG: compBytes,
-			SliceEntries: sliceOutputs,
-			DOM:          pageDOM,
-		}))
-		states[idx] = nil
-		units[idx].PNGBytes = nil
+		units[i].PNGBytes = nil
 	}
-
-	return work, results, nil
+	return results, nil
 }
 
-// translateSinglePageScriptPipeline eliminates double RestorePage and blocking Stage-2
-// latency on single-page imports: DetectLayout -> Stage 1 PerceivePageDOM ->
-// parallel(single-pass RestorePage with exact Stage-1 excludeIDs, Stage 3 LocalizeScript
-// with AlreadyPerceived+SkipChapterPlan, and Stage 2 PlanChapterWindow).
+// Perception chooses the regions to preserve. Restoration, chapter planning and
+// localization can then run concurrently.
 func (o *Orchestrator) translateSinglePageScriptPipeline(
 	ctx context.Context,
 	work store.Work,
@@ -460,7 +310,6 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 	refPNG []byte,
 	opts TranslateBatchOptions,
 	recognizeText bool,
-	skipSourceOCR bool,
 ) (TranslatedUnitResult, error) {
 	emitProgress(opts, TranslateProgressEvent{
 		Stage:          "analyzing",
@@ -471,54 +320,9 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 		Message:        fmt.Sprintf("正在版面检测 (1/1): %s", unit.Name),
 	})
 
-	var (
-		usedFallback bool
-		layoutToken  string
-		pageID       int64
-		layoutDOM    dom.PageDOM
-		anaResp      AnalyzeResponse
-	)
-
-	detResp, dErr := o.client.DetectLayout(ctx, unit.PNGBytes, refPNG, opts.FormatProfile, unit.SeamSlices, recognizeText, skipSourceOCR)
-	if dErr != nil {
-		if !IsEndpointNotFound(dErr) {
-			return TranslatedUnitResult{}, fmt.Errorf("detect layout %s: %w", unit.Name, dErr)
-		}
-		resp, aErr := o.client.Analyze(ctx, unit.PNGBytes, refPNG, opts.FormatProfile, unit.SeamSlices, recognizeText)
-		if aErr != nil {
-			return TranslatedUnitResult{}, fmt.Errorf("analyze %s: %w", unit.Name, aErr)
-		}
-		pd := resp.DOM
-		adaptTargetTypography(&pd, opts.TargetLang)
-		preview, decErr := base64.StdEncoding.DecodeString(resp.CleanPreviewPNGB64)
-		if decErr != nil {
-			return TranslatedUnitResult{}, fmt.Errorf("decode analysis %s: %w", unit.Name, decErr)
-		}
-		pid, sErr := o.store.SavePage(ctx, work.ID, opts.ChapterTitle, 0, unit.Name, unit.Blake3Hash, pd, unit.PNGBytes, preview, "translation_pending")
-		if sErr != nil {
-			return TranslatedUnitResult{}, fmt.Errorf("save analysis %s: %w", unit.Name, sErr)
-		}
-		usedFallback = true
-		pageID = pid
-		anaResp = resp
-		layoutDOM = pd
-		emitProgress(opts, TranslateProgressEvent{
-			Stage:          "analyzed",
-			TotalUnits:     1,
-			CompletedUnits: 0,
-			UnitIndex:      0,
-			Filename:       unit.Name,
-			Message:        fmt.Sprintf("完成物理反编译 (1/1): %s", unit.Name),
-		})
-	} else {
-		layoutDOM = detResp.DOM
-		adaptTargetTypography(&layoutDOM, opts.TargetLang)
-		pid, sErr := o.store.SavePage(ctx, work.ID, opts.ChapterTitle, 0, unit.Name, unit.Blake3Hash, layoutDOM, unit.PNGBytes, []byte{}, "layout_detected")
-		if sErr != nil {
-			return TranslatedUnitResult{}, fmt.Errorf("save layout %s: %w", unit.Name, sErr)
-		}
-		pageID = pid
-		layoutToken = detResp.LayoutToken
+	pageID, layoutToken, layoutDOM, err := o.detectAndSave(ctx, work.ID, 0, unit, refPNG, opts, recognizeText)
+	if err != nil {
+		return TranslatedUnitResult{}, err
 	}
 
 	emitProgress(opts, TranslateProgressEvent{
@@ -531,16 +335,12 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 	})
 	perceiveCtx := narrative.WithPageCompileOptions(ctx, narrative.PageCompileOptions{TargetLang: opts.TargetLang})
 	if pErr := o.compiler.PerceivePageDOM(perceiveCtx, o.store, work.ID, opts.ChapterTitle, 0, &layoutDOM, unit.PNGBytes); pErr != nil {
-		if usedFallback {
-			return TranslatedUnitResult{}, o.recordFailedCompilation(ctx, unit.Name, pageID, layoutDOM, anaResp, pErr, nil, true)
-		}
 		return TranslatedUnitResult{}, fmt.Errorf("compile narrative %s: %w", unit.Name, pErr)
 	}
 
 	excludeIDs := collectExcludedNodeIDs(layoutDOM)
 
 	snap := narrative.BuildPageScriptSnapshot(0, unit.Name, &layoutDOM)
-	isManualProbe := len(layoutDOM.Nodes) == 1 && layoutDOM.Nodes[0].ID == "manual_probe"
 
 	stage3DOM := layoutDOM
 	stage3DOM.Nodes = slices.Clone(layoutDOM.Nodes)
@@ -549,33 +349,29 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 	restoreDone := make(chan struct{})
 	var restoreResp AnalyzeResponse
 	var restoreErr error
-	if usedFallback {
-		close(restoreDone)
-	} else {
-		go func() {
-			defer close(restoreDone)
-			resResp, rErr := o.client.RestorePage(ctx, layoutToken, unit.PNGBytes, refPNG, opts.FormatProfile, unit.SeamSlices, recognizeText, excludeIDs)
-			if rErr != nil {
-				restoreErr = fmt.Errorf("restore page %s: %w", unit.Name, rErr)
-				return
-			}
-			adaptTargetTypography(&resResp.DOM, opts.TargetLang)
-			restoreResp = resResp
-			emitProgress(opts, TranslateProgressEvent{
-				Stage:          "analyzed",
-				TotalUnits:     1,
-				CompletedUnits: 0,
-				UnitIndex:      0,
-				Filename:       unit.Name,
-				Message:        fmt.Sprintf("完成物理去字 (1/1): %s", unit.Name),
-			})
-		}()
-	}
+	go func() {
+		defer close(restoreDone)
+		resResp, rErr := o.client.RestorePage(ctx, layoutToken, unit.PNGBytes, refPNG, opts.FormatProfile, unit.SeamSlices, recognizeText, excludeIDs)
+		if rErr != nil {
+			restoreErr = fmt.Errorf("restore page %s: %w", unit.Name, rErr)
+			return
+		}
+		adaptTargetTypography(&resResp.DOM, opts.TargetLang)
+		restoreResp = resResp
+		emitProgress(opts, TranslateProgressEvent{
+			Stage:          "analyzed",
+			TotalUnits:     1,
+			CompletedUnits: 0,
+			UnitIndex:      0,
+			Filename:       unit.Name,
+			Message:        fmt.Sprintf("完成物理去字 (1/1): %s", unit.Name),
+		})
+	}()
 
 	planCtx, cancelPlan := context.WithCancel(ctx)
 	planDone := make(chan struct{})
 	var planErr error
-	if len(snap.Lines) == 0 || isManualProbe {
+	if len(snap.Lines) == 0 {
 		close(planDone)
 	} else {
 		go func() {
@@ -583,16 +379,7 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 			_, planErr = o.compiler.PlanChapterWindow(planCtx, o.store, work.ID, opts.ChapterTitle, opts.TargetLang, []narrative.PageScriptSnapshot{snap})
 		}()
 	}
-	planJoined := false
-	defer func() {
-		if !planJoined {
-			cancelPlan()
-			<-planDone
-		} else {
-			cancelPlan()
-		}
-		<-restoreDone
-	}()
+	defer func() { cancelPlan(); <-planDone }()
 
 	emitProgress(opts, TranslateProgressEvent{
 		Stage:          "translating",
@@ -609,17 +396,13 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 	stage3Err := o.compiler.CompilePageTranslations(compileCtx, o.store, work.ID, opts.ChapterTitle, 0, opts.TargetLang, &stage3DOM, unit.PNGBytes)
 	<-restoreDone
 	if stage3Err != nil {
-		return TranslatedUnitResult{}, o.recordFailedCompilation(ctx, unit.Name, pageID, stage3DOM, restoreResp, stage3Err, restoreErr, usedFallback)
+		return TranslatedUnitResult{}, o.recordFailedCompilation(ctx, unit.Name, pageID, stage3DOM, restoreResp, stage3Err, restoreErr)
 	}
 	if restoreErr != nil {
 		return TranslatedUnitResult{}, restoreErr
 	}
 
-	restored := restoreResp.DOM
-	if usedFallback {
-		restored = anaResp.DOM
-	}
-	pageDOM, err := o.finishRestoration(ctx, unit, refPNG, opts, layoutToken, recognizeText, restored, stage3DOM)
+	pageDOM, err := o.finishRestoration(ctx, unit, refPNG, opts, layoutToken, recognizeText, restoreResp.DOM, stage3DOM)
 	if err != nil {
 		return TranslatedUnitResult{}, err
 	}
@@ -650,7 +433,6 @@ func (o *Orchestrator) translateSinglePageScriptPipeline(
 	}
 
 	<-planDone
-	planJoined = true
 	if planErr != nil && ctx.Err() == nil {
 		log.Printf("[orchestrator] single-page Stage-2 chapter plan failed (%s): %v", unit.Name, planErr)
 	}
@@ -693,7 +475,6 @@ func (o *Orchestrator) translatePagesWindowed(
 	opts TranslateBatchOptions,
 	gpuConc int,
 	recognizeText bool,
-	skipSourceOCR bool,
 	windowSize int,
 ) ([]TranslatedUnitResult, error) {
 	llmMaxConc := o.Config().LLMMaxConcurrency
@@ -705,20 +486,18 @@ func (o *Orchestrator) translatePagesWindowed(
 	}
 
 	type winPageState struct {
-		layoutReady  chan struct{}
-		restoreDone  chan struct{}
-		stage3Done   chan struct{}
-		usedFallback bool
-		layoutToken  string
-		pageID       int64
-		layoutDOM    dom.PageDOM
-		stage3DOM    dom.PageDOM
-		layoutErr    error
-		perceiveErr  error
-		restoreErr   error
-		stage3Err    error
-		anaResp      AnalyzeResponse
-		restoreResp  AnalyzeResponse
+		layoutReady chan struct{}
+		restoreDone chan struct{}
+		stage3Done  chan struct{}
+		layoutToken string
+		pageID      int64
+		layoutDOM   dom.PageDOM
+		stage3DOM   dom.PageDOM
+		layoutErr   error
+		perceiveErr error
+		restoreErr  error
+		stage3Err   error
+		restoreResp AnalyzeResponse
 	}
 	type restoreJob struct {
 		localIdx   int
@@ -780,59 +559,11 @@ func (o *Orchestrator) translatePagesWindowed(
 						Message:        fmt.Sprintf("正在版面检测 (%d/%d): %s", idx+1, len(units), u.Name),
 					})
 
-					detResp, dErr := o.client.DetectLayout(winCtx, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText, skipSourceOCR)
-					if dErr != nil {
-						if IsEndpointNotFound(dErr) {
-							resp, aErr := o.client.Analyze(winCtx, u.PNGBytes, refPNG, opts.FormatProfile, u.SeamSlices, recognizeText)
-							if aErr != nil {
-								st.layoutErr = fmt.Errorf("analyze %s: %w", u.Name, aErr)
-								close(st.layoutReady)
-								close(st.restoreDone)
-								continue
-							}
-							pd := resp.DOM
-							adaptTargetTypography(&pd, opts.TargetLang)
-							preview, decErr := base64.StdEncoding.DecodeString(resp.CleanPreviewPNGB64)
-							if decErr != nil {
-								st.layoutErr = fmt.Errorf("decode analysis %s: %w", u.Name, decErr)
-								close(st.layoutReady)
-								close(st.restoreDone)
-								continue
-							}
-							pid, sErr := o.store.SavePage(winCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, "translation_pending")
-							if sErr != nil {
-								st.layoutErr = fmt.Errorf("save analysis %s: %w", u.Name, sErr)
-								close(st.layoutReady)
-								close(st.restoreDone)
-								continue
-							}
-							st.usedFallback = true
-							st.pageID = pid
-							st.anaResp = resp
-							st.layoutDOM = pd
-							close(st.layoutReady)
-							close(st.restoreDone)
-							continue
-						}
-						st.layoutErr = fmt.Errorf("detect layout %s: %w", u.Name, dErr)
-						close(st.layoutReady)
-						close(st.restoreDone)
-						continue
-					}
-
-					layoutDOM := detResp.DOM
-					adaptTargetTypography(&layoutDOM, opts.TargetLang)
-					pid, sErr := o.store.SavePage(winCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, layoutDOM, u.PNGBytes, []byte{}, "layout_detected")
-					if sErr != nil {
-						st.layoutErr = fmt.Errorf("save layout %s: %w", u.Name, sErr)
-						close(st.layoutReady)
-						close(st.restoreDone)
-						continue
-					}
-					st.pageID = pid
-					st.layoutToken = detResp.LayoutToken
-					st.layoutDOM = layoutDOM
+					st.pageID, st.layoutToken, st.layoutDOM, st.layoutErr = o.detectAndSave(winCtx, work.ID, idx, u, refPNG, opts, recognizeText)
 					close(st.layoutReady)
+					if st.layoutErr != nil {
+						close(st.restoreDone)
+					}
 				}
 			}()
 		}
@@ -902,9 +633,7 @@ func (o *Orchestrator) translatePagesWindowed(
 					}
 					if winCtx.Err() != nil {
 						st.perceiveErr = winCtx.Err()
-						if !st.usedFallback {
-							close(st.restoreDone)
-						}
+						close(st.restoreDone)
 						continue
 					}
 					emitProgress(opts, TranslateProgressEvent{
@@ -918,15 +647,11 @@ func (o *Orchestrator) translatePagesWindowed(
 					perceiveCtx := narrative.WithPageCompileOptions(winCtx, narrative.PageCompileOptions{TargetLang: opts.TargetLang})
 					if pErr := o.compiler.PerceivePageDOM(perceiveCtx, o.store, work.ID, opts.ChapterTitle, idx, &st.layoutDOM, u.PNGBytes); pErr != nil {
 						st.perceiveErr = pErr
-						if !st.usedFallback {
-							close(st.restoreDone)
-						}
+						close(st.restoreDone)
 						cancelWin()
 						continue
 					}
-					if !st.usedFallback {
-						restoreCh <- restoreJob{localIdx: li, excludeIDs: collectExcludedNodeIDs(st.layoutDOM)}
-					}
+					restoreCh <- restoreJob{localIdx: li, excludeIDs: collectExcludedNodeIDs(st.layoutDOM)}
 				}
 			}()
 		}
@@ -945,7 +670,7 @@ func (o *Orchestrator) translatePagesWindowed(
 				cancelWin()
 				gpuWg.Wait()
 				u := units[wStart+li]
-				return nil, o.recordFailedCompilation(ctx, u.Name, st.pageID, st.layoutDOM, st.restoreResp, st.perceiveErr, st.restoreErr, st.usedFallback)
+				return nil, fmt.Errorf("compile narrative %s: %w", u.Name, st.perceiveErr)
 			}
 		}
 
@@ -1039,7 +764,7 @@ func (o *Orchestrator) translatePagesWindowed(
 				cancelWin()
 				stage3Wg.Wait()
 				gpuWg.Wait()
-				return nil, o.recordFailedCompilation(ctx, unit.Name, st.pageID, st.stage3DOM, st.restoreResp, st.stage3Err, st.restoreErr, st.usedFallback)
+				return nil, o.recordFailedCompilation(ctx, unit.Name, st.pageID, st.stage3DOM, st.restoreResp, st.stage3Err, st.restoreErr)
 			}
 			if st.restoreErr != nil {
 				cancelWin()
@@ -1047,11 +772,7 @@ func (o *Orchestrator) translatePagesWindowed(
 				gpuWg.Wait()
 				return nil, st.restoreErr
 			}
-			restored := st.restoreResp.DOM
-			if st.usedFallback {
-				restored = st.anaResp.DOM
-			}
-			pageDOM, err := o.finishRestoration(ctx, unit, refPerUnit[idx], opts, st.layoutToken, recognizeText, restored, st.stage3DOM)
+			pageDOM, err := o.finishRestoration(ctx, unit, refPerUnit[idx], opts, st.layoutToken, recognizeText, st.restoreResp.DOM, st.stage3DOM)
 			if err != nil {
 				cancelWin()
 				stage3Wg.Wait()
@@ -1216,12 +937,11 @@ func (o *Orchestrator) TranslatePageStream(
 		failFilename string
 		layoutReady  chan struct{}
 		restoreDone  chan struct{}
-		usedFallback bool
 		layoutToken  string
 		pageID       int64
 		layoutDOM    dom.PageDOM
 		layoutErr    error
-		anaResp      AnalyzeResponse
+		preview      []byte
 		restoreResp  AnalyzeResponse
 		restoreErr   error
 		saved        *store.PageRecord
@@ -1237,8 +957,10 @@ func (o *Orchestrator) TranslatePageStream(
 	closedCh := make(chan struct{})
 	close(closedCh)
 
-	// Stage A: Ordered Webtoon seam aggregator.
-	go func() {
+	// A failed seam decision invalidates the group boundary. Never silently split it.
+	var seamErr error
+	var aggregator sync.WaitGroup
+	aggregator.Go(func() {
 		defer close(detectQueue)
 		defer close(causalQueue)
 
@@ -1348,10 +1070,14 @@ func (o *Orchestrator) TranslatePageStream(
 					item.Index == prev.unitIdx+1 &&
 					prev.page.Width > 0 &&
 					prev.page.Width == page.Width &&
-					totalH+page.Height <= 16384
+					totalH+page.Height <= maxCanvasHeight
 				if canStitch {
 					stitch, sErr := o.client.CheckSeam(streamCtx, prev.page.PNGBytes, page.PNGBytes)
-					canStitch = sErr == nil && stitch
+					if sErr != nil {
+						seamErr = fmt.Errorf("check seam %s / %s: %w", prev.page.Filename, page.Filename, sErr)
+						return
+					}
+					canStitch = stitch
 				}
 				if !canStitch {
 					if flushGroup() {
@@ -1362,7 +1088,7 @@ func (o *Orchestrator) TranslatePageStream(
 			group = append(group, pendingSlice{unitIdx: item.Index, page: page})
 			totalH += page.Height
 		}
-	}()
+	})
 
 	var doneCount atomic.Int32
 	var results []TranslatedUnitResult
@@ -1431,59 +1157,20 @@ func (o *Orchestrator) TranslatePageStream(
 						Message:        fmt.Sprintf("正在分析与去字 (%d/%d): %s", idx+1, s.total, u.Name),
 					})
 
-					runFallbackAnalyze := func() {
-						resp, aErr := o.client.Analyze(streamCtx, u.PNGBytes, nil, opts.FormatProfile, u.SeamSlices, recognizeText)
-						if aErr != nil {
-							s.layoutErr = fmt.Errorf("analyze %s: %w", u.Name, aErr)
-							return
-						}
-						pd := resp.DOM
-						adaptTargetTypography(&pd, opts.TargetLang)
-						preview, decErr := base64.StdEncoding.DecodeString(resp.CleanPreviewPNGB64)
-						if decErr != nil {
-							s.layoutErr = fmt.Errorf("decode analysis %s: %w", u.Name, decErr)
-							return
-						}
-						pid, sErr := o.store.SavePage(streamCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, pd, u.PNGBytes, preview, analysisStorageStatus(opts.AnalyzeOnly))
-						if sErr != nil {
-							s.layoutErr = fmt.Errorf("save analysis %s: %w", u.Name, sErr)
-							return
-						}
-						s.usedFallback = true
-						s.pageID = pid
-						s.anaResp = resp
-						s.layoutDOM = pd
-					}
-
 					if opts.AnalyzeOnly {
-						runFallbackAnalyze()
+						result, err := o.analyzeAndSave(streamCtx, work.ID, idx, u, nil, opts, recognizeText)
+						s.pageID, s.layoutDOM, s.preview, s.layoutErr = result.PageID, result.DOM, result.CompositePNG, err
 						return
 					}
-
-					skipOCRStream := !recognizeText && o.compiler.SupportsScriptPipeline()
-					detResp, dErr := o.client.DetectLayout(streamCtx, u.PNGBytes, nil, opts.FormatProfile, u.SeamSlices, recognizeText, skipOCRStream)
-					if dErr != nil {
-						if IsEndpointNotFound(dErr) {
-							runFallbackAnalyze()
-							return
-						}
-						s.layoutErr = fmt.Errorf("detect layout %s: %w", u.Name, dErr)
+					s.pageID, s.layoutToken, s.layoutDOM, s.layoutErr = o.detectAndSave(streamCtx, work.ID, idx, u, nil, opts, recognizeText)
+					if s.layoutErr != nil {
 						return
 					}
-					layoutDOM := detResp.DOM
-					adaptTargetTypography(&layoutDOM, opts.TargetLang)
-					pid, sErr := o.store.SavePage(streamCtx, work.ID, opts.ChapterTitle, idx, u.Name, u.Blake3Hash, layoutDOM, u.PNGBytes, []byte{}, "layout_detected")
-					if sErr != nil {
-						s.layoutErr = fmt.Errorf("save layout %s: %w", u.Name, sErr)
-						return
-					}
-					s.pageID = pid
-					s.layoutToken = detResp.LayoutToken
-					s.layoutDOM = layoutDOM
+					excluded := collectExcludedNodeIDs(s.layoutDOM)
 					readyClosed = true
 					close(s.layoutReady)
 
-					resResp, rErr := o.client.RestorePage(streamCtx, detResp.LayoutToken, u.PNGBytes, nil, opts.FormatProfile, u.SeamSlices, recognizeText, collectExcludedNodeIDs(layoutDOM))
+					resResp, rErr := o.client.RestorePage(streamCtx, s.layoutToken, u.PNGBytes, nil, opts.FormatProfile, u.SeamSlices, recognizeText, excluded)
 					if rErr != nil {
 						s.restoreErr = fmt.Errorf("restore page %s: %w", u.Name, rErr)
 					} else {
@@ -1554,14 +1241,7 @@ causalLoop:
 				break causalLoop
 			case <-slot.restoreDone:
 			}
-			preview, dErr := base64.StdEncoding.DecodeString(slot.anaResp.CleanPreviewPNGB64)
-			if dErr != nil {
-				if recordError(idx, u.Name, fmt.Errorf("decode clean preview %s: %w", u.Name, dErr)) {
-					break causalLoop
-				}
-				continue
-			}
-			compBytes = preview
+			compBytes = slot.preview
 			var sErr error
 			sliceOutputs, sErr = archive.SliceCompositePNG(compBytes, u.SeamSlices, u.Name)
 			if sErr != nil {
@@ -1587,7 +1267,7 @@ causalLoop:
 			case <-slot.restoreDone:
 			}
 			if cErr != nil {
-				if recordError(idx, u.Name, o.recordFailedCompilation(streamCtx, u.Name, pageID, pageDOM, slot.restoreResp, cErr, slot.restoreErr, slot.usedFallback)) {
+				if recordError(idx, u.Name, o.recordFailedCompilation(streamCtx, u.Name, pageID, pageDOM, slot.restoreResp, cErr, slot.restoreErr)) {
 					break causalLoop
 				}
 				continue
@@ -1598,12 +1278,8 @@ causalLoop:
 				}
 				continue
 			}
-			restored := slot.restoreResp.DOM
-			if slot.usedFallback {
-				restored = slot.anaResp.DOM
-			}
 			var mergeErr error
-			pageDOM, mergeErr = o.finishRestoration(streamCtx, u, nil, opts, slot.layoutToken, recognizeText, restored, pageDOM)
+			pageDOM, mergeErr = o.finishRestoration(streamCtx, u, nil, opts, slot.layoutToken, recognizeText, slot.restoreResp.DOM, pageDOM)
 			if mergeErr != nil {
 				if recordError(idx, u.Name, mergeErr) {
 					break causalLoop
@@ -1685,6 +1361,7 @@ causalLoop:
 	}
 
 	cancelStream()
+	aggregator.Wait()
 	detectWg.Wait()
 
 	if fatalErr != nil {
@@ -1692,6 +1369,9 @@ causalLoop:
 	}
 	if ctx.Err() != nil {
 		return work, results, ctx.Err()
+	}
+	if seamErr != nil {
+		return work, results, seamErr
 	}
 	if failedCount > 0 {
 		return work, results, fmt.Errorf("%d page(s) failed during stream translation (completed %d)", failedCount, len(results))
@@ -1702,17 +1382,14 @@ causalLoop:
 	return work, results, nil
 }
 
-// RerenderStoredPage re-runs the typesetter & composite layer engine against
-// the cached Z0/Z2/Shading patches in PageDOM, persisting updated edits and optional review approval.
-func (o *Orchestrator) RerenderStoredPage(
-	ctx context.Context,
-	pageID int64,
-	updatedDOM dom.PageDOM,
-	targetLang string,
-	markReviewed bool,
-	baseRevision string,
-) (store.PageRecord, error) {
+// PreviewStoredPage renders a draft with the stored image and the same typesetter
+// as a commit. It neither runs analysis nor advances the stored revision.
+func (o *Orchestrator) PreviewStoredPage(ctx context.Context, pageID int64, updatedDOM dom.PageDOM, targetLang, baseRevision string) (store.PageRecord, error) {
 	ctx = store.WithPageEdit(ctx, pageID, baseRevision)
+	return o.renderEdit(ctx, pageID, updatedDOM, targetLang, true)
+}
+
+func (o *Orchestrator) renderEdit(ctx context.Context, pageID int64, updatedDOM dom.PageDOM, targetLang string, preview bool) (store.PageRecord, error) {
 	cfg := o.Config()
 	existing, err := o.store.GetPage(ctx, pageID)
 	if err != nil {
@@ -1739,6 +1416,9 @@ func (o *Orchestrator) RerenderStoredPage(
 			}
 		}
 		if needsRestore && !anyRestored {
+			if preview {
+				return store.PageRecord{}, apperr.New(409, "page_not_restored", "页面尚未完成底图修复，暂时无法预览")
+			}
 			profile := existing.Summary.FormatProfile
 			if strings.TrimSpace(profile) == "" {
 				profile = "auto"
@@ -1762,13 +1442,31 @@ func (o *Orchestrator) RerenderStoredPage(
 	if err != nil {
 		return store.PageRecord{}, err
 	}
-	if markReviewed {
-		for i := range renResp.DOM.Nodes {
-			renResp.DOM.Nodes[i].Uncertainty.NeedsReview = false
-		}
-		renResp.DOM.Metrics.NeedsReviewNodes = 0
+	return store.PageRecord{DOM: renResp.DOM, CompositePNG: compBytes}, nil
+}
+
+// RerenderStoredPage re-runs the typesetter & composite layer engine against
+// the cached Z0/Z2/Shading patches in PageDOM, persisting updated edits and optional review approval.
+func (o *Orchestrator) RerenderStoredPage(
+	ctx context.Context,
+	pageID int64,
+	updatedDOM dom.PageDOM,
+	targetLang string,
+	markReviewed bool,
+	baseRevision string,
+) (store.PageRecord, error) {
+	ctx = store.WithPageEdit(ctx, pageID, baseRevision)
+	result, err := o.renderEdit(ctx, pageID, updatedDOM, targetLang, false)
+	if err != nil {
+		return store.PageRecord{}, err
 	}
-	if err := o.store.UpdatePageRender(ctx, pageID, renResp.DOM, compBytes, markReviewed); err != nil {
+	if markReviewed {
+		for i := range result.DOM.Nodes {
+			result.DOM.Nodes[i].Uncertainty.NeedsReview = false
+		}
+		result.DOM.Metrics.NeedsReviewNodes = 0
+	}
+	if err := o.store.UpdatePageRender(ctx, pageID, result.DOM, result.CompositePNG, markReviewed); err != nil {
 		return store.PageRecord{}, err
 	}
 	return o.store.GetPage(ctx, pageID)
@@ -2073,7 +1771,7 @@ func (o *Orchestrator) applyRenderFeedbackCompression(
 	if o.compiler == nil || !o.compiler.HasBackend() || len(initial.DOM.Nodes) == 0 {
 		return initial
 	}
-	compressed, err := o.compiler.CompressShrunkNodes(ctx, o.store, workID, chapterTitle, pageIndex, targetLang, &initial.DOM, rawPNG)
+	compressed, err := o.compiler.CompressShrunkNodes(ctx, o.store, workID, chapterTitle, pageIndex, targetLang, &initial.DOM)
 	if err != nil || len(compressed) == 0 {
 		return initial
 	}
@@ -2165,13 +1863,10 @@ func (o *Orchestrator) finishRestoration(ctx context.Context, unit archive.Virtu
 	return restored, nil
 }
 
-func (o *Orchestrator) recordFailedCompilation(ctx context.Context, name string, pageID int64, layout dom.PageDOM, analysis AnalyzeResponse, compileErr, restoreErr error, usedFallback bool) error {
+func (o *Orchestrator) recordFailedCompilation(ctx context.Context, name string, pageID int64, layout dom.PageDOM, analysis AnalyzeResponse, compileErr, restoreErr error) error {
 	err := fmt.Errorf("compile narrative %s: %w", name, compileErr)
 	if restoreErr != nil || ctx.Err() != nil {
 		return errors.Join(err, restoreErr)
-	}
-	if usedFallback {
-		return errors.Join(err, o.store.UpdatePageDOMAndStatus(ctx, pageID, layout, nil, "translation_pending"))
 	}
 	if e := carryRestoredPatches(&layout, analysis.DOM); e != nil {
 		return errors.Join(err, fmt.Errorf("reconcile analyzed layout %s: %w", name, e))

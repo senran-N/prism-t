@@ -310,7 +310,7 @@ func ReadZIPPages(ctx context.Context, zr *zip.Reader, maxPages int, maxImageByt
 func BuildVirtualUnits(
 	pages []InputPage,
 	maxCanvasHeight int,
-	shouldStitch func(topPNG, bottomPNG []byte) bool,
+	shouldStitch func(topPNG, bottomPNG []byte) (bool, error),
 ) ([]VirtualUnit, error) {
 	if maxCanvasHeight <= 0 {
 		maxCanvasHeight = 7680
@@ -328,7 +328,14 @@ func BuildVirtualUnits(
 			if prev.Width != curr.Width || totalH+curr.Height > maxCanvasHeight {
 				break
 			}
-			if shouldStitch == nil || !shouldStitch(prev.PNGBytes, curr.PNGBytes) {
+			if shouldStitch == nil {
+				break
+			}
+			stitch, err := shouldStitch(prev.PNGBytes, curr.PNGBytes)
+			if err != nil {
+				return nil, fmt.Errorf("check seam %s / %s: %w", prev.Filename, curr.Filename, err)
+			}
+			if !stitch {
 				break
 			}
 			group = append(group, curr)

@@ -21,6 +21,11 @@
 
 namespace {
 
+static_assert(ETCH_VERSION_MAJOR == 0 && ETCH_VERSION_MINOR == 3 && ETCH_VERSION_PATCH == 1 &&
+              ETCH_ABI_VERSION == 3, "Prism-T requires Etch 0.3.1 (ABI 3)");
+static_assert(INLAY_VERSION_MAJOR == 0 && INLAY_VERSION_MINOR == 3 && INLAY_VERSION_PATCH == 1 &&
+              INLAY_ABI_VERSION == 2, "Prism-T requires Inlay 0.3.1 (ABI 2)");
+
 #ifdef _WIN32
 void attach_parent_console_if_needed() noexcept {
     auto handle_is_valid = [](DWORD std_id) noexcept -> bool {
@@ -54,6 +59,9 @@ void print_usage() {
         "  --server <url>        Local service URL (default: http://127.0.0.1:3090)\n"
         "  --token <tok>         Admin token override (default: PRISM_T_ADMIN_TOKEN or admin.key)\n"
         "  --demo                Launch with interactive synthetic optical demo workspace\n"
+        "  --search <title>      Open reading page and search selected sources\n"
+        "  --page <name>         read | translate\n"
+        "  --reader              Open directly in the reader\n"
         "  --headless <png>      Render headless PNG screenshot and exit\n"
         "  --width <px>          Viewport width (default: 1440)\n"
         "  --height <px>         Viewport height (default: 900)\n"
@@ -141,6 +149,25 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             const char* v = next_val("--token");
             if (!v) return false;
             opts.admin_token = v;
+        } else if (arg == "--search") {
+            const char* v = next_val("--search");
+            if (!v || !*v)
+                return false;
+            opts.initial_query = v;
+            opts.initial_page = prismt::StudioPage::Read;
+            opts.initial_reading_tab = prismt::ReadingTab::Search;
+        } else if (arg == "--page") {
+            const char* v = next_val("--page");
+            if (!v)
+                return false;
+            if (std::string_view(v) == "read")
+                opts.initial_page = prismt::StudioPage::Read;
+            else if (std::string_view(v) == "translate")
+                opts.initial_page = prismt::StudioPage::Translate;
+            else
+                return false;
+        } else if (arg == "--reader") {
+            opts.open_reader = true;
         } else if (arg == "--demo") {
             opts.demo_mode = true;
         } else if (arg == "--headless") {
@@ -204,8 +231,10 @@ bool parse_args(int argc, char** argv, prismt::LaunchOptions& opts, bool& out_sh
             const std::string_view sv(v);
             if (sv == "works") opts.initial_left_tab = prismt::LeftDockTab::Works;
             else if (sv == "pages") opts.initial_left_tab = prismt::LeftDockTab::Pages;
-            else if (sv == "sources") opts.initial_left_tab = prismt::LeftDockTab::Sources;
-            else {
+            else if (sv == "sources") {
+                opts.initial_page = prismt::StudioPage::Read;
+                opts.initial_reading_tab = prismt::ReadingTab::Sources;
+            } else {
                 attach_parent_console_if_needed();
                 std::fprintf(stderr, "Unknown --left-tab '%s' (expected works|pages|sources)\n", v);
                 return false;
@@ -323,8 +352,25 @@ int run_headless_mode(const prismt::LaunchOptions& opts) {
     const etch::Vec2 vp{static_cast<float>(opts.width), static_cast<float>(opts.height)};
 
     if (!opts.demo_mode) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
-        while (std::chrono::steady_clock::now() < deadline && !app.state().active_dom.has_value()) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(opts.initial_query.empty() ? 1800 : 28000);
+        auto ready = [&] {
+            if (opts.initial_page == prismt::StudioPage::Translate || opts.open_reader)
+                return app.state().active_dom.has_value() && !app.state().page_image_request;
+            if (!app.state().daemon_online)
+                return false;
+            const auto& hub = app.state().reading;
+            if (!opts.initial_query.empty() && hub.query.empty())
+                return false;
+            for (const auto& g : hub.groups)
+                if (g.request)
+                    return false;
+            for (const auto& [_, request] : hub.covers)
+                if (request)
+                    return false;
+            return true;
+        };
+        while (std::chrono::steady_clock::now() < deadline && !ready()) {
             etch::begin_frame(guard.ctx, {.viewport_w = opts.width, .viewport_h = opts.height, .dt_seconds = dt});
             app.tick_and_render(dt, vp);
             etch::end_frame(guard.ctx);
@@ -370,10 +416,11 @@ struct WindowRunner {
     SDL_Window* window = nullptr;
     prismt::StudioApp* app = nullptr;
     bool rendering = false;
+    bool failed = false;
 };
 
 void render_one_window_frame(WindowRunner* r, float dt) noexcept {
-    if (!r || !r->ctx || !r->window || !r->app || r->rendering) return;
+    if (!r || !r->ctx || !r->window || !r->app || r->rendering || r->failed) return;
     int px_w = 0, px_h = 0;
     SDL_GetWindowSizeInPixels(r->window, &px_w, &px_h);
     if (px_w <= 0 || px_h <= 0) return;
@@ -387,7 +434,11 @@ void render_one_window_frame(WindowRunner* r, float dt) noexcept {
     };
     r->app->tick_and_render(dt, logical_vp);
     etch::end_window_frame(r->ctx);
-    etch::render_window(r->ctx, r->app->palette().canvas, r->window);
+    const auto result = etch::render_window(r->ctx, r->app->palette().canvas, r->window);
+    if (result == etch::WindowRenderResult::Failed) {
+        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Prism-T frame submission failed: %s", SDL_GetError());
+        r->failed = true;
+    }
     r->rendering = false;
 }
 
@@ -455,14 +506,16 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
     RefreshCallbackGuard refresh_guard{guard.ctx};
     etch::set_window_refresh_callback(guard.ctx, &on_window_refresh, &runner);
 
-    render_one_window_frame(&runner, 0.0f);
-    SDL_ShowWindow(guard.window);
+    if (!SDL_ShowWindow(guard.window)) {
+        SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Cannot show Prism-T: %s", SDL_GetError());
+        return 1;
+    }
     SDL_RaiseWindow(guard.window);
     render_one_window_frame(&runner, 0.0f);
 
     Uint64 prev_ns = SDL_GetTicksNS();
     bool running = true;
-    while (running && !app.should_quit()) {
+    while (running && !runner.failed && !app.should_quit()) {
         SDL_Event ev;
         const int32_t wait_ms = app.next_wait_timeout_ms();
         if (etch::wait_events(guard.ctx, &ev, wait_ms)) {
@@ -483,7 +536,7 @@ int run_windowed_mode(const prismt::LaunchOptions& opts) {
         render_one_window_frame(&runner, dt);
     }
 
-    return 0;
+    return runner.failed ? 1 : 0;
 }
 
 }

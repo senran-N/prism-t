@@ -152,7 +152,7 @@ func TestSourceOnlyHTTPContractCannotSeeTranslationDraft(t *testing.T) {
 	var raw bytes.Buffer
 	png.Encode(&raw, image.NewNRGBA(image.Rect(0, 0, 4, 4)))
 	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
-	ctx := context.WithValue(context.Background(), pageImageKey{}, raw.Bytes())
+	ctx := withPageImage(context.Background(), raw.Bytes())
 	results, err := backend.TranscribeNodes(ctx, sourceNodeRequests(requests))
 	if err != nil || len(results) != 1 || transcribedSource(results[0]) != "first\nsecond" || results[0].LineTexts[0] != "second" {
 		t.Fatalf("source response lost: %+v / %v", results, err)

@@ -56,7 +56,8 @@ struct StudioFonts {
 StudioFonts init_studio_fonts(etch::Context* ctx) noexcept;
 
 struct StudioIcons {
-    uint16_t prism_logo = etch::kInvalidIcon;
+    uint32_t prism_logo = etch::kInvalidSprite;
+    void draw_logo(float size) const noexcept;
     uint16_t manga_page = etch::kInvalidIcon;
     uint16_t slash_split = etch::kInvalidIcon;
     uint16_t loupe = etch::kInvalidIcon;

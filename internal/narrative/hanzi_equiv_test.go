@@ -161,7 +161,7 @@ func TestStage1KeepOriginalExcludesNodeFromStage2AndStage3(t *testing.T) {
 			writeChatStream(w, `{"characters":[],"relations":[],"glossary":[],"chapter_summary":"主角打招呼。"}`)
 		case "comic_page_script_localization":
 			stage3Body = string(req.Messages[1].Content)
-			writeChatStream(w, `{"turns":[{"badge":1,"intent":"日常问候","target_segments":["早上好"],"rubies":[]}]}`)
+			writeChatStream(w, `{"turns":[{"badge":1,"target_segments":["早上好"]}]}`)
 		default:
 			t.Errorf("unexpected schema %q", req.Format.Schema.Name)
 		}
@@ -247,7 +247,7 @@ func TestPresetKeepOriginalNodeBypassesLLMAndPreservesDOM(t *testing.T) {
 			out := make([]ScriptTurnResult, len(in.Nodes))
 			for i, n := range in.Nodes {
 				localizedIDs = append(localizedIDs, n.ID)
-				out[i] = ScriptTurnResult{ID: n.ID, Intent: "问候", TargetSegments: []string{"早上好"}}
+				out[i] = ScriptTurnResult{ID: n.ID, TargetSegments: []string{"早上好"}}
 			}
 			return out
 		},

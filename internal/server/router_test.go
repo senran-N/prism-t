@@ -76,7 +76,6 @@ func (testTranslationBackend) LocalizeScript(_ context.Context, _ string, input 
 	for i, n := range input.Nodes {
 		res[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "test",
 			TargetSegments: []string{"你好", "棱镜！"},
 		}
 	}
@@ -110,7 +109,7 @@ func TestEndToEndRouterTranslateRerenderAndPSDExport(t *testing.T) {
 		case "/v1/check_seam":
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
 		case "/v1/analyze":
-			_ = json.NewEncoder(w).Encode(engine.AnalyzeResponse{
+			analysis := engine.AnalyzeResponse{
 				CleanPreviewPNGB64: sampleB64,
 				DOM: dom.PageDOM{
 					SchemaVersion: 1,
@@ -135,7 +134,12 @@ func TestEndToEndRouterTranslateRerenderAndPSDExport(t *testing.T) {
 					},
 					Metrics: dom.PageMetrics{BitExactUnmaskedRatio: 1.0, TotalNodes: 1},
 				},
-			})
+			}
+			if r.URL.Query().Get("stage") == "layout" {
+				json.NewEncoder(w).Encode(engine.DetectLayoutResponse{LayoutToken: "test", DOM: analysis.DOM})
+			} else {
+				json.NewEncoder(w).Encode(analysis)
+			}
 		case "/v1/render":
 			var rReq engine.RenderRequest
 			_ = json.NewDecoder(r.Body).Decode(&rReq)
@@ -436,8 +440,10 @@ func TestAsyncJobTranslateDownloadAndRetranslate(t *testing.T) {
 		case "/v1/check_seam":
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
 		case "/v1/analyze":
-			analyzeCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(engine.AnalyzeResponse{
+			if r.URL.Query().Get("stage") != "restore" {
+				analyzeCalls.Add(1)
+			}
+			analysis := engine.AnalyzeResponse{
 				CleanPreviewPNGB64: sampleB64,
 				DOM: dom.PageDOM{
 					SchemaVersion: 1, Width: 80, Height: 100, FormatProfile: "manga_rtl",
@@ -447,7 +453,12 @@ func TestAsyncJobTranslateDownloadAndRetranslate(t *testing.T) {
 					}},
 					Metrics: dom.PageMetrics{BitExactUnmaskedRatio: 1.0, TotalNodes: 1},
 				},
-			})
+			}
+			if r.URL.Query().Get("stage") == "layout" {
+				json.NewEncoder(w).Encode(engine.DetectLayoutResponse{LayoutToken: "test", DOM: analysis.DOM})
+			} else {
+				json.NewEncoder(w).Encode(analysis)
+			}
 		case "/v1/render":
 			renderCalls.Add(1)
 			var rReq engine.RenderRequest

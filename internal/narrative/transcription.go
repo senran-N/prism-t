@@ -216,31 +216,6 @@ func hasNestedSourceLines(lines [][]int) bool {
 	return false
 }
 
-func (c *Compiler) transcribeMegaNodes(ctx context.Context, st *store.Store, workID int64, chapter string, index int, page *dom.PageDOM, raw []byte, requests []NodeTranslationRequest) error {
-	limit := c.cfg.LLMSourceLineBatchSize
-	if limit <= 0 {
-		return nil
-	}
-	var megaIndices []int
-	var megaRequests []NodeTranslationRequest
-	for i, req := range requests {
-		if len(req.SourceLines) > limit {
-			megaIndices = append(megaIndices, i)
-			megaRequests = append(megaRequests, req)
-		}
-	}
-	if len(megaRequests) == 0 {
-		return nil
-	}
-	if err := c.transcribePage(ctx, st, workID, chapter, index, page, raw, megaRequests); err != nil {
-		return err
-	}
-	for j, origIdx := range megaIndices {
-		requests[origIdx] = megaRequests[j]
-	}
-	return nil
-}
-
 // Save successful source batches independently of translation. An upstream
 // interruption must not force a second, potentially different reading of them.
 func (c *Compiler) transcribePage(ctx context.Context, st *store.Store, workID int64, chapter string, index int, page *dom.PageDOM, raw []byte, requests []NodeTranslationRequest) error {
@@ -259,7 +234,7 @@ func (c *Compiler) transcribePage(ctx context.Context, st *store.Store, workID i
 		LineBatchSize   int
 		Image           [32]byte
 		Implementation  [3][32]byte
-	}{sources, c.cfg.LLMBaseURL, c.cfg.LLMModel, c.cfg.LLMReasoningEffort, c.cfg.LLMSourceLineBatchSize, sha256.Sum256(raw), [3][32]byte{sha256.Sum256(compilerImplementation), sha256.Sum256(transcriptionImplementation), sha256.Sum256(visionImplementation)}})
+	}{sources, c.cfg.LLMBaseURL, c.cfg.LLMModel, c.cfg.LLMReasoningEffort, c.cfg.LLMSourceLineBatchSize, sha256.Sum256(raw), [3][32]byte{compilerDigest, transcriptionDigest, visionDigest}})
 	if err != nil {
 		return err
 	}
@@ -268,6 +243,15 @@ func (c *Compiler) transcribePage(ctx context.Context, st *store.Store, workID i
 		page.RecognitionProgress = &dom.RecognitionProgress{ContextHash: hash, Results: make(map[string]json.RawMessage), LineParts: make(map[string]map[int]dom.SourceTranscription)}
 	}
 	progress := page.RecognitionProgress
+	if progress.Results == nil {
+		progress.Results = make(map[string]json.RawMessage)
+	}
+	save := func() error {
+		if st == nil {
+			return nil
+		}
+		return st.SaveRecognitionProgress(ctx, workID, chapter, index, progress)
+	}
 	results := make(map[string]dom.SourceTranscription, len(sources))
 	var pending []SourceNodeRequest
 	for _, request := range sources {
@@ -282,9 +266,7 @@ func (c *Compiler) transcribePage(ctx context.Context, st *store.Store, workID i
 			results[request.ID] = result
 		} else {
 			if c.cfg.LLMSourceLineBatchSize > 0 && len(request.SourceLines) > c.cfg.LLMSourceLineBatchSize {
-				result, err := c.transcribePartitionedSource(ctx, request, progress, func() error {
-					return st.SaveRecognitionProgress(ctx, workID, chapter, index, progress)
-				})
+				result, err := c.transcribePartitionedSource(ctx, request, progress, save)
 				if err != nil {
 					return err
 				}
@@ -327,7 +309,7 @@ func (c *Compiler) transcribePage(ctx context.Context, st *store.Store, workID i
 			}
 			progress.Results[result.ID] = encoded
 		}
-		if err := st.SaveRecognitionProgress(ctx, workID, chapter, index, progress); err != nil {
+		if err := save(); err != nil {
 			return err
 		}
 		if len(seen) != len(batch) {
@@ -454,11 +436,7 @@ type SourceLineOrder struct {
 }
 
 func (b *OpenAICompatibleBackend) OrderSourceLines(ctx context.Context, request SourceNodeRequest, lineTexts []string) (SourceLineOrder, error) {
-	raw, ok := ctx.Value(pageImageKey{}).([]byte)
-	if !ok || len(raw) == 0 {
-		return SourceLineOrder{}, errors.New("source ordering requires original page pixels")
-	}
-	source, err := decodePageImage(ctx, raw)
+	source, err := decodePageImage(ctx)
 	if err != nil {
 		return SourceLineOrder{}, err
 	}
@@ -511,11 +489,7 @@ func (s *keyedSources) UnmarshalJSON(raw []byte) error {
 }
 
 func (b *OpenAICompatibleBackend) TranscribeNodes(ctx context.Context, requests []SourceNodeRequest) ([]dom.SourceTranscription, error) {
-	raw, ok := ctx.Value(pageImageKey{}).([]byte)
-	if !ok || len(raw) == 0 {
-		return nil, errors.New("visual transcription requires original page pixels")
-	}
-	source, err := decodePageImage(ctx, raw)
+	source, err := decodePageImage(ctx)
 	if err != nil {
 		return nil, err
 	}

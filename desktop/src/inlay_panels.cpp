@@ -80,6 +80,50 @@ std::string format_fixed(double v, int decimals) {
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string("0");
 }
 
+// The host owns drafts and undo. The surface emits stable IDs (never row indices),
+// so a newly imported face cannot change the typeface of an open bubble.
+constexpr char kTypographyTsx[] = R"TSX(
+function render(s) {
+  if (!s.faces) return <Col/>;
+  const zh = s.lang === 'zh';
+  const v = s.orientation === 'vertical';
+  const send = (field,value) => action('typography', {node:s.node,field,value});
+  const align = [
+    {value:'auto',label:zh?'原位':'Auto'},
+    {value:'start',label:v?(zh?'顶端':'Top'):(zh?'左侧':'Left')},
+    {value:'center',label:zh?'居中':'Center'},
+    {value:'end',label:v?(zh?'底端':'Bottom'):(zh?'右侧':'Right')}
+  ];
+  return <Col width={-1} gap={7}>
+    <Row width={-1} gap={6} alignItems="center">
+      <Combobox id="typeface" ariaLabel={zh?'字体':'Typeface'} cls="flex-1" value={s.face}
+         emptyText={zh?'没有匹配的字体':'No matching fonts'} placeholder={zh?'搜索字体':'Search fonts'} onChange={id=>send('face',id)}>
+        {s.faces.map(f=><Option id={'face_'+f.id} key={f.id} label={f.label} value={f.id}/>)}
+      </Combobox>
+      {s.canImport && <Button id="font_import" size="sm" variant="ghost" onClick={()=>send('import',true)}>{zh?'导入字体':'Import'}</Button>}
+    </Row>
+    <RadioGroup id="writing" ariaLabel={zh?'书写方向':'Writing direction'} orientation="horizontal" value={s.orientation}
+      items={[{value:'vertical',label:zh?'竖排':'Vertical'},{value:'horizontal',label:zh?'横排':'Horizontal'}]}
+      onChange={value=>send('orientation',value)}/>
+    <ToggleGroup id="alignment" ariaLabel={zh?'对齐方式':'Alignment'} cls="w-full" value={s.align} items={align}
+      onChange={value=>send('align',value)}/>
+    {['tracking','leading'].map(field=>{
+      const track = field === 'tracking';
+      const label = track ? (zh?'字距':'Tracking') : v ? (zh?'列距':'Columns') : (zh?'行距':'Leading');
+      const reset = track ? -1 : 0;
+      const auto = s[field] === reset;
+      const val = auto ? (track ? .04 : 1.22) : s[field];
+      return <Row key={field} width={-1} alignItems="center" gap={6}>
+        <Text>{label}</Text>
+        <Slider id={field} ariaLabel={label} size="sm" cls="flex-1" min={track?-.1:.9} max={track?1:3} step={.01}
+          showValue={false} value={val} onChange={value=>send(field,Math.round(value*100)/100)}/>
+        <Text mono width={72}>{auto ? (zh?'自动':'Auto') : val.toFixed(2)+' em'}</Text>
+        <Button id={'reset_'+field} size="sm" variant="ghost" disabled={auto} onClick={()=>send(field,reset)}>{zh?'重置':'Reset'}</Button>
+      </Row>;
+    })}
+  </Col>;
+}
+)TSX";
 constexpr char kQualityTsxScript[] = R"TSX(
 function render(s) {
   const zh = s.lang !== 'en';
@@ -164,6 +208,37 @@ void StudioInlayPanels::init(etch::Context* ctx, bool eager_quality_surface) noe
     }
 }
 
+std::vector<JsonValue> StudioInlayPanels::render_typography(const JsonValue& state) {
+    if (!type_surface_) {
+        auto desc = inlay::surface_desc_default();
+        type_surface_ = inlay::create_surface(ctx_, &desc);
+        if (!type_surface_)
+            return {};
+        inlay_surface_bind_action(
+            type_surface_, ETCH_STR_LIT("typography"),
+            [](InlaySurface*, EtchStr args, void* user) {
+                auto* panels = static_cast<StudioInlayPanels*>(user);
+                auto event = parse_json(std::string_view(args.chars, args.length));
+                if (event.ok)
+                    panels->type_events_.push_back(std::move(event.value));
+                etch::request_redraw(panels->ctx_);
+            },
+            this);
+        inlay_surface_set_script(type_surface_, {kTypographyTsx, sizeof(kTypographyTsx) - 1, true});
+        set_locale(last_locale_);
+    }
+    auto json = state.dump();
+    if (json != last_type_json_ && inlay_surface_set_state_json(type_surface_, to_c_str(json)))
+        last_type_json_ = std::move(json);
+    auto view = inlay::surface_view_desc_default();
+    view.id = etch::id("type_controls");
+    view.height_px = 0;
+    view.width_px = 0;
+    view.fit_height = true;
+    inlay::surface_view(type_surface_, &view);
+    return std::exchange(type_events_, {});
+}
+
 void StudioInlayPanels::ensure_quality_surface() noexcept {
     if (!ctx_ || quality_surface_) return;
     InlaySurfaceDesc sdesc = inlay::surface_desc_default();
@@ -199,6 +274,10 @@ void StudioInlayPanels::ensure_quality_surface() noexcept {
 }
 
 void StudioInlayPanels::shutdown() noexcept {
+    if (type_surface_) inlay_surface_destroy(type_surface_);
+    type_surface_=nullptr;
+    last_type_json_.clear();
+    type_events_.clear();
     if (thumb_loader_) {
         inlay_image_loader_destroy(thumb_loader_);
         thumb_loader_ = nullptr;
@@ -250,6 +329,10 @@ void StudioInlayPanels::set_locale(UiLang lang) noexcept {
     }
     if (narrative_doc_) {
         inlay::doc_set_ui_strings(narrative_doc_, &ui);
+    }
+    if (type_surface_) {
+        inlay::surface_set_locale(type_surface_, zh ? ETCH_STR_LIT("zh-CN") : ETCH_STR_LIT("en-US"));
+        inlay::surface_set_ui_strings(type_surface_, &ui);
     }
     if (quality_surface_) {
         inlay::surface_set_locale(quality_surface_, zh ? ETCH_STR_LIT("zh-CN") : ETCH_STR_LIT("en-US"));

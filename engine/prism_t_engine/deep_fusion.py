@@ -1309,7 +1309,7 @@ def apply_exemplar_stroke_shader(
     total_cov = np.maximum(total_cov, inner_cov)
 
     # Build interior RGB fill from exemplar patch aligned to the tight rendered glyph bbox (cw, ch)
-    if exemplar_patch is not None and exemplar_patch.size >= 12:
+    if not style.manual_ink and exemplar_patch is not None and exemplar_patch.size >= 12:
         fill_rgb = cv2.resize(exemplar_patch, (cw, ch), interpolation=cv2.INTER_LINEAR).astype(np.float32)
         # Blend 65% exemplar texture + 35% canonical median foreground color to stabilize legibility
         fg_base = np.array(style.fg_color_rgba[:3], dtype=np.float32)[None, None, :]
@@ -1320,21 +1320,25 @@ def apply_exemplar_stroke_shader(
         )
 
     halo_rgb = np.array(style.outline_color_rgba[:3], dtype=np.float32)[None, None, :]
-    # Composite foreground fill over inner halo (and optional outer halo) in premultiplied alpha space
-    denom_a = np.maximum(total_cov, 1e-6)
-    inner_ring = np.maximum(inner_cov - fg_cov, 0.0)
-    if has_outer:
-        outer_halo_rgb = np.array(style.outer_outline_color_rgba[:3], dtype=np.float32)[None, None, :]
-        outer_ring = np.maximum(total_cov - inner_cov, 0.0)
-        comp_rgb = (
-            fg_cov[:, :, None] * fill_rgb
-            + inner_ring[:, :, None] * halo_rgb
-            + outer_ring[:, :, None] * outer_halo_rgb
-        ) / denom_a[:, :, None]
-    else:
-        comp_rgb = (fg_cov[:, :, None] * fill_rgb + inner_ring[:, :, None] * halo_rgb) / denom_a[:, :, None]
+    # The SDF partitions coverage into disjoint fill and rim samples. Attenuate
+    # each contribution before unpremultiplication, then apply group opacity once.
+    def opacity(color: list[int]) -> float:
+        return min(255, max(0, color[3])) / 255.0 if len(color) > 3 else 1.0
 
-    alpha_u8 = np.clip(np.rint(total_cov * 255.0 * float(style.blend_alpha)), 0, 255).astype(np.uint8)
+    fill = fg_cov * opacity(style.fg_color_rgba)
+    rim_alpha = opacity(style.outline_color_rgba)
+    rim = (inner_cov - fg_cov) * rim_alpha
+    coverage = fill + rim
+    premul = fill[:, :, None] * fill_rgb + rim[:, :, None] * halo_rgb
+    if has_outer:
+        outer = (total_cov - inner_cov) * opacity(style.outer_outline_color_rgba)
+        # The editor exposes a single stroke opacity, including a detected second rim.
+        if style.manual_outline:
+            outer *= rim_alpha
+        coverage += outer
+        premul += outer[:, :, None] * np.asarray(style.outer_outline_color_rgba[:3], dtype=np.float32)
+    comp_rgb = premul / np.maximum(coverage[:, :, None], 1e-6)
+    alpha_u8 = np.clip(np.rint(coverage * 255.0 * float(style.blend_alpha)), 0, 255).astype(np.uint8)
     active_out = alpha_u8 > 0
     crop_out = out_rgba[y0:y1, x0:x1]
     crop_out[active_out, :3] = np.clip(np.rint(comp_rgb[active_out]), 0, 255).astype(np.uint8)

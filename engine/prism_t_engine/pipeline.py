@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import logging
 import hashlib
 import os
 from pathlib import Path
-import threading
 import time
 import unicodedata
 import uuid
@@ -19,6 +18,7 @@ from scipy.sparse.csgraph import dijkstra as csgraph_dijkstra
 from scipy.special import ndtri
 from scipy.stats import chi2
 
+from .balloons import split_region
 from .codec import decode_image_b64, encode_png_b64
 from .learned import (
     comic_text_evidence,
@@ -34,6 +34,7 @@ from .deep_fusion import (
     _extract_stroke_style_and_core,
     apply_exemplar_stroke_shader,
     composite_node_layers,
+    compute_coarea_stroke_width,
     compute_diegetic_homography,
     decompose_intrinsic_surface_shading,
     extract_stroke_style_and_halo,
@@ -45,6 +46,7 @@ from .deep_fusion import (
 from .layout_dag import build_narrative_dag_and_ground_speakers
 from . import ocr_tps as _ocr_tps
 from .ocr_tps import _detached_source_bands, detect_and_recognize_page_regions, recognize_region_crop
+from .screen_lettering import exclude_screen_dots
 from .source_evidence import (collect_outline_fragment_readings, collect_page_source_readings, collect_source_readings,
                               complete_horizontal_word, horizontal_word_polygon, rectify_source_line)
 from .preprocess import (
@@ -63,6 +65,7 @@ from .restoration import (
     detached_light_paper_samples,
     finish_path3_clean_plate_roi,
     recover_flat_substrate_ink,
+    separate_paper_ink,
     recover_screened_sign,
     repair_observed_paper_residue,
     restore_clean_plate_roi,
@@ -70,6 +73,7 @@ from .restoration import (
     try_fast_clean_plate_roi,
     unmix_stroke_boundary,
 )
+from .layout_cache import LayoutCache
 from .schemas import (
     AnalyzeRequest,
     AnalyzeResponse,
@@ -108,53 +112,12 @@ from .typesetter_sdf import (
 # changes. Cache data stays in PageDOM; the operator has no business state.
 _RENDER_IMPLEMENTATION = hashlib.sha256(b"".join(
     Path(__file__).with_name(name).read_bytes()
-    for name in ("pipeline.py", "typesetter_sdf.py", "paper_lettering.py", "deep_fusion.py", "codec.py", "schemas.py")
+    for name in ("pipeline.py", "typesetter_sdf.py", "balloons.py", "paper_lettering.py", "deep_fusion.py", "codec.py", "schemas.py")
 )).digest()
 
 log = logging.getLogger("uvicorn.error")
 
-_LAYOUT_CACHE_LOCK = threading.Lock()
-_LAYOUT_CACHE: OrderedDict[str, dict] = OrderedDict()
-_LAYOUT_CACHE_MAXSIZE = 24
-_LAYOUT_CACHE_MAX_BYTES = 512 * 1024 * 1024
-
-
-def _layout_state_bytes(state: dict) -> int:
-    raw = state.get("raw_rgb")
-    tp = state.get("text_probability")
-    so = state.get("stroke_owners")
-    total = 0
-    for arr in (raw, state.get("raw_alpha"), tp, so):
-        if isinstance(arr, np.ndarray):
-            total += int(arr.nbytes)
-    for meta in state.get("stage1_meta", ()):
-        for evidence in (meta.get("_closed_outline"), meta.get("_outlined_exclamations")):
-            if evidence is not None:
-                total += int(evidence[0].nbytes)
-        frame = meta.get("_frame_ink")
-        if frame is not None:
-            total += int(frame.nbytes)
-    return total
-
-
-def _cache_layout_state(token: str, state: dict) -> None:
-    with _LAYOUT_CACHE_LOCK:
-        _LAYOUT_CACHE[token] = state
-        _LAYOUT_CACHE.move_to_end(token)
-        while len(_LAYOUT_CACHE) > _LAYOUT_CACHE_MAXSIZE:
-            _LAYOUT_CACHE.popitem(last=False)
-        while len(_LAYOUT_CACHE) > 2 and sum(_layout_state_bytes(st) for st in _LAYOUT_CACHE.values()) > _LAYOUT_CACHE_MAX_BYTES:
-            _LAYOUT_CACHE.popitem(last=False)
-
-
-def _get_layout_state(token: str) -> dict | None:
-    if not token:
-        return None
-    with _LAYOUT_CACHE_LOCK:
-        state = _LAYOUT_CACHE.get(token)
-        if state is not None:
-            _LAYOUT_CACHE.move_to_end(token)
-        return state
+layout_cache = LayoutCache(max_entries=24, max_bytes=512 * 1024 * 1024)
 
 
 def _count_expected_tracks(column_boxes: list[list[int]], vertical: bool) -> int:
@@ -685,6 +648,33 @@ _NODE_POOL = ThreadPoolExecutor(
 )
 
 
+def _balloon_ink_support(ink: np.ndarray, reg: dict, origin: tuple[int, int]) -> np.ndarray:
+    """Bound recovery by the actual text tracks and their measured fringe.
+
+    Neither an enclosed white surface nor a rectangular detection is proof
+    that every dark fleck on that surface belongs to the lettering.
+    """
+    support = np.zeros(ink.shape, np.uint8)
+    ox, oy = origin
+    quads = reg.get("line_polygons") or []
+    if quads:
+        for quad in quads:
+            cv2.fillPoly(support, [np.rint(np.asarray(quad) - [ox, oy]).astype(np.int32)], 1)
+    elif reg.get("column_boxes"):
+        for x, y, w, h in reg["column_boxes"]:
+            cv2.rectangle(support, (x-ox, y-oy), (x-ox+w-1, y-oy+h-1), 1, -1)
+    else:
+        support[:] = ink > 0
+    observed = ink > 0
+    if not observed.any():
+        return support > 0
+    # Estimate fringe reach only from the source, before any expansion.
+    radii = fast_edt(observed)[observed]
+    q1, q3 = np.quantile(radii, [.25, .75])
+    reach = q3 + 1.5 * (q3 - q1)
+    return fast_edt(~(observed | (support > 0))) <= reach
+
+
 def _compute_layout_state(
     req: AnalyzeRequest, pre_detected_regions: list[dict] | None = None
 ) -> tuple[PageDOM, dict]:
@@ -748,7 +738,7 @@ def _compute_layout_state(
         log.info("analyze %dx%d: profile=%s; loading text segmentation", W, H, profile)
         text_probability, detected_lines, detected_blocks = None, None, None
         log.info("analyze: segmentation ready after %.2fs; recognizing text", time.perf_counter() - t0)
-        regions = pre_detected_regions
+        regions = list(pre_detected_regions)
     log.info("analyze: OCR returned %d regions after %.2fs", len(regions), time.perf_counter() - t0)
     vert_geom_span = sum(float(r["bbox"][3]) for r in regions if r["orientation"] == "vertical")
     horiz_geom_span = sum(float(r["bbox"][2]) for r in regions if r["orientation"] != "vertical")
@@ -1097,7 +1087,7 @@ def _compute_layout_state(
                     comb_ink = np.zeros((gh, gw), dtype=np.uint8)
                     comb_pts = []
                     comb_rubies = []
-                    comb_lines, comb_quads, comb_detectors = [], [], []
+                    comb_lines, comb_quads, comb_detectors, comb_texts = [], [], [], []
                     for idx_m in grp_sorted:
                         bx_m, by_m, bw_m, bh_m = regions[idx_m]["bbox"]
                         im_sub = regions[idx_m].get("ink_mask_roi")
@@ -1107,7 +1097,10 @@ def _compute_layout_state(
                             ).astype(np.uint8)
                         comb_pts.extend(regions[idx_m].get("polygon", []))
                         comb_rubies.extend(regions[idx_m].get("ruby_pairs", []))
-                        comb_lines.extend(regions[idx_m].get("column_boxes", []))
+                        tracks = regions[idx_m].get("column_boxes", [])
+                        texts = regions[idx_m].get("line_texts") or regions[idx_m]["source_text"].splitlines()
+                        comb_lines.extend(tracks)
+                        comb_texts.extend(texts if len(texts) == len(tracks) else [""] * len(tracks))
                         comb_quads.extend(regions[idx_m].get("line_polygons", []))
                         comb_detectors.extend(regions[idx_m].get("detector_polygons", []))
                     sep = "" if is_v else " "
@@ -1123,6 +1116,7 @@ def _compute_layout_state(
                     regions[rep]["source_text"] = joined_txt
                     regions[rep]["ruby_pairs"] = comb_rubies
                     regions[rep]["column_boxes"] = comb_lines
+                    regions[rep]["line_texts"] = comb_texts
                     regions[rep]["line_polygons"] = comb_quads
                     regions[rep]["detector_polygons"] = comb_detectors
                     if len(comb_pts) >= 3:
@@ -1154,6 +1148,35 @@ def _compute_layout_state(
                             im_new[ly_a:ly_b, lx_a:lx_b] = im_m[ly_a:ly_b, lx_a:lx_b]
                             if np.any(im_new):
                                 regions[m]["ink_mask_roi"] = im_new
+
+    # A detector may supply one block spanning both lobes, or the shared
+    # contour pass may have grouped them at a common distance maximum.
+    def _read_part(box, vertical, whole=False):
+        x, y, w, h = box
+        crop = raw_rgb[max(0, y):y+h, max(0, x):x+w]
+        if not crop.size:
+            return "", 1.0
+        if not vertical and not whole:
+            # The detector already located this row. Re-detecting it inside
+            # a tight crop can return no boxes even for legible lettering.
+            ocr = _ocr_tps._get_rapidocr()
+            if getattr(ocr, "text_rec", None) is not None:
+                with _ocr_tps._rapid_inference_lock:
+                    rows, _ = ocr.text_rec([cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)])
+                if rows and rows[0][0].strip():
+                    return rows[0][0].strip(), _ocr_tps._shannon_binary_entropy(rows[0][1])
+        return recognize_region_crop(crop, vertical=vertical, prefer_japanese=default_vertical)
+
+    for idx in range(n_reg):
+        if idx in merged_away:
+            continue
+        parts = split_region(regions[idx], bubble_infos[idx],
+                             _read_part if req.recognize_text and pre_detected_regions is None else None)
+        if parts:
+            (regions[idx], bubble_infos[idx]), (other, info) = parts
+            regions[idx]["dialogue_group"] = other["dialogue_group"] = idx
+            regions.append(other)
+            bubble_infos.append(info)
 
     # Deduplicate tiny floating micro-fragments wholly enclosed inside an existing larger region
     # (e.g. a stray sub-character box spawned inside a multi-column vertical dialogue block)
@@ -1256,6 +1279,8 @@ def _compute_layout_state(
             ).astype(np.uint8)
         orig_ink_roi = coarse_roi.copy()
 
+        recovery_support = None
+        label_paper = None
         bmask_safe: np.ndarray | None = None
         bmask_sub: np.ndarray | None = None
         bmask_inner: np.ndarray | None = None
@@ -1286,7 +1311,19 @@ def _compute_layout_state(
                 rules = trace_enclosure_frame_rules(cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY), bmask > 0)
                 if np.any(rules & (coarse_roi > 0)):
                     frame_ink = rules
-            if np.any(bmask_safe) and not reg.get("scanned_balloon"):
+            # Tight text on a contrasting backing can be detected as one
+            # solid ink island. Do not replace the paper with exterior art.
+            interior = bmask > 0
+            if interior.any() and np.mean(orig_ink_roi[interior] > 0) > .5 and not reg.get("scanned_balloon"):
+                separated = separate_paper_ink(roi_rgb, interior)
+                if separated is not None:
+                    pigment, label_paper = separated
+                    coarse_roi = pigment.astype(np.uint8)
+                    orig_ink_roi = coarse_roi.copy()
+            recovery_support = _balloon_ink_support(orig_ink_roi, reg, (rx0, ry0))
+            if label_paper is not None:
+                recovery_support = coarse_roi > 0
+            elif np.any(bmask_safe) and not reg.get("scanned_balloon"):
                 other_mask = np.zeros((rh, rw), dtype=np.uint8)
                 for j_idx, j_reg in enumerate(regions):
                     if j_idx == idx or j_idx in merged_away:
@@ -1341,12 +1378,13 @@ def _compute_layout_state(
                         & (other_mask == 0)
                     ).astype(np.uint8)
 
+                lobe_ink[~recovery_support] = 0
                 if np.any(lobe_ink > 0):
                     iy, ix = np.nonzero(lobe_ink > 0)
                     if iy.size >= 12:
                         nx0, ny0 = int(ix.min()) + rx0, int(iy.min()) + ry0
                         nx1, ny1 = int(ix.max()) + 1 + rx0, int(iy.max()) + 1 + ry0
-                        if pre_detected_regions is None and req.recognize_text and (
+                        if pre_detected_regions is None and req.recognize_text and not reg.get("line_texts") and (
                             (tx - nx0) > 6 or (nx1 - (tx + tw)) > 6 or (ty - ny0) > 6 or (ny1 - (ty + th)) > 6
                         ):
                             sub_med_u8 = np.clip(np.rint(sub_med), 0, 255).astype(np.uint8)
@@ -1375,15 +1413,7 @@ def _compute_layout_state(
                         th = max(old_y1, ny1) - ty
                         reg = dict(reg)
                         reg["bbox"] = [tx, ty, tw, th]
-                        tip_pad = max(4, int(round(min(tw, th) * 0.14)))
-                        expanded_box = np.zeros((rh, rw), dtype=np.uint8)
-                        expanded_box[
-                            max(0, ty - ry0 - tip_pad) : min(rh, ty - ry0 + th + tip_pad),
-                            max(0, tx - rx0 - tip_pad) : min(rw, tx - rx0 + tw + tip_pad),
-                        ] = 1
-                        coarse_roi = orig_ink_roi | (expanded_box & lobe_ink)
-                elif np.any(coarse_roi & bmask_safe):
-                    coarse_roi = orig_ink_roi | (coarse_roi & bmask_safe)
+                        coarse_roi = orig_ink_roi | lobe_ink
 
         if frame_ink is not None and text_probability is not None:
             silhouette = recover_frame_adjacent_outline_ink(
@@ -1533,6 +1563,8 @@ def _compute_layout_state(
                 needs_review=bool(unc_score >= 0.38 or "sparse_text_evidence" in reasons),
             ),
             "_idx": idx,
+            "_dialogue_group": reg.get("dialogue_group"),
+            "_dialogue_axis": reg.get("dialogue_axis"),
             "_reg": reg,
             "_roi": (rx0, ry0, rw, rh),
             "_coarse_roi": coarse_roi,
@@ -1544,6 +1576,8 @@ def _compute_layout_state(
             "_bmask_sub": bmask_sub,
             "_bmask_inner": bmask_inner,
             "_frame_ink": frame_ink,
+            "_recovery_support": recovery_support,
+            "_label_paper": label_paper,
             "_measured_outline": measured_outline,
             "_text_domain": text_domain,
             "_src_fs_init": src_fs_init,
@@ -1819,7 +1853,7 @@ def _restore_from_state(
                     )
                     if gradient is not None:
                         stroke_alpha = gradient[0].astype(np.float32)
-        if on_paper or on_screened_sign:
+        if on_paper or on_screened_sign or m["_label_paper"] is not None:
             stroke_alpha = coarse_roi.astype(np.float32)
         elif reg.get("scanned_balloon") or reg.get("detached_ink_measured") or m["_measured_outline"]:
             stroke_alpha = coarse_roi.astype(np.float32)
@@ -1845,6 +1879,10 @@ def _restore_from_state(
         frame_ink = m["_frame_ink"]
         if frame_ink is not None:
             excluded_roi = frame_ink if excluded_roi is None else excluded_roi | frame_ink
+        if m["_recovery_support"] is not None and not m["_measured_outline"]:
+            foreign = stroke_owners[ry0:ry0+rh, rx0:rx0+rw] > orig_ink_roi
+            forbidden = ~m["_recovery_support"] | foreign
+            excluded_roi = forbidden if excluded_roi is None else excluded_roi | forbidden
         if excluded_roi is not None:
             stroke_alpha[excluded_roi] = 0
 
@@ -1882,7 +1920,12 @@ def _restore_from_state(
         fast_restored = None
         path3_state = None
         active_erasure = (stroke_alpha > 0) & (z2_mask == 0)
-        if gradient is not None:
+        if m["_label_paper"] is not None and ref_crop is None:
+            inpaint_unknown = active_erasure
+            clean = roi_rgb.copy()
+            clean[active_erasure] = m["_label_paper"]
+            fast_restored = (clean, "solid_fill", 0.0, clean)
+        elif gradient is not None:
             inpaint_unknown = active_erasure
         elif not (is_semi and ref_crop is None):
             inpaint_unknown = reconstruction_unknown(
@@ -2063,6 +2106,11 @@ def _restore_from_state(
             substrate_support=typography_substrate,
             est_em=float(m["style"].source_font_size_px),
         )
+        if m["_label_paper"] is not None and source_radii.size:
+            core = source_ink & (source_dist >= np.quantile(source_radii, .75))
+            style_spec.fg_color_rgba = np.rint(np.median(roi_rgb[core], axis=0)).astype(int).tolist() + [255]
+            style_spec.blend_mode = "normal"
+            style_spec.outline_width_px = style_spec.outer_outline_width_px = 0.0
         if on_screened_sign and source_radii.size:
             # The source glyph interrupts the screen, so the screen is
             # substrate pigment and must not modulate the replacement ink.
@@ -2346,12 +2394,12 @@ def detect_page_layout(
 ) -> DetectLayoutResponse:
     layout_dom, cached_state = _compute_layout_state(req, pre_detected_regions=pre_detected_regions)
     token = uuid.uuid4().hex
-    _cache_layout_state(token, cached_state)
+    layout_cache.put(token, cached_state)
     return DetectLayoutResponse(dom=layout_dom, layout_token=token)
 
 
 def restore_page_from_layout(req: RestoreRequest) -> AnalyzeResponse:
-    state = _get_layout_state(req.layout_token)
+    state = layout_cache.get(req.layout_token)
     if state is None:
         if not req.image_png_b64:
             raise LayoutTokenExpiredError("layout_token expired or missing and image_png_b64 is empty")
@@ -2652,16 +2700,17 @@ def harmonize_dom_nodes_typography(nodes: list) -> None:
         (str(getattr(node, "bubble_kind", "") or ""), node.style)
         for node in nodes
         if getattr(node, "style", None) is not None
+        and not (node.style.manual_style or node.style.manual_ink or node.style.manual_outline or node.style.font_id)
     ]
     _harmonize_style_list(entries)
 
 
-def _render_fingerprint(node: TextNode) -> str:
+def _render_fingerprint(node: TextNode, rtl: bool | None = None) -> str:
     payload = node.model_dump_json(exclude={
         "layout": True, "uncertainty": True,
         "patches": {"rendered_z1_png_b64", "render_fingerprint", "render_applied"},
     })
-    return hashlib.sha256(_RENDER_IMPLEMENTATION + payload.encode()).hexdigest()
+    return hashlib.sha256(_RENDER_IMPLEMENTATION + str(rtl).encode() + payload.encode()).hexdigest()
 
 
 def _gradient_lettering_tracks(lines: list[list[int]], ink: np.ndarray, foreground: np.ndarray, pad: int) -> list[list[int]]:
@@ -2713,8 +2762,35 @@ def _gradient_lettering_tracks(lines: list[list[int]], ink: np.ndarray, foregrou
     return tracks
 
 
-def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndarray) -> np.ndarray:
-    if node.patches.rendered_z1_png_b64 and node.patches.render_fingerprint == _render_fingerprint(node):
+def _source_dialogue_weight(node, raw, clean, alpha):
+    """Use observed coverage for auto weight on previously uncalibrated dialogue."""
+    style = node.style
+    if (style.font_id or style.manual_style or style.font_weight or style.weight_scale != 1.0 or not node.bubble_polygon or not node.source_lines
+            or style.outline_width_px > 0 or style.source_font_size_px <= 0
+            or node.bubble_kind not in ("speech_oval", "thought_cloud", "shout_spiky", "narration_box")):
+        return
+    fg = np.asarray(style.fg_color_rgba[:3], np.float32)
+    mask = alpha > 0
+    if not mask.any():
+        return
+    # Project each observed stroke onto its own foreground/background axis.
+    # A thick inpaint collar around a faint glyph is not a thick black stroke.
+    axis = fg - clean[mask].astype(np.float32)
+    contrast = np.sum(axis * axis, axis=1)
+    pigment = raw[mask].astype(np.float32) - clean[mask]
+    opacity = np.zeros_like(alpha)
+    opacity[mask] = np.clip(np.sum(pigment * axis, axis=1) / np.maximum(1, contrast), 0, 1)
+    width = compute_coarea_stroke_width(opacity)
+    if width > 0:
+        style.stroke_width_px = width
+        style.font_weight = solve_font_weight_for_stroke_width(
+            style.font_category, style.source_font_size_px, width,
+            needs_cjk=any(ord(c) >= 0x3000 for c in (node.target_text or node.source_text)),
+        )
+
+
+def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndarray, rtl: bool | None = None) -> np.ndarray:
+    if node.patches.rendered_z1_png_b64 and node.patches.render_fingerprint == _render_fingerprint(node, rtl):
         return decode_image_b64(node.patches.rendered_z1_png_b64, mode="RGBA")
     rx0,ry0,rw,rh = node.patches.roi
     exemplar = (
@@ -2751,7 +2827,7 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
                 float(by - ry0 + 0.5 * bh_n),
             )
 
-    lines = [[x - rx0, y - ry0, w, h] for x, y, w, h in node.source_lines] if not enclosed else []
+    lines = [[x - rx0, y - ry0, w, h] for x, y, w, h in node.source_lines] if not moved else []
     quads = [] if moved else [[[x - rx0, y - ry0] for x, y in quad] for quad in node.source_quadrilaterals]
     if not enclosed and node.style.orientation == "vertical" and node.source_review_lines and len(node.source_review_lines) == len(lines):
         for i, (x, y, w, h) in enumerate(node.source_review_lines):
@@ -2769,14 +2845,15 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
         if safe_lines:
             has_gradient_tracks = True
             lines, quads = safe_lines, []
-            dark_art = clean_z0[foreground]
-            dark_art = dark_art[dark_art.max(axis=1) <= np.quantile(dark_art.max(axis=1), .25)]
-            rim = np.rint(np.median(dark_art, axis=0)).astype(int).tolist()
-            layout_style = node.style.model_copy(update={
-                "outline_color_rgba": rim + [255],
-                "outline_width_px": max(node.style.outline_width_px, node.style.stroke_width_px / 2),
-                "outer_outline_width_px": 0.0,
-            })
+            if not node.style.manual_outline:
+                dark_art = clean_z0[foreground]
+                dark_art = dark_art[dark_art.max(axis=1) <= np.quantile(dark_art.max(axis=1), .25)]
+                rim = np.rint(np.median(dark_art, axis=0)).astype(int).tolist()
+                layout_style = node.style.model_copy(update={
+                    "outline_color_rgba": rim + [255],
+                    "outline_width_px": max(node.style.outline_width_px, node.style.stroke_width_px / 2),
+                    "outer_outline_width_px": 0.0,
+                })
 
     lettering_domain = None
     if node.patches.lettering_domain_png_b64 and not moved:
@@ -2805,6 +2882,9 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
         y, x = np.unravel_index(np.argmax(sdf_field), sdf_field.shape)
         pole_xy = (float(x), float(y))
     fit_style = layout_style
+    fit_domain = lettering_domain
+    if enclosed and lettering_domain is None and node.fusion_mode != "diegetic_planar":
+        fit_domain = sdf_field > 0
     target_segments = node.target_segments if node.target_text.strip() else []
     while True:
         layout, glyph_alpha = solve_sdf_knuth_plass_layout(
@@ -2817,13 +2897,15 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
             enclosed_bubble=enclosed,
             source_lines=lines,
             source_quadrilaterals=quads,
+            reading_rtl=rtl,
+            split_dialogue=node.bubble_kind in ("speech_oval", "thought_cloud", "shout_spiky"),
         )
-        if lettering_domain is None or not np.any((glyph_alpha > 0) & ~lettering_domain):
+        if fit_domain is None or not np.any((glyph_alpha > 0) & ~fit_domain):
             break
         font_cap = int(np.ceil(layout.font_size)) - 1
         if font_cap < 1 or (fit_style is not layout_style and font_cap >= fit_style.source_font_size_px):
-            raise ValueError(f"Complete caption {node.id} did not fit on its measured paper")
-        fit_style = layout_style.model_copy(update={"source_font_size_px": float(font_cap)})
+            raise ValueError(f"Complete text {node.id} did not fit inside its measured boundary")
+        fit_style = layout_style.model_copy(update={"source_font_size_px": float(font_cap), "size_override_px": 0.0})
     if lettering_domain is not None and lines and node.style.orientation == "horizontal":
         # A narrow original row can force a tiny font. Also fit against the
         # whole paper band and keep the larger layout if all ink fits.
@@ -2863,6 +2945,7 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
     render_style = node.style
     if (
         (not enclosed)
+        and not render_style.manual_outline
         and node.fusion_mode not in ("diegetic_planar", "alpha_blended")
         and float(render_style.outline_width_px) < 0.25
         and np.any(comp_alpha > 0.35)
@@ -2894,7 +2977,7 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
             "outline_width_px": render_style.outline_width_px * fs_ratio,
             "outer_outline_width_px": float(getattr(render_style, "outer_outline_width_px", 0.0) or 0.0) * fs_ratio,
         })
-    if has_gradient_tracks and np.any(comp_alpha > 0.5):
+    if has_gradient_tracks and not render_style.manual_outline and np.any(comp_alpha > 0.5):
         core = comp_alpha > 0.5
         rim_radius = float(np.median(distance_transform_edt(core)[core]))
         render_style = render_style.model_copy(update={"outline_width_px": max(rim_radius, render_style.outline_width_px)})
@@ -2913,6 +2996,8 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
         z1_rgba = warp_diegetic_layer_perspective_or_spine(
             z1_rgba, (rh, rw), quad_local=quad_loc, vertical=(node.style.orientation == "vertical")
         )
+    elif enclosed:
+        z1_rgba[sdf_field <= 0] = 0
     elif (
         node.bubble_kind == "floating_sfx"
         and not moved
@@ -2939,9 +3024,52 @@ def _render_node_ink(node: TextNode, clean_z0: np.ndarray, stroke_alpha: np.ndar
                 )
 
     node.patches.rendered_z1_png_b64 = encode_png_b64(z1_rgba)
-    node.patches.render_fingerprint = _render_fingerprint(node)
+    node.patches.render_fingerprint = _render_fingerprint(node, rtl)
     return z1_rgba
 
+
+def _manual_ink(rgb: np.ndarray, box: tuple[int, int, int, int]) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """A manual rectangle limits the search; it is not an erasure mask."""
+    x, y, w, h = box
+    domain = np.zeros(rgb.shape[:2], bool)
+    domain[y:y+h, x:x+w] = True
+    crossing = np.zeros_like(domain)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    samples = gray[domain].astype(float)
+    delta = np.abs(gray.astype(float) - np.median(samples))
+    # Broad gradients and photographic noise do not establish a separate
+    # ink mode. Test contrast against both local noise and tone variation.
+    sigma = max(estimate_noise_sigma(gray), np.median(delta[domain]) / ndtri(.75), 1 / np.sqrt(12))
+    threshold = sigma * np.sqrt(2 * np.log(max(2, samples.size)))
+    if delta[domain].max() <= threshold:
+        return np.zeros_like(domain), None, crossing
+    flat = separate_paper_ink(rgb, domain)
+    if flat is not None:
+        ink, color = flat
+    else:
+        cut, eta = otsu_threshold_and_eta(delta[domain])
+        ink = domain & (delta > max(cut, threshold)) if eta else np.zeros_like(domain)
+        color = None
+
+    # Reject dots on a confirmed periodic lattice, including inverted screens.
+    # Do not turn preserved dots into occluders over the replacement glyphs.
+    exclude_screen_dots(ink)
+    # Lines continuing out of the selection are panel/illustration evidence.
+    # Use the same pigment test on the immediate exterior instead of erasing
+    # a whole connected frame when only a few pixels fall inside the box.
+    if ink.any():
+        outside = ~domain & (cv2.dilate(domain.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+        if outside.any():
+            center = color if color is not None else np.median(rgb[domain & ~ink], axis=0)
+            fg = np.median(rgb[ink], axis=0)
+            distance = np.linalg.norm(rgb[outside].astype(float) - fg, axis=1)
+            exterior_ink = np.zeros_like(domain)
+            exterior_ink[outside] = distance < np.linalg.norm(rgb[outside].astype(float) - center, axis=1)
+            count, labels = cv2.connectedComponents((ink | exterior_ink).astype(np.uint8))
+            border = np.bincount(labels[exterior_ink], minlength=count) > 0
+            crossing = ink & border[labels]
+            ink &= ~crossing
+    return ink, color, crossing
 
 
 def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None:
@@ -2968,27 +3096,36 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
         pad = max(8, min(32, min(sw, sh) // 4))
         rx0, ry0 = max(0, sx - pad), max(0, sy - pad)
         rw, rh = min(W, sx + sw + pad) - rx0, min(H, sy + sh + pad) - ry0
-        full_mask = np.zeros((H, W), dtype=bool)
-        full_mask[sy : sy + sh, sx : sx + sw] = True
-
-        clean_roi: np.ndarray | None = None
-        try:
-            clean_roi = learned_clean_plate_full_context(raw_rgb, full_mask, roi=(rx0, ry0, rw, rh))
-        except Exception:
-            clean_roi = None
-        if clean_roi is None or clean_roi.shape[:2] != (rh, rw):
-            clean_roi = cv2.inpaint(
-                raw_rgb[ry0 : ry0 + rh, rx0 : rx0 + rw],
-                (full_mask[ry0 : ry0 + rh, rx0 : rx0 + rw].astype(np.uint8) * 255),
-                3,
-                cv2.INPAINT_TELEA,
-            )
-        alpha_u8 = full_mask[ry0 : ry0 + rh, rx0 : rx0 + rw].astype(np.uint8) * 255
-        node.restoration_path = "lama_masked"
+        raw_roi = raw_rgb[ry0:ry0+rh, rx0:rx0+rw]
+        region, paper, crossing = _manual_ink(raw_roi, (sx-rx0, sy-ry0, sw, sh))
+        alpha_u8 = region.astype(np.uint8) * 255
+        clean_roi = raw_roi.copy()
+        if not region.any():
+            if node.source_text.strip():
+                node.uncertainty.needs_review = True
+                if "manual_ink_unresolved" not in node.uncertainty.reasons:
+                    node.uncertainty.reasons.append("manual_ink_unresolved")
+        elif paper is not None:
+            clean_roi[region] = paper
+            node.restoration_path = "solid_fill"
+        else:
+            full_mask = np.zeros((H, W), dtype=bool)
+            full_mask[ry0:ry0+rh, rx0:rx0+rw] = region
+            try:
+                prediction = learned_clean_plate_full_context(raw_rgb, full_mask, roi=(rx0, ry0, rw, rh))
+            except (RuntimeError, OSError, ValueError):
+                prediction = None
+            if prediction is None or prediction.shape != raw_roi.shape:
+                radius = float(np.median(fast_edt(region)[region]))
+                prediction = cv2.inpaint(raw_roi, alpha_u8, radius, cv2.INPAINT_TELEA)
+                node.restoration_path = "narrow_slit_pde"
+            else:
+                node.restoration_path = "lama_masked"
+            clean_roi[region] = prediction[region]
 
         # If a brand-new manual box still carries the default dark ink color on a dark substrate,
         # invert text polarity so manual labels on black panels remain legible.
-        if node.style.fg_color_rgba[:3] == [12, 12, 14]:
+        if not node.style.manual_ink and node.style.fg_color_rgba[:3] == [12, 12, 14]:
             box_clean = clean_roi[sy - ry0 : sy - ry0 + sh, sx - rx0 : sx - rx0 + sw]
             if box_clean.size > 0 and float(np.median(box_clean)) < 90.0:
                 node.style.fg_color_rgba = [248, 248, 250, 255]
@@ -2996,7 +3133,8 @@ def _ensure_node_patches_for_render(raw_rgb: np.ndarray, node: TextNode) -> None
         node.patches.roi = [rx0, ry0, rw, rh]
         node.patches.clean_z0_png_b64 = encode_png_b64(clean_roi)
         node.patches.stroke_alpha_png_b64 = encode_png_b64(alpha_u8)
-        node.patches.z2_occluder_mask_png_b64 = ""
+        node.patches.source_observed_ink_png_b64 = node.patches.stroke_alpha_png_b64
+        node.patches.z2_occluder_mask_png_b64 = encode_png_b64(crossing.astype(np.uint8) * 255) if crossing.any() else ""
         node.patches.shading_map_png_b64 = ""
         node.patches.rendered_z1_png_b64 = ""
         node.patches.render_fingerprint = ""
@@ -3056,6 +3194,8 @@ def _hanzi_variant_table() -> dict[int, str]:
 def _is_unchanged_surface_text(node: TextNode, target_lang: str = "") -> bool:
     if bool(getattr(node, "keep_original", False)):
         return True
+    if node.style.manual_style or node.style.manual_ink or node.style.manual_outline:
+        return False
     if node.source_bbox is not None and node.bbox != node.source_bbox:
         return False
     is_surface = (
@@ -3093,12 +3233,16 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
             node.source_bbox = node.bbox.copy()
         node.patches.rendered_z2_extension_png_b64 = ""
         node.patches.render_applied = False
+        # A partial editor save must not erase the other, still-unread bubbles.
+        if node.recognition_pending and not node.target_text.strip() and not node.source_text.strip():
+            continue
         if _is_unchanged_surface_text(node, req.target_lang):
             continue
         _ensure_node_patches_for_render(raw_rgb, node)
         active_nodes.append(node)
+    rtl = dom.format_profile == "manga_rtl"
     any_valid_cache = any(
-        bool(n.patches.rendered_z1_png_b64) and n.patches.render_fingerprint == _render_fingerprint(n)
+        bool(n.patches.rendered_z1_png_b64) and n.patches.render_fingerprint == _render_fingerprint(n, rtl)
         for n in active_nodes
     )
     if not any_valid_cache:
@@ -3151,7 +3295,8 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
         item: tuple[TextNode, int, int, int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None],
     ):
         node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2 = item
-        z1_rgba = _render_node_ink(node, clean_z0, stroke_alpha)
+        _source_dialogue_weight(node, raw_rgb[ry0:ry0+rh, rx0:rx0+rw], clean_z0, stroke_alpha)
+        z1_rgba = _render_node_ink(node, clean_z0, stroke_alpha, rtl)
         return (node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, z1_rgba)
 
     if len(decoded_inputs) <= 1:
@@ -3159,58 +3304,8 @@ def typeset_and_render_page(req: RenderRequest) -> RenderResponse:
     else:
         prepared = list(_NODE_POOL.map(_render_item, decoded_inputs))
 
-    if not any_valid_cache:
-        peer_groups: dict[tuple[str, str], list[int]] = {}
-        for idx, item in enumerate(prepared):
-            n = item[0]
-            if n.bubble_kind in ("speech_oval", "narration_box"):
-                peer_groups.setdefault((n.bubble_kind, str(n.style.orientation)), []).append(idx)
-        for raw_idxs in peer_groups.values():
-            if len(raw_idxs) < 3:
-                continue
-            # Partition post-render peer clamping by weight compatibility so heavy emphasis
-            # bubbles are never clamped down to regular dialogue font size.
-            visited_p = [False] * len(raw_idxs)
-            sub_idx_groups: list[list[int]] = []
-            for a_i in range(len(raw_idxs)):
-                if visited_p[a_i]:
-                    continue
-                comp = [a_i]
-                visited_p[a_i] = True
-                q_p = [a_i]
-                while q_p:
-                    u_i = q_p.pop()
-                    su = prepared[raw_idxs[u_i]][0].style
-                    for v_i in range(len(raw_idxs)):
-                        if not visited_p[v_i] and _styles_weight_compatible(su, prepared[raw_idxs[v_i]][0].style):
-                            visited_p[v_i] = True
-                            comp.append(v_i)
-                            q_p.append(v_i)
-                sub_idx_groups.append([raw_idxs[k] for k in comp])
-            for idxs in sub_idx_groups:
-                if len(idxs) < 3:
-                    continue
-                fs_vals = [
-                    float(prepared[i][0].layout.font_size)
-                    for i in idxs
-                    if prepared[i][0].layout is not None and float(prepared[i][0].layout.font_size) > 0
-                ]
-                if len(fs_vals) < 3:
-                    continue
-                med_fs = float(round(float(np.median(fs_vals))))
-                for i in idxs:
-                    n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, _ = prepared[i]
-                    if n.layout is None:
-                        continue
-                    cur_fs = float(n.layout.font_size)
-                    if med_fs + 1.0 < cur_fs <= 1.35 * med_fs:
-                        scale_up = 0.96 if n.style.orientation == "vertical" else 0.92
-                        n.style.source_font_size_px = med_fs / scale_up
-                        n.patches.render_fingerprint = ""
-                        n.patches.rendered_z1_png_b64 = ""
-                        new_z1 = _render_node_ink(n, clean_z0, stroke_alpha)
-                        prepared[i] = (n, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, new_z1)
-
+    # Peer harmony is computed from measured source styles before layout.
+    # A long translation on another balloon must not shrink this one's source em.
     sigma_n_est: float | None = None
     for node, rx0, ry0, rw, rh, clean_z0, stroke_alpha, shading_u8, alpha_u8, z2, z1_rgba in prepared:
         raw_roi = composite[ry0 : ry0 + rh, rx0 : rx0 + rw].copy()

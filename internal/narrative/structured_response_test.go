@@ -53,7 +53,7 @@ func TestBackendRequestsExactStructuredContract(t *testing.T) {
 		if fields["target_text"] != nil {
 			t.Error("redundant independently generated target_text returned to the wire contract")
 		}
-		writeChatStream(w, `{"turns":[{"badge":1,"intent":"语气自然","target_segments":["完整","\n译文"],"rubies":[]}]}`)
+		writeChatStream(w, `{"turns":[{"badge":1,"target_segments":["完整","\n译文"]}]}`)
 	}))
 	defer server.Close()
 	backend := &OpenAICompatibleBackend{baseURL: server.URL, httpClient: server.Client(), diagnosticsPath: t.TempDir()}
@@ -69,7 +69,7 @@ func TestBackendRequestsExactStructuredContract(t *testing.T) {
 func TestWrongResponseEnvelopeAndDuplicateBadgeAreContractErrors(t *testing.T) {
 	for _, body := range []string{
 		`{"nodes":[{"id":"requested","target_text":"译文"}]}`,
-		`{"turns":[{"badge":99,"intent":"wrong","target_segments":["译文"],"rubies":[]}]}`,
+		`{"turns":[{"badge":99,"target_segments":["译文"]}]}`,
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeChatStream(w, body)

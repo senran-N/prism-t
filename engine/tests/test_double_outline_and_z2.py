@@ -186,6 +186,30 @@ def test_unchanged_surface_text_skips_erasure_and_preserves_raw_pixels():
     assert not np.array_equal(decode_image_b64(edited.composite_png_b64), raw)
 
 
+def test_pending_vision_box_preserves_source_until_translation_arrives():
+    from prism_t_engine.codec import decode_image_b64, encode_png_b64
+    from prism_t_engine.pipeline import typeset_and_render_page
+    from prism_t_engine.schemas import PageDOM, PatchLayers, RenderRequest, TextNode
+
+    raw = np.full((80, 120, 3), 245, dtype=np.uint8)
+    raw[25:55, 45:75] = 19
+    node = TextNode(
+        id="pending", bbox=[10, 10, 100, 60], recognition_pending=True,
+        patches=PatchLayers(
+            roi=[0, 0, 120, 80],
+            clean_z0_png_b64=encode_png_b64(np.full_like(raw, 245)),
+            stroke_alpha_png_b64=encode_png_b64(np.full(raw.shape[:2], 255, dtype=np.uint8)),
+        ),
+    )
+    request = RenderRequest(raw_image_png_b64=encode_png_b64(raw), dom=PageDOM(width=120, height=80, nodes=[node]))
+    pending = typeset_and_render_page(request)
+    assert not pending.dom.nodes[0].patches.render_applied
+    assert np.array_equal(decode_image_b64(pending.composite_png_b64, mode="RGB"), raw)
+    request.dom.nodes[0].target_text = "Hello"
+    ready = typeset_and_render_page(request)
+    assert ready.dom.nodes[0].patches.render_applied
+    assert not np.array_equal(decode_image_b64(ready.composite_png_b64, mode="RGB"), raw)
+
 def test_double_outline_on_textured_brick_background_does_not_bleed_into_mortar():
     """On non-smooth textured artwork (e.g., brick walls or shaded anatomy),
     refine_text_alpha must tightly follow the glyph and its double outline

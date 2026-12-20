@@ -451,9 +451,25 @@ def build_narrative_dag_and_ground_speakers(
     def _sort_group(indices: list[int]) -> list[int]:
         if len(indices) <= 1:
             return list(indices)
-        g_boxes = [reading_boxes[i] for i in indices]
-        local_ord = _topological_order_boxes(g_boxes, rtl=rtl)
-        return [indices[k] for k in local_ord]
+        # A joined balloon is one turn in the panel. Sort the two utterances
+        # inside it before expanding the panel order, so that a nearby balloon
+        # cannot interrupt the exchange. Groups never cross panel boundaries.
+        groups = {}
+        for i in indices:
+            group = nodes_meta[i].get("_dialogue_group")
+            groups.setdefault(("dialogue", group) if group is not None else ("single", i), []).append(i)
+        turns, bounds = [], []
+        for members in groups.values():
+            boxes = [reading_boxes[i] for i in members]
+            if len(members) == 1:
+                turns.append(members)
+                bounds.append(boxes[0])
+                continue
+            axis = nodes_meta[members[0]]["_dialogue_axis"]
+            turns.append(sorted(members, key=lambda i: nodes_meta[i]["bbox"][axis], reverse=axis == 0 and rtl))
+            left, top, right, bottom = zip(*boxes)
+            bounds.append((min(left), min(top), max(right), max(bottom)))
+        return [i for k in _topological_order_boxes(bounds, rtl=rtl) for i in turns[k]]
 
     # Order nodes panel-by-panel: attach localized aside commentary immediately after its closest
     # primary anchor within the panel, keeping distant isolated asides at the end of the panel.

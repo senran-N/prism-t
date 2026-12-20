@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/Release-v0.1.1-5B50F0?style=flat-square" alt="Release v0.1.1" /></a>
+  <a href="https://github.com/senran-N/prism-t/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-5B50F0?style=flat-square" alt="Release v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-10B981?style=flat-square" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-00B4D8?style=flat-square" alt="Platform Windows x64" />
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/Community-LINUX%20DO-1D1A4A?style=flat-square" alt="LINUX DO Community" /></a>
@@ -20,6 +20,8 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 ---
 
 ## 核心特性
+
+- **[阅读与翻译](docs/reader-and-sources.md)**：顶栏切换「阅读」和「翻译」（`Ctrl+1` / `Ctrl+2`）。阅读页可从书架打开作品，或并行搜索自己添加的图源。`Ctrl+O` 打开本地图片、文件夹或 CBZ/ZIP。支持单页、双页和条漫连续滚动。首次使用时仅搜索本地书架，可在「阅读 → 图源管理」保存目录或导入自己的 JavaScript 插件。翻译页支持导入 TTF/OTF 与整页复用排版。
 
 - **无损预检与长条漫无缝缝合**
   - 基于二维 Haar 小波下四分位 MAD 估计图像噪声基准 $\hat{\sigma}_n$，结合 CIE Lab 统计与几何方向分布自动判定版式（`manga_rtl`、`webtoon_vertical`、`comic_ltr`）。
@@ -45,7 +47,7 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
   - 支持目录流式断点续译（`--stream --resume --continue-on-error`）、单页算子并行与多页并发（`PRISM_T_CONCURRENCY`），逐页原子落盘并写入本地 SQLite WAL 数据库。
 
 - **原生 GPU 桌面工作台（`Prism-T.exe`）与多形态导出**
-  - 基于 C++20、`Etch 0.1.3`、`Inlay 0.1.3` 与 `SDL3` 构建，支持首帧渲染后再显窗（无黑屏闪烁）、后台非阻塞托管 `prismtd.exe` 生命周期与 Windows Job Object 退出回收。
+  - 基于 C++20、`Etch 0.3.1`、`Inlay 0.3.1` 与 `SDL3` 构建，显窗后提交可绘制帧、后台非阻塞托管 `prismtd.exe` 生命周期与 Windows Job Object 退出回收。
   - 提供作品书架、文件夹 / `.cbz` 拖入导入与实时预览、原图 / 成图 / 去字底图（`Z0`）/ 斜切幕帘 / 像素差异视图、撤销重做、气泡检查器（「保留原图」开关、字号与连续字重滑块、颜色原色保留、阅读顺序微调）、4 标签设置与内置主流大模型预设、应用内环境与模型一键部署（支持实时字节进度、取消回收与国内镜像加速）以及更新检查。
   - 原生纯 Go 实现 Adobe Photoshop `.psd` v1 编码（PackBits RLE + UTF-16BE `8BIMluni` 图层名），固定分层为 `00_Original_Raw` -> `01_Restored_Clean_Z0` -> `02..N_Node_Z1` -> `99_Foreground_Occluders_Z2`，同时支持单页 PNG、整部批量图片目录与 `.cbz` 导出。
 
@@ -78,12 +80,12 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 
 ### Windows 桌面版（推荐）
 
-前往 [GitHub Releases (`v0.1.1`)](https://github.com/senran-N/prism-t/releases/tag/v0.1.1) 下载发布包：
+前往 [GitHub Releases (`v0.2.0`)](https://github.com/senran-N/prism-t/releases/tag/v0.2.0) 下载发布包：
 
 | 文件 | 说明 |
 | --- | --- |
-| `Prism-T-0.1.1-Setup.exe` | Windows 10/11 (x64) 安装包（简中 / 英文向导，内置 MSVC 运行库与独立 `uv.exe`） |
-| `Prism-T-0.1.1-win64-portable.zip` | 绿色便携包（解压后直接运行 `Prism-T.exe`） |
+| `Prism-T-0.2.0-Setup.exe` | Windows 10/11 (x64) 安装包（简中 / 英文向导，内置 MSVC 运行库与独立 `uv.exe`） |
+| `Prism-T-0.2.0-win64-portable.zip` | 绿色便携包（解压后直接运行 `Prism-T.exe`） |
 | `SHA256SUMS.txt` | 发布包 SHA-256 校验值 |
 
 首次运行步骤：
@@ -92,14 +94,33 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 2. 在欢迎页或 **设置** 中点击 **一键初始化**，自动创建隔离 Python 运行环境（支持 NVIDIA CUDA 或 CPU 模式）并下载经 SHA-256 校验的视觉模型权重。国内网络可勾选 **国内镜像**（清华 TUNA PyPI、南京大学 PyTorch 与 HF-Mirror）加速。
 3. 在 **设置 -> 翻译与模型** 中选择内置大模型预设并填入 API 密钥（可选配置 HTTP / SOCKS5 代理），拖入漫画目录或 `.cbz` 即可开始翻译。
 
+### 翻译当前页
+
+从书架点 **编辑译文**，或在阅读器点 **编辑本页**。右侧显示已译框数。选择一个气泡点 **识别当前框**，也可以点 **补译剩余 N 框**。补译会跳过已有译文及设为保留原图的框，按阅读顺序逐框保存。遇到失败会停在对应框；如果提示草稿已保留，核对后按 `Ctrl+Enter` 提交，避免再次请求模型。草稿保存在当前桌面会话，关闭前请确认保存成功。
+
+视觉识字需要支持图片的模型，并开启 **结合画面翻译**。识字和补译会向所配置的服务发送图像上下文。查看整页译文按 `1`，斜切对比按 `4`。
+
+### 预览气泡排版
+
+在右侧修改译文、字号、字距或行距时，画布会切到成图，先用桌面字体在文字框内显示估算效果。停下后，**排版预览** 会显示正式引擎处理过的字体、折行、描边和遮挡。底图尚未修复时无法精排。预览不会调用翻译模型，也不会保存页面。
+
+字号是目标值。若显示 **已缩至 13 px**，说明引擎为了让文字放得下而缩小了字号。可以缩短译文或减小间距，再看实际字号。点 **看已存** / **看草稿** 对比，或点 **还原样式** 只撤回当前框的样式，保留改过的译文。确认后按 `Ctrl+Enter` 提交本页所有草稿。
+
+### 自定义文字色和描边色
+
+在气泡编辑器中选择 **文字色** 或 **描边色**。拖动右侧彩条选色相，在左侧色盘里调饱和度和明度。也可以输入 `#RRGGBB`、`#RRGGBBAA`，或分别填写 R、G、B、A（0–255）。文字和描边各有独立的不透明度，最上面的整体不透明度会同时影响两者。选中已关闭的描边并调色时，编辑器会先开启 1 px 描边，之后可以继续调宽度。
+
+点 **吸管** 可以在原图上查看光标位置的色值，单击取色，按 `Esc` 取消。**原色** 恢复当前通道上次保存的颜色。色盘下方保留了预设色。点 **存色** 可在本次会话中跨气泡复用自选颜色，右键移除。
+
 ### 桌面端常用快捷键
 
 | 快捷键 | 功能 |
 | --- | --- |
+| `R` / `Esc` | 打开阅读器 / 返回工作台（`H` 隐藏工具栏，`F11` 全屏） |
 | `1` / `2` / `3` / `4` / `5` | 切换视图：成图 / 原图 / 去字底图 (`Z0`) / 斜切对比 / 像素差异 (`L_inf`) |
 | `B` / `F` / `Z` / `N` / `0` | 气泡框 / 阅读顺序流 / 光学放大镜 / 手动框选新节点 / 画面适应视口 |
 | `[` / `]` | 上一页 / 下一页 |
-| `Ctrl+Enter` | 提交当前气泡编辑并毫秒级重渲 `Z1` |
+| `Ctrl+Enter` | 提交本页气泡草稿并重渲 `Z1` |
 | `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | 撤销 / 重做页面编辑 |
 | `Ctrl+O` / `Ctrl+,` / `Ctrl+K` | 导入漫画 / 打开设置 / 打开命令面板 |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+J` | 折叠或展开左侧目录 / 右侧检查器 / 任务日志抽屉 |
@@ -109,7 +130,7 @@ Prism-T 是一个面向日式漫画、彩色长条漫（Webtoon）与横排美�
 
 ## 从源码构建
 
-环境要求：**Go 1.24+**、**Python 3.11+**（含 [`uv`](https://docs.astral.sh/uv/)）、**C++20 工具链**（CMake 3.24+、Ninja、Windows x64 Native Tools / `vcvars64.bat` 与同级仓库 `Etch 0.1.3` / `Inlay 0.1.3`）。编译 Windows 安装程序另需 Inno Setup 7。
+环境要求：**Go 1.25+**、**Python 3.11+**（含 [`uv`](https://docs.astral.sh/uv/)）、**C++20 工具链**（CMake 3.24+、Ninja、Windows x64 Native Tools / `vcvars64.bat` 与同级仓库 `Etch 0.3.1` / `Inlay 0.3.1`）。编译 Windows 安装程序另需 Inno Setup 7。
 
 ```powershell
 # 1. 安装 Python 视觉与数学算子依赖
@@ -125,9 +146,9 @@ $env:CGO_ENABLED="0"; go build -ldflags="-s -w" -o prismtd.exe ./cmd/prismtd
 cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build desktop/build
 
-# 5. 运行桌面端（自动托管本地 prismtd.exe），或构建 0.1.1 发布安装包
+# 5. 运行桌面端（自动托管本地 prismtd.exe），或构建 0.2.0 发布安装包
 .\desktop\build\Prism-T.exe
-.\scripts\build-release.ps1 -Version 0.1.1
+.\scripts\build-release.ps1 -Version 0.2.0
 ```
 
 > Linux / macOS 下编译控制平面请使用 `CGO_ENABLED=0 go build -ldflags="-s -w" -o prismtd ./cmd/prismtd`。首次启动若未设置 `PRISM_T_ADMIN_TOKEN`，管理员令牌将自动生成于用户数据目录的 `admin.key`。
@@ -238,7 +259,7 @@ ctest --test-dir desktop/build --output-on-failure
 - [AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting)（基于 [LaMa](https://github.com/advimman/lama) 的漫画背景修复模型）
 - [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small)（日文源字识别 ONNX 权重，其权重受 CC BY-NC-SA 4.0 许可约束，详见下载目录 `NOTICE`）
 
-桌面界面与基础组件：`Etch 0.1.3`、`Inlay 0.1.3`、`SDL3`、`HarfBuzz`、`SQLite`。
+桌面界面与基础组件：`Etch 0.3.1`、`Inlay 0.3.1`、`SDL3`、`HarfBuzz`、`SQLite`。
 
 ---
 

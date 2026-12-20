@@ -85,7 +85,6 @@ func (b *keepOriginalPipelineBackend) LocalizeScript(_ context.Context, _ string
 		b.localizedIDs = append(b.localizedIDs, n.ID)
 		out[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "打招呼",
 			TargetSegments: []string{"早上好"},
 		}
 	}
@@ -101,8 +100,8 @@ func TestOrchestratorStage1KeepOriginalExcludesFromRestorePage(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/detect_layout":
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
 			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
 				LayoutToken: "tok_stage1_keep",
 				DOM: dom.PageDOM{
@@ -113,7 +112,7 @@ func TestOrchestratorStage1KeepOriginalExcludesFromRestorePage(t *testing.T) {
 					},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
@@ -192,8 +191,8 @@ func TestOrchestratorPresetKeepOriginalExcludesFromRestoreMergesAndFinishes(t *t
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/detect_layout":
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
 			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
 				LayoutToken: "tok_preset_keep",
 				DOM: dom.PageDOM{
@@ -204,7 +203,7 @@ func TestOrchestratorPresetKeepOriginalExcludesFromRestoreMergesAndFinishes(t *t
 					},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
@@ -326,8 +325,8 @@ func TestOrchestratorWindowedKeepOriginalExcludesFromRestorePage(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/detect_layout":
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
 			var req AnalyzeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if req.ImagePNGB64 == rawB640 {
@@ -353,7 +352,7 @@ func TestOrchestratorWindowedKeepOriginalExcludesFromRestorePage(t *testing.T) {
 					},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()

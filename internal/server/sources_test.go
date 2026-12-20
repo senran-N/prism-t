@@ -84,10 +84,10 @@ func testShelfSourceImport(t *testing.T, analyzeOnly bool) {
 			}},
 			Metrics: dom.PageMetrics{BitExactUnmaskedRatio: 1.0, TotalNodes: 1},
 		}
-		switch r.URL.Path {
-		case "/v1/detect_layout":
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
 			_ = json.NewEncoder(w).Encode(engine.DetectLayoutResponse{DOM: pd, LayoutToken: "tok"})
-		case "/v1/restore_page", "/v1/analyze":
+		case "/v1/analyze?stage=restore", "/v1/analyze":
 			_ = json.NewEncoder(w).Encode(engine.AnalyzeResponse{DOM: pd, CleanPreviewPNGB64: sampleB64})
 		case "/v1/render":
 			_ = json.NewEncoder(w).Encode(engine.RenderResponse{DOM: pd, CompositePNGB64: sampleB64})
@@ -145,6 +145,19 @@ func testShelfSourceImport(t *testing.T, analyzeOnly bool) {
 		return resp
 	}
 
+	// No configured sources means no remote search or provider catalog.
+	empty := authDo(http.MethodGet, "/api/v1/sources", nil)
+	var response map[string]json.RawMessage
+	if err := json.NewDecoder(empty.Body).Decode(&response); err != nil || len(response) != 1 || string(response["sources"]) != "[]" {
+		t.Fatalf("unexpected default sources: %v, %v", response, err)
+	}
+	empty.Body.Close()
+	missing := authDo(http.MethodPost, "/api/v1/sources/probe", map[string]any{"action": "search", "query": "title"})
+	missing.Body.Close()
+	if missing.StatusCode != http.StatusBadRequest {
+		t.Fatalf("search without source: %d", missing.StatusCode)
+	}
+
 	// 1. Add and list a saved comic source
 	resp := authDo(http.MethodPost, "/api/v1/sources", map[string]any{
 		"name": "Local Test JSON", "kind": "json_manifest", "base_url": imgSrv.URL + "/manifest.json",
@@ -190,6 +203,18 @@ func testShelfSourceImport(t *testing.T, analyzeOnly bool) {
 		}
 	}
 
+	for query, expected := range map[string]int{"stREAM": 2, "no match": 0} {
+		resp = authDo(http.MethodPost, "/api/v1/sources/probe", map[string]any{
+			"source_id": createdSrc.ID, "action": "search", "query": query,
+		})
+		var result source.BrowseResult
+		err := json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || len(result.Pages) != expected {
+			t.Fatalf("saved source search %q: %+v (%v)", query, result, err)
+		}
+	}
+
 	// 3. Start streaming download-while-translating job
 	resp = authDo(http.MethodPost, "/api/v1/jobs/source-translate", map[string]any{
 		"source_kind":   "json_manifest",
@@ -232,6 +257,12 @@ func testShelfSourceImport(t *testing.T, analyzeOnly bool) {
 	w, err := st.GetWork(context.Background(), snap.WorkID)
 	if err != nil || w.CoverPageID == 0 || w.PageCount != 2 || w.FormatProfile != "manga_rtl" {
 		t.Fatalf("work metadata mismatch: %+v err=%v", w, err)
+	}
+	resp = authDo(http.MethodGet, fmt.Sprintf("/api/v1/pages/%d/thumbnail", w.CoverPageID), nil)
+	cover, err := png.DecodeConfig(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || max(cover.Width, cover.Height) > 384 {
+		t.Fatalf("book cover: %+v (%v)", cover, err)
 	}
 	for i, pageID := range snap.PageIDs {
 		rec, err := st.GetPage(context.Background(), pageID)

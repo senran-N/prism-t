@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,6 +18,7 @@ struct HttpResponse {
     int status = 0;
     std::string body;
     std::string content_type;
+    std::string preview_sizes;
     std::string error;
     int exported_pages = -1;
     int skipped_pages = -1;
@@ -45,10 +47,8 @@ public:
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
 
-    void set_base_url(std::string base_url);
     std::string base_url() const;
 
-    void set_admin_token(std::string token);
     std::string admin_token() const;
 
     void set_timeouts_ms(int resolve_ms, int connect_ms, int send_ms, int receive_ms);
@@ -57,7 +57,8 @@ public:
     // Streams successful responses to the sink and retains error bodies for diagnostics.
     using BodySink = std::function<bool(std::string_view)>;
     HttpResponse download(std::string_view path, int receive_timeout_ms, const BodySink& sink);
-    HttpResponse post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms = 120000);
+    HttpResponse post_script(std::string_view path, const std::string& script);
+    HttpResponse post_json(std::string_view path, const std::string& json_body, int receive_timeout_ms = 120000, std::stop_token stop = {});
     HttpResponse patch_json(std::string_view path, const std::string& json_body, int receive_timeout_ms = 30000);
     HttpResponse del(std::string_view path, int receive_timeout_ms = 30000);
     HttpResponse post_multipart(
@@ -73,7 +74,6 @@ public:
         const std::function<void(bool connected, const std::string& status_msg)>& on_state = {});
 
     void cancel_sse();
-    void reconnect_sse();
 
 private:
     using NativeHandle = uintptr_t;
@@ -84,18 +84,17 @@ private:
         std::string_view content_type,
         const void* body_data,
         uint64_t body_size,
-        int receive_timeout_ms, const BodySink& sink = {}, const BodyWriter& upload = {});
+        int receive_timeout_ms, const BodySink& sink = {}, const BodyWriter& upload = {}, std::stop_token stop = {});
 
     mutable std::mutex cfg_mu_;
-    std::string base_url_;
-    std::string admin_token_;
+    const std::string base_url_;
+    const std::string admin_token_;
     int resolve_timeout_ms_ = 5000;
     int connect_timeout_ms_ = 5000;
     int send_timeout_ms_ = 30000;
     int receive_timeout_ms_ = 30000;
 
     std::atomic<NativeHandle> active_sse_req_{0u};
-    std::atomic<uint64_t> sse_epoch_{0u};
 };
 
 class ManagedDaemonProcess {

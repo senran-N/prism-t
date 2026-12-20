@@ -41,7 +41,7 @@ func TestLiveSourceEvidence(t *testing.T) {
 	}
 	cfg.DataDir = filepath.Join(filepath.Dir(path), "provider_diagnostics")
 	started := time.Now()
-	ctx := context.WithValue(context.Background(), pageImageKey{}, raw)
+	ctx := withPageImage(context.Background(), raw)
 	results, err := NewOpenAICompatibleBackend(cfg).TranscribeNodes(ctx, fixture.Nodes)
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +112,7 @@ func TestLivePartitionedSourceEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	ctx := context.WithValue(context.Background(), pageImageKey{}, raw)
+	ctx := withPageImage(context.Background(), raw)
 	work, err := st.EnsureWork(ctx, "Actual source-only probe", "auto", "zh-CN", "manga_rtl")
 	if err != nil {
 		t.Fatal(err)

@@ -3,6 +3,7 @@ package narrative
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"image"
 	"image/color"
@@ -12,6 +13,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"sync"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
@@ -33,8 +35,6 @@ const (
 	nodeCropSheetMaxTargetWidth = 1400
 )
 
-type parsedPageImageKey struct{}
-
 type cropSheetTile struct {
 	Index      int     `json:"index"`
 	ID         string  `json:"id"`
@@ -43,12 +43,40 @@ type cropSheetTile struct {
 	SheetRect  [4]int  `json:"sheet_rect"`
 }
 
-func decodePageImage(ctx context.Context, raw []byte) (image.Image, error) {
-	if img, ok := ctx.Value(parsedPageImageKey{}).(image.Image); ok && img != nil {
-		return img, nil
+type pageImageKey struct{}
+
+// Keep the decoded pixels local to one page. A checkpoint hit or a text-only
+// backend never needs to allocate an image.
+func withPageImage(ctx context.Context, raw []byte) context.Context {
+	decode := sync.OnceValues(func() (image.Image, error) {
+		img, _, err := image.Decode(bytes.NewReader(raw))
+		return img, err
+	})
+	return context.WithValue(ctx, pageImageKey{}, decode)
+}
+
+func decodePageImage(ctx context.Context) (image.Image, error) {
+	decode, ok := ctx.Value(pageImageKey{}).(func() (image.Image, error))
+	if !ok {
+		return nil, fmt.Errorf("visual recognition requires original page pixels")
 	}
-	img, _, err := image.Decode(bytes.NewReader(raw))
-	return img, err
+	return decode()
+}
+
+// All localization batches, including retries after a size limit and the
+// optional audit, use the same page-wide numbering after visual reordering.
+func pageOverview(ctx context.Context, requests []NodeTranslationRequest) func() (string, error) {
+	return sync.OnceValues(func() (string, error) {
+		source, err := decodePageImage(ctx)
+		if err != nil {
+			return "", fmt.Errorf("decode page for localization: %w", err)
+		}
+		jpeg, err := buildSceneOverviewJPEGWithLimit(source, requests, stage3OverviewMaxDim, stage3OverviewJPEGQuality)
+		if err != nil {
+			return "", fmt.Errorf("build localization overview: %w", err)
+		}
+		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpeg), nil
+	})
 }
 
 func fillSolidRect(dst *image.RGBA, r image.Rectangle, c color.Color) {

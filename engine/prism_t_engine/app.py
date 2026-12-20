@@ -10,6 +10,7 @@ from . import __version__
 from .models import warmup_models
 from .pipeline import (
     LayoutTokenExpiredError,
+    layout_cache,
     analyze_and_restore_page,
     detect_page_layout,
     restore_page_from_layout,
@@ -83,7 +84,7 @@ def health() -> dict:
     return {
         "status": "ok",
         "version": __version__,
-        "staged_analyze": True,
+        "layout_cache": layout_cache.stats(),
         "device": ocr_status["requested_device"],
         "hardware": hardware_status(),
         "ocr": ocr_status,

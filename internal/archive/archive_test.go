@@ -113,9 +113,9 @@ func TestNaturalSortAndVirtualCanvasStitching(t *testing.T) {
 
 	// The final standalone page has the same name as the generated canvas.
 	callIdx := 0
-	units, err := BuildVirtualUnits([]InputPage{p1, p2, p3}, 2000, func(_, _ []byte) bool {
+	units, err := BuildVirtualUnits([]InputPage{p1, p2, p3}, 2000, func(_, _ []byte) (bool, error) {
 		callIdx++
-		return callIdx == 1
+		return callIdx == 1, nil
 	})
 	if err != nil {
 		t.Fatalf("BuildVirtualUnits: %v", err)

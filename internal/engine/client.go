@@ -11,16 +11,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"prism-t/internal/apperr"
 	"prism-t/internal/dom"
 )
-
-// ErrEndpointNotFound indicates the operator server does not implement a newer
-// endpoint (e.g., /v1/detect_layout on legacy mock servers).
-var ErrEndpointNotFound = errors.New("engine endpoint not found")
 
 type httpStatusError struct {
 	StatusCode int
@@ -41,17 +36,13 @@ func engineResponseError(resp *http.Response) error {
 	message := fmt.Sprintf("compute engine returned HTTP %d", status)
 	code := ""
 	var wire struct {
-		Code    string          `json:"code"`
-		Message string          `json:"error"`
-		Detail  json.RawMessage `json:"detail"`
+		Code    string `json:"code"`
+		Message string `json:"error"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&wire) == nil {
 		if wire.Message != "" {
 			message = wire.Message
 			code = wire.Code
-		} else if status < 500 {
-			// Pre-contract engines returned a string detail or a Pydantic error list containing request inputs.
-			_ = json.Unmarshal(wire.Detail, &message)
 		}
 	}
 	if code == "internal_error" || (code == "" && publicStatus == http.StatusBadGateway) {
@@ -67,25 +58,9 @@ func engineTransportError(err error) error {
 	return apperr.Wrap(http.StatusServiceUnavailable, "engine_unavailable", "compute engine is unavailable; check its setup and health", err)
 }
 
-// IsEndpointNotFound reports whether err indicates an unimplemented endpoint
-// (HTTP 404/405/501 or empty 200 stub response).
-func IsEndpointNotFound(err error) bool {
-	if errors.Is(err, ErrEndpointNotFound) {
-		return true
-	}
-	var se *httpStatusError
-	if errors.As(err, &se) {
-		return se.StatusCode == http.StatusNotFound ||
-			se.StatusCode == http.StatusMethodNotAllowed ||
-			se.StatusCode == http.StatusNotImplemented
-	}
-	return false
-}
-
 type Client struct {
-	baseURL       string
-	http          *http.Client
-	stagedAnalyze atomic.Bool
+	baseURL string
+	http    *http.Client
 }
 
 type HardwareStatus struct {
@@ -99,13 +74,13 @@ type HardwareStatus struct {
 }
 
 type HealthStatus struct {
-	Status        string          `json:"status"`
-	Version       string          `json:"version"`
-	StagedAnalyze bool            `json:"staged_analyze"`
-	Device        string          `json:"device"`
-	Hardware      *HardwareStatus `json:"hardware,omitempty"`
-	OCR           map[string]any  `json:"ocr,omitempty"`
-	Models        map[string]any  `json:"models,omitempty"`
+	Status      string           `json:"status"`
+	Version     string           `json:"version"`
+	Device      string           `json:"device"`
+	Hardware    *HardwareStatus  `json:"hardware,omitempty"`
+	OCR         map[string]any   `json:"ocr,omitempty"`
+	Models      map[string]any   `json:"models,omitempty"`
+	LayoutCache map[string]int64 `json:"layout_cache,omitempty"`
 }
 
 type AnalyzeRequest struct {
@@ -179,7 +154,6 @@ func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return HealthStatus{}, apperr.Wrap(http.StatusBadGateway, "engine_error", "compute engine returned invalid health JSON", err)
 	}
-	c.stagedAnalyze.Store(hs.StagedAnalyze)
 	return hs, nil
 }
 
@@ -208,20 +182,11 @@ func (c *Client) Analyze(ctx context.Context, rawPNG []byte, refPNG []byte, prof
 	return out, nil
 }
 
-func (c *Client) DetectLayout(ctx context.Context, rawPNG []byte, refPNG []byte, profile string, slices []dom.SeamSlice, recognizeText bool, skipSourceOCR ...bool) (DetectLayoutResponse, error) {
+func (c *Client) DetectLayout(ctx context.Context, rawPNG []byte, refPNG []byte, profile string, slices []dom.SeamSlice, recognizeText bool) (DetectLayoutResponse, error) {
 	reqPayload := buildAnalyzeRequest(rawPNG, refPNG, profile, slices, recognizeText)
-	if len(skipSourceOCR) > 0 && skipSourceOCR[0] && !recognizeText {
-		reqPayload.SkipSourceOCR = true
-	}
+	reqPayload.SkipSourceOCR = !recognizeText
 	var out DetectLayoutResponse
-	path := "/v1/detect_layout"
-	if c.stagedAnalyze.Load() {
-		path = "/v1/analyze?stage=layout"
-	}
-	if err := c.postJSON(ctx, path, reqPayload, &out); err != nil {
-		if errors.Is(err, io.EOF) || IsEndpointNotFound(err) {
-			return DetectLayoutResponse{}, fmt.Errorf("%w: %v", ErrEndpointNotFound, err)
-		}
+	if err := c.postJSON(ctx, "/v1/analyze?stage=layout", reqPayload, &out); err != nil {
 		return DetectLayoutResponse{}, err
 	}
 	if out.LayoutToken == "" {
@@ -250,10 +215,7 @@ func (c *Client) RestorePage(ctx context.Context, layoutToken string, rawPNG []b
 		reqPayload.ReferenceEditionPNGB64 = base64.StdEncoding.EncodeToString(refPNG)
 	}
 	var out AnalyzeResponse
-	path := "/v1/restore_page"
-	if c.stagedAnalyze.Load() {
-		path = "/v1/analyze?stage=restore"
-	}
+	const path = "/v1/analyze?stage=restore"
 	if err := c.postJSON(ctx, path, reqPayload, &out); err != nil {
 		var se *httpStatusError
 		if errors.As(err, &se) && se.StatusCode == http.StatusGone && reqPayload.ImagePNGB64 == "" && len(rawPNG) > 0 {
@@ -382,12 +344,15 @@ func (c *Client) CheckSeam(ctx context.Context, topPNG, bottomPNG []byte) (bool,
 		"bottom_png_b64": base64.StdEncoding.EncodeToString(bottomPNG),
 	}
 	var out struct {
-		NeedsStitch bool `json:"needs_stitch"`
+		NeedsStitch *bool `json:"needs_stitch"`
 	}
 	if err := c.postJSON(ctx, "/v1/check_seam", payload, &out); err != nil {
 		return false, err
 	}
-	return out.NeedsStitch, nil
+	if out.NeedsStitch == nil {
+		return false, apperr.New(http.StatusBadGateway, "engine_error", "compute engine omitted the seam decision")
+	}
+	return *out.NeedsStitch, nil
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, reqBody any, respOut any) error {

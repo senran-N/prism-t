@@ -2278,6 +2278,7 @@ def detect_and_recognize_page_regions(
                 if min(col_roi.shape[:2]) < 6:
                     continue
                 ct, ce = recognize_region_crop(col_roi, vertical=is_vert, prefer_japanese=True)
+                line_texts[int(idx_str)] = ct or ""
                 if ct:
                     col_texts.append(ct)
                     col_ents.append(ce)
@@ -2285,6 +2286,7 @@ def detect_and_recognize_page_regions(
                 return "", 1.0
             return ("" if is_vert else " ").join(col_texts), float(np.mean(col_ents))
 
+        line_texts = {}
         ruby_pairs: list[RubyPair] = []
         if not recognize_text:
             source_text, ocr_entropy = "", 0.0
@@ -2316,6 +2318,7 @@ def detect_and_recognize_page_regions(
                 original, confidence = raw_boxes[int(key)][1:]
                 if original and (not text or _shannon_binary_entropy(confidence) < entropy):
                     text, entropy = original, _shannon_binary_entropy(confidence)
+                line_texts[int(key)] = text or ""
                 if text:
                     pieces.append(text);entropies.append(entropy)
             source_text = ("" if is_vert else " ").join(pieces)
@@ -2390,6 +2393,7 @@ def detect_and_recognize_page_regions(
                     rx0, ry0, rx1, ry1 = rects[k]
                     box_items.append((rx0, ry0, rx1, ry1, raw_boxes[k][1], raw_boxes[k][2]))
                 ordered_pairs = _order_text_boxes_1d(box_items, vertical=is_vert)
+                line_texts = {k: raw_boxes[k][1] or "" for k in member_indices}
                 if is_vert:
                     source_text = "".join(p[0] for p in ordered_pairs)
                 else:
@@ -2480,6 +2484,7 @@ def detect_and_recognize_page_regions(
                 "ink_mask_roi": observed_strokes,
                 "detector_polygons": [native_polygons[int(k)].astype(float).tolist() for k, _ in ord_cols_meta],
                 "column_boxes": col_boxes_ordered,
+                "line_texts": [line_texts.get(int(k), "") for k, _ in ord_cols_meta] if line_texts else [],
                 "line_polygons": line_polygons,
                 "col_scale_px": float(med_s),
             }

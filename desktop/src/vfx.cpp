@@ -1029,6 +1029,7 @@ bool comic_button(
     }
 
     etch::begin_box(box);
+    const bool activated = etch::button_behavior(elem_id, label, disabled);
     if (has_icon) {
         etch::icon({
             .icon_id = icon_id,
@@ -1077,10 +1078,6 @@ bool comic_button(
     if (use_squash) {
         etch::pop_layer();
     }
-
-    const bool activated = !disabled &&
-        (etch::clicked(elem_id) ||
-         (is_focused && (etch::consume_key_pressed(SDLK_RETURN) || etch::consume_key_pressed(SDLK_SPACE))));
 
     if (activated) {
         etch::spring_impulse(spring_id, -3.4f);
@@ -1132,6 +1129,7 @@ bool comic_pill_tab(
         .transition = etch::SpringSpec::snappy(),
     });
 
+    const bool activated = etch::button_behavior(tab_id, label);
     if (active) {
         etch::BoxDesc pill = {};
         pill.id = etch::id_index(tab_id, 0x7AB1u);
@@ -1189,8 +1187,7 @@ bool comic_pill_tab(
 
     etch::end_box();
 
-    return etch::clicked(tab_id) ||
-           (etch::focused(tab_id) && (etch::consume_key_pressed(SDLK_RETURN) || etch::consume_key_pressed(SDLK_SPACE)));
+    return activated;
 }
 
 void comic_badge(

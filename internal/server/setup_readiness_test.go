@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,6 +112,41 @@ for name in ["torch","onnxruntime","rapidocr_onnxruntime"]:
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("retry cleared the candidate venv", err)
+	}
+}
+
+func TestStartupHTTPDoesNotRepeatModelInspection(t *testing.T) {
+	s, _, cleanup := newSetupTestServer(t, "test-token")
+	defer cleanup()
+	checking, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	s.setup.detectCUDFn = func() bool {
+		if calls.Add(1) == 1 {
+			close(checking)
+			<-release
+		}
+		return false
+	}
+	s.StartPreparedEngine(context.Background())
+	defer s.StopSetup(context.Background())
+	defer close(release)
+	select {
+	case <-checking:
+	case <-time.After(4 * time.Second):
+		t.Fatal("inspection never started")
+	}
+	for _, path := range []string{"/api/v1/setup/status", "/api/v1/health"} {
+		r := httptest.NewRecorder()
+		s.Handler().ServeHTTP(r, httptest.NewRequest("GET", path, nil))
+		if r.Code != 200 || calls.Load() != 1 {
+			t.Fatalf("%s: status %d, inspections %d", path, r.Code, calls.Load())
+		}
+		if path == "/api/v1/setup/status" {
+			var status SetupStatus
+			if err := json.Unmarshal(r.Body.Bytes(), &status); err != nil || !status.Installing || status.Ready || status.Stage != "starting_engine" {
+				t.Fatalf("invalid startup snapshot: %s", r.Body)
+			}
+		}
 	}
 }
 

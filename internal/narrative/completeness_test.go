@@ -88,7 +88,7 @@ func TestDisputedEnclosedWritingIsReadFromOriginalAndTranslatedWithLockedSource(
 			if !bytes.Contains(request.Messages[1].Content, []byte("コツ")) {
 				t.Error("Stage 3 did not receive perceived source text")
 			}
-			writeChatStream(w, `{"turns":[{"badge":1,"intent":"轻敲声","target_segments":["嗒"],"rubies":[]}]}`)
+			writeChatStream(w, `{"turns":[{"badge":1,"target_segments":["嗒"]}]}`)
 		default:
 			t.Errorf("unexpected schema %q", name)
 		}
@@ -353,8 +353,8 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 				t.Errorf("Stage 3 should attach exactly 1 overview JPEG (no redundant contact sheet), got %d", imgCount)
 			}
 			writeChatStream(w, `{"turns":[
-				{"badge":1,"intent":"惊讶反问","target_segments":["真的","吗？"],"rubies":[]},
-				{"badge":2,"intent":"沉重巨响","target_segments":["轰！"],"rubies":[]}
+				{"badge":1,"target_segments":["真的","吗？"]},
+				{"badge":2,"target_segments":["轰！"]}
 			]}`)
 		default:
 			t.Errorf("unexpected schema %q", req.Format.Schema.Name)
@@ -390,10 +390,10 @@ func TestSinglePassHolisticVisionUsesTwoCompactJPEGs(t *testing.T) {
 }
 
 type megaNodeBackend struct {
-	transcribeIDs  []string
-	orderedIDs     []string
-	perceiveCalls  [][]NodeTranslationRequest
-	localizeCalls  [][]ScriptNodeInput
+	transcribeIDs []string
+	orderedIDs    []string
+	perceiveCalls [][]NodeTranslationRequest
+	localizeCalls [][]ScriptNodeInput
 }
 
 func (b *megaNodeBackend) TranscribeNodes(_ context.Context, requests []SourceNodeRequest) ([]dom.SourceTranscription, error) {
@@ -521,7 +521,7 @@ func TestReasoningEffortDefaultAndUnsupportedFallback(t *testing.T) {
 			return
 		}
 		seenEfforts = append(seenEfforts, "<omitted>")
-		writeChatStream(w, `{"turns":[{"badge":1,"intent":"呼喊","target_segments":["喂"],"rubies":[]}]}`)
+		writeChatStream(w, `{"turns":[{"badge":1,"target_segments":["喂"]}]}`)
 	}))
 	defer server.Close()
 
@@ -617,7 +617,7 @@ func TestPreserveArtTextInjectsDecorativeArtworkRule(t *testing.T) {
 	cfg.LLMVision = true
 	cfg.PreserveArtText = true
 	backend := NewOpenAICompatibleBackend(cfg)
-	ctx := context.WithValue(context.Background(), pageImageKey{}, makeBlankVisionTestPNG(20, 20))
+	ctx := withPageImage(context.Background(), makeBlankVisionTestPNG(20, 20))
 	perception, err := backend.PerceivePage(ctx, "manga_rtl", []NodeTranslationRequest{{ID: "t1", BBox: []int{0, 0, 2, 2}}})
 	if err != nil {
 		t.Fatal(err)

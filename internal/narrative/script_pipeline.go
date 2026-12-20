@@ -1,29 +1,23 @@
 package narrative
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
 	"log"
 	"slices"
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"prism-t/internal/config"
 	"prism-t/internal/dom"
 	"prism-t/internal/store"
 )
-
-// ScriptPipelineBackend is kept as a type alias to Backend.
-type ScriptPipelineBackend = Backend
 
 // PerceivedNode captures visual Stage-1 observations for a single candidate region.
 type PerceivedNode struct {
@@ -99,11 +93,11 @@ type ChapterPlan struct {
 
 // ScriptNodeInput is one ordered node sent into Stage-3 whole-page script localization.
 type ScriptNodeInput struct {
-	Index                   int                  `json:"index"`
-	ID                      string               `json:"id"`
+	Index                   int                  `json:"badge"`
+	ID                      string               `json:"-"`
 	Panel                   *int                 `json:"panel,omitempty"`
 	Role                    string               `json:"role"`
-	Track                   string               `json:"track"`
+	Track                   string               `json:"track,omitempty"`
 	Speaker                 string               `json:"speaker,omitempty"`
 	Addressee               string               `json:"addressee,omitempty"`
 	FirstPersonRule         string               `json:"first_person_rule,omitempty"`
@@ -113,7 +107,7 @@ type ScriptNodeInput struct {
 	SourceText              string               `json:"source_text"`
 	RequiredNames           []dom.NameBinding    `json:"required_names,omitempty"`
 	RubyPairs               []dom.RubyPair       `json:"ruby_pairs,omitempty"`
-	Phonology               PhonologicalFeatures `json:"phonology,omitempty"`
+	Phonology               PhonologicalFeatures `json:"phonology,omitzero"`
 	DiscourseHint           string               `json:"discourse_hint,omitempty"`
 	CharBudgetMax           int                  `json:"char_budget_max,omitempty"`
 	ProtectedCaptionOrdinal bool                 `json:"protected_caption_ordinal,omitempty"`
@@ -141,11 +135,11 @@ type ScriptLocalizationInput struct {
 	Nodes             []ScriptNodeInput        `json:"nodes"`
 	AuditMode         bool                     `json:"-"`
 	RepairMode        bool                     `json:"-"`
+	overview          func() (string, error)
 }
 
 type ScriptTurnResult struct {
 	ID             string            `json:"id"`
-	Intent         string            `json:"intent"`
 	TargetSegments []string          `json:"target_segments"`
 	Rubies         []RubyTranslation `json:"rubies"`
 }
@@ -154,6 +148,8 @@ type ScriptTurnResult struct {
 // so batch chapter translation skips redundant per-page Stage-1/Stage-2 work and
 // receives cross-page lookahead context.
 type PageCompileOptions struct {
+	// Preview uses chapter context without updating checkpoints, cast or glossary.
+	Preview           bool
 	AlreadyPerceived  bool
 	SkipChapterPlan   bool
 	TargetLang        string
@@ -272,13 +268,6 @@ func effectiveVisualRole(bubbleKind, visualRole string) string {
 	}
 }
 
-// SupportsScriptPipeline reports whether the compiler's backend supports the
-// 3-stage perception -> chapter planner -> ordered script localization architecture.
-func (c *Compiler) SupportsScriptPipeline() bool {
-	c = c.snapshot()
-	return c.backend != nil
-}
-
 // PerceivePageDOM runs Stage 1 (visual perception, transcription, false-positive
 // rejection, role correction, speaker/scene cues, and visual reading-order repair)
 // on pageDOM in place. Safe to call ahead of time across a multi-page chapter window.
@@ -298,12 +287,28 @@ func (c *Compiler) PerceivePageDOM(
 	if pageDOM == nil || len(pageDOM.Nodes) == 0 {
 		return nil
 	}
-	pipelineBackend := c.backend
+
 	if !c.cfg.LLMVision || len(rawPNG) == 0 {
 		return nil
 	}
 
-	targetLang := strings.TrimSpace(pageCompileOptionsFromContext(ctx).TargetLang)
+	return c.perceivePageDOM(withPageImage(ctx, rawPNG), st, workID, chapterTitle, pageIndex, pageDOM, rawPNG)
+}
+
+func (c *Compiler) perceivePageDOM(
+	ctx context.Context,
+	st *store.Store,
+	workID int64,
+	chapterTitle string,
+	pageIndex int,
+	pageDOM *dom.PageDOM,
+	rawPNG []byte,
+) error {
+	opts := pageCompileOptionsFromContext(ctx)
+	if opts.Preview {
+		st = nil // Transcription and perception checkpoints belong to the whole page.
+	}
+	targetLang := strings.TrimSpace(opts.TargetLang)
 	if targetLang == "" {
 		targetLang = strings.TrimSpace(pageDOM.TargetLang)
 	}
@@ -312,11 +317,6 @@ func (c *Compiler) PerceivePageDOM(
 	}
 	if targetLang != "" {
 		ctx = context.WithValue(ctx, targetLangOverrideKey{}, targetLang)
-	}
-
-	ctx = context.WithValue(ctx, pageImageKey{}, rawPNG)
-	if decoded, _, decErr := image.Decode(bytes.NewReader(rawPNG)); decErr == nil {
-		ctx = context.WithValue(ctx, parsedPageImageKey{}, decoded)
 	}
 
 	// Ensure nodes start sorted by current reading_order.
@@ -337,127 +337,151 @@ func (c *Compiler) PerceivePageDOM(
 		return nil
 	}
 
-	// Preserve partitioned transcription for mega-nodes (>LLMSourceLineBatchSize lines)
-	// or explicit source-only prepass mode.
-	if c.cfg.LLMSourcePrepass {
-		if err := c.transcribePage(ctx, st, workID, chapterTitle, pageIndex, pageDOM, rawPNG, requests); err != nil {
-			return fmt.Errorf("source transcription failed: %w", err)
-		}
-	} else {
-		if err := c.transcribeMegaNodes(ctx, st, workID, chapterTitle, pageIndex, pageDOM, rawPNG, requests); err != nil {
-			return fmt.Errorf("mega-node source transcription failed: %w", err)
+	// Run the independent transcription pass only for requested nodes. Keep
+	// their positions so perception cannot overwrite their exact line records.
+	var sourceNodes []NodeTranslationRequest
+	var sourceIndices []int
+	for i, r := range requests {
+		limit := c.cfg.LLMSourceLineBatchSize
+		if c.cfg.LLMSourcePrepass || (limit > 0 && len(r.SourceLines) > limit) {
+			sourceIndices = append(sourceIndices, i)
+			sourceNodes = append(sourceNodes, r)
 		}
 	}
-
+	if len(sourceNodes) > 0 {
+		if err := c.transcribePage(ctx, st, workID, chapterTitle, pageIndex, pageDOM, rawPNG, sourceNodes); err != nil {
+			return fmt.Errorf("source transcription failed: %w", err)
+		}
+		for i, idx := range sourceIndices {
+			requests[idx] = sourceNodes[i]
+		}
+	}
 	// Check Stage-1 perception checkpoint in RecognitionProgress.
 	perceptHash, err := perceptionContextHash(c.cfg, targetLang, pageDOM.FormatProfile, requests, rawPNG)
 	if err != nil {
 		return err
 	}
+	// Perception and source transcription have different inputs. Keep their
+	// identities independent, including when only oversized nodes are locked.
+	progress := pageDOM.RecognitionProgress
 	var perception PagePerception
-	cached := false
-	if pageDOM.RecognitionProgress != nil && pageDOM.RecognitionProgress.ContextHash == perceptHash && len(pageDOM.RecognitionProgress.Perception) > 0 {
-		if json.Unmarshal(pageDOM.RecognitionProgress.Perception, &perception) == nil && len(perception.Nodes) == len(requests) {
-			cached = true
-			log.Printf("[narrative] resumed Stage-1 perception for %d nodes", len(requests))
+	if progress != nil && progress.PerceptionHash == perceptHash && json.Unmarshal(progress.Perception, &perception) == nil && validPerception(requests, perception.Nodes) {
+		applyPerceptionToPageDOM(pageDOM, requests, perception)
+		return nil
+	}
+	pCtx := context.WithValue(ctx, temperatureOverrideKey{}, 0.05)
+	started := time.Now()
+	perception, err = perceiveBatches(pCtx, c.backend, pageDOM.FormatProfile, requests, c.cfg.LLMBatchSize)
+	if err != nil {
+		return fmt.Errorf("stage-1 visual perception failed: %w", err)
+	}
+	log.Printf("[narrative] Stage-1 perceived %d nodes in %s", len(perception.Nodes), time.Since(started).Round(time.Millisecond))
+	// Keep only source-only results for the current input. The other entries
+	// below are observations, never inputs to a later source pass.
+	next := &dom.RecognitionProgress{Results: make(map[string]json.RawMessage, len(requests))}
+	if len(sourceIndices) > 0 {
+		next.ContextHash = progress.ContextHash
+		next.LineParts = progress.LineParts
+		for _, idx := range sourceIndices {
+			id := requests[idx].ID
+			next.Results[id] = progress.Results[id]
 		}
 	}
-
-	if !cached {
-		pCtx := context.WithValue(ctx, temperatureOverrideKey{}, 0.05)
-		// Run in bounded batches if page exceeds LLMBatchSize.
-		limit := c.cfg.LLMBatchSize
-		if limit <= 0 || limit >= len(requests) {
-			started := time.Now()
-			log.Printf("[narrative] Stage-1 perceiving %d nodes", len(requests))
-			perception, err = perceiveCompleteWithBatchFallback(pCtx, pipelineBackend, pageDOM.FormatProfile, requests)
-			if err != nil {
-				return fmt.Errorf("stage-1 visual perception failed: %w", err)
-			}
-			log.Printf("[narrative] Stage-1 perceived %d nodes in %s", len(perception.Nodes), time.Since(started).Round(time.Millisecond))
-		} else {
-			for start := 0; start < len(requests); start += limit {
-				batch := requests[start:min(start+limit, len(requests))]
-				sub, bErr := perceiveCompleteWithBatchFallback(pCtx, pipelineBackend, pageDOM.FormatProfile, batch)
-				if bErr != nil {
-					return fmt.Errorf("stage-1 visual perception batch failed: %w", bErr)
-				}
-				perception.Nodes = append(perception.Nodes, sub.Nodes...)
-			}
-		}
-		// Persist Stage-1 checkpoint independently of translation so restarts never re-run OCR,
-		// keeping RecognitionProgress.Results strictly compatible with dom.SourceTranscription.
-		// When LLMSourcePrepass already owns RecognitionProgress, keep its source-only checkpoint intact.
-		if !c.cfg.LLMSourcePrepass {
-			if encoded, mErr := json.Marshal(perception); mErr == nil {
-				if pageDOM.RecognitionProgress == nil || pageDOM.RecognitionProgress.ContextHash != perceptHash {
-					pageDOM.RecognitionProgress = &dom.RecognitionProgress{
-						ContextHash: perceptHash,
-						Results:     make(map[string]json.RawMessage, len(perception.Nodes)),
-					}
-				}
-				pageDOM.RecognitionProgress.Perception = encoded
-				for _, pn := range perception.Nodes {
-					isTxt := pn.IsText && pn.Role != "non_text" && strings.TrimSpace(pn.SourceText) != ""
-					lines := []string{}
-					lineOrder := []int{}
-					if isTxt {
-						lines = strings.Split(strings.TrimSpace(pn.SourceText), "\n")
-						lineOrder = make([]int, len(lines))
-						for li := range lines {
-							lineOrder[li] = li
-						}
-					}
-					stEntry := dom.SourceTranscription{
-						ID:        pn.ID,
-						IsText:    &isTxt,
-						LineTexts: lines,
-						LineOrder: lineOrder,
-						Reason:    strings.TrimSpace(pn.Reason),
-					}
-					if rawEntry, rErr := json.Marshal(stEntry); rErr == nil {
-						pageDOM.RecognitionProgress.Results[pn.ID] = rawEntry
-					}
-				}
-				if st != nil {
-					_ = st.SaveRecognitionProgress(ctx, workID, chapterTitle, pageIndex, pageDOM.RecognitionProgress)
-				}
-			}
+	if err := savePerception(next, perceptHash, perception); err != nil {
+		return err
+	}
+	pageDOM.RecognitionProgress = next
+	if st != nil {
+		if err := st.SaveRecognitionProgress(ctx, workID, chapterTitle, pageIndex, next); err != nil {
+			return fmt.Errorf("save visual perception: %w", err)
 		}
 	}
-
 	applyPerceptionToPageDOM(pageDOM, requests, perception)
 	return nil
 }
 
-func perceiveCompleteWithBatchFallback(
-	ctx context.Context,
-	backend ScriptPipelineBackend,
-	formatProfile string,
-	requests []NodeTranslationRequest,
-) (PagePerception, error) {
-	if len(requests) == 0 {
-		return PagePerception{}, nil
-	}
-	res, err := backend.PerceivePage(ctx, formatProfile, requests)
-	if err == nil {
-		return res, nil
-	}
-	if len(requests) < 2 || ctx.Err() != nil || !errors.Is(err, errTranslationBatchLimit) {
-		return PagePerception{}, err
-	}
-	mid := len(requests) / 2
-	left, err := perceiveCompleteWithBatchFallback(ctx, backend, formatProfile, requests[:mid])
+func validPerception(requests []NodeTranslationRequest, nodes []PerceivedNode) bool {
+	return slices.EqualFunc(requests, nodes, func(req NodeTranslationRequest, node PerceivedNode) bool { return req.ID == node.ID })
+}
+
+func savePerception(progress *dom.RecognitionProgress, hash string, page PagePerception) error {
+	encoded, err := json.Marshal(page)
 	if err != nil {
-		return PagePerception{}, err
+		return err
 	}
-	right, err := perceiveCompleteWithBatchFallback(ctx, backend, formatProfile, requests[mid:])
-	if err != nil {
-		return PagePerception{}, err
+	// Source-only results retain every line and the provider's permutation.
+	// Add inspectable transcripts only for nodes handled by perception alone.
+	for _, pn := range page.Nodes {
+		if _, exists := progress.Results[pn.ID]; exists {
+			continue
+		}
+		text := strings.TrimSpace(pn.SourceText)
+		isText := pn.IsText && pn.Role != "non_text" && text != ""
+		lines := []string{}
+		if isText {
+			lines = strings.Split(text, "\n")
+		}
+		order := make([]int, len(lines))
+		for j := range order {
+			order[j] = j
+		}
+		result := dom.SourceTranscription{ID: pn.ID, IsText: &isText, LineTexts: lines, LineOrder: order, Reason: strings.TrimSpace(pn.Reason)}
+		data, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		progress.Results[pn.ID] = data
 	}
-	return PagePerception{
-		Nodes: append(left.Nodes, right.Nodes...),
-	}, nil
+	progress.PerceptionHash = hash
+	progress.Perception = encoded
+	return nil
+}
+
+// Keep batch boundaries in layout order. Accept only a complete permutation
+// within each batch so an invalid order cannot spoil other batches.
+func batchReadingOrder(requests []NodeTranslationRequest, order []string) []string {
+	if len(order) == len(requests) {
+		remaining := make(map[string]bool, len(requests))
+		for _, r := range requests {
+			remaining[r.ID] = true
+		}
+		for _, id := range order {
+			delete(remaining, id)
+		}
+		if len(remaining) == 0 {
+			return order
+		}
+	}
+	ids := make([]string, len(requests))
+	for i, r := range requests {
+		ids[i] = r.ID
+	}
+	return ids
+}
+
+func perceiveBatches(ctx context.Context, backend Backend, profile string, requests []NodeTranslationRequest, limit int) (PagePerception, error) {
+	if limit <= 0 {
+		limit = len(requests)
+	}
+	var page PagePerception
+	for len(requests) > 0 {
+		batch := requests[:min(limit, len(requests))]
+		part, err := backend.PerceivePage(ctx, profile, batch)
+		if err != nil {
+			if len(batch) < 2 || ctx.Err() != nil || !errors.Is(err, errTranslationBatchLimit) {
+				return PagePerception{}, err
+			}
+			limit = len(batch) / 2
+			continue
+		}
+		if !validPerception(batch, part.Nodes) {
+			return PagePerception{}, fmt.Errorf("stage-1 perception returned missing or misordered node IDs for %d requests", len(batch))
+		}
+		page.Nodes = append(page.Nodes, part.Nodes...)
+		page.ReadingOrder = append(page.ReadingOrder, batchReadingOrder(batch, part.ReadingOrder)...)
+		requests = requests[len(batch):]
+	}
+	return page, nil
 }
 
 func perceptionContextHash(cfg config.Config, targetLang, profile string, requests []NodeTranslationRequest, rawPNG []byte) (string, error) {
@@ -474,10 +498,10 @@ func perceptionContextHash(cfg config.Config, targetLang, profile string, reques
 		profile, targetLang, requests, cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMReasoningEffort, cfg.PreserveArtText,
 		sha256.Sum256(rawPNG),
 		[5][32]byte{
-			sha256.Sum256(scriptPipelineImplementation),
-			sha256.Sum256(compilerImplementation),
-			sha256.Sum256(transcriptionImplementation),
-			sha256.Sum256(visionImplementation),
+			scriptPipelineDigest,
+			compilerDigest,
+			transcriptionDigest,
+			visionDigest,
 			dom.SurfaceTextFingerprint(),
 		},
 	})
@@ -568,49 +592,32 @@ func applyPerceptionToPageDOM(pageDOM *dom.PageDOM, requests []NodeTranslationRe
 		surviving = append(surviving, n)
 	}
 
-	// Apply VLM visual reading_order correction if it forms a valid permutation
-	// covering every perceived surviving node ID.
-	if len(perception.ReadingOrder) > 0 && len(surviving) > 1 {
-		rankByID := make(map[string]int, len(perception.ReadingOrder))
-		valid := true
-		for _, id := range perception.ReadingOrder {
-			if _, dup := rankByID[id]; dup {
-				valid = false
-				break
-			}
-			rankByID[id] = len(rankByID)
+	// Scatter into the original non-artwork slots. Rejected regions have no
+	// slot; a preset KeepOriginal node never participates in reordering.
+	byID := make(map[string]int, len(surviving))
+	for i, n := range surviving {
+		if !n.KeepOriginal {
+			byID[n.ID] = i
 		}
-		if valid {
-			allCovered := true
-			var perceivedSlots []int
-			for idx, n := range surviving {
-				if n.KeepOriginal {
-					continue
-				}
-				if _, ok := rankByID[n.ID]; !ok {
-					allCovered = false
-					break
-				}
-				perceivedSlots = append(perceivedSlots, idx)
+	}
+	if len(byID) > 1 {
+		ordered := make([]dom.TextNode, 0, len(byID))
+		for _, id := range perception.ReadingOrder {
+			if i, ok := byID[id]; ok {
+				ordered = append(ordered, surviving[i])
+				delete(byID, id)
 			}
-			if allCovered && len(perceivedSlots) > 1 {
-				reordered := make([]dom.TextNode, len(perceivedSlots))
-				for i, slot := range perceivedSlots {
-					reordered[i] = surviving[slot]
+		}
+		if len(byID) == 0 {
+			for i := range surviving {
+				if !surviving[i].KeepOriginal {
+					surviving[i] = ordered[0]
+					ordered = ordered[1:]
 				}
-				sort.SliceStable(reordered, func(i, j int) bool {
-					return rankByID[reordered[i].ID] < rankByID[reordered[j].ID]
-				})
-				for i, slot := range perceivedSlots {
-					surviving[slot] = reordered[i]
-				}
-				for rank := range surviving {
-					surviving[rank].ReadingOrder = rank
-				}
+				surviving[i].ReadingOrder = i
 			}
 		}
 	}
-
 	pageDOM.Nodes = surviving
 	pageDOM.Metrics.TotalNodes = len(surviving)
 }
@@ -630,8 +637,7 @@ func (c *Compiler) PlanChapterWindow(
 	if c.backend == nil {
 		return ChapterPlan{}, ErrNoTranslationBackend
 	}
-	pipelineBackend, ok := c.backend.(ScriptPipelineBackend)
-	if !ok || len(pages) == 0 {
+	if len(pages) == 0 {
 		return ChapterPlan{}, nil
 	}
 	if targetLang == "" {
@@ -725,7 +731,7 @@ func (c *Compiler) PlanChapterWindow(
 	planCtx := context.WithValue(ctx, temperatureOverrideKey{}, 0.15)
 	started := time.Now()
 	log.Printf("[narrative] Stage-2 planning chapter context across %d page(s) (%d lines)", len(pages), meaningfulLines)
-	plan, err := pipelineBackend.PlanChapter(planCtx, targetLang, input)
+	plan, err := c.backend.PlanChapter(planCtx, targetLang, input)
 	if err != nil {
 		return ChapterPlan{}, fmt.Errorf("stage-2 chapter planning failed: %w", err)
 	}
@@ -860,7 +866,7 @@ func (c *Compiler) compilePageScriptPipeline(
 	targetLang string,
 	pageDOM *dom.PageDOM,
 	rawPNG []byte,
-	pipelineBackend ScriptPipelineBackend,
+
 ) error {
 	opts := pageCompileOptionsFromContext(ctx)
 
@@ -870,7 +876,7 @@ func (c *Compiler) compilePageScriptPipeline(
 		if pOpts.TargetLang == "" {
 			pOpts.TargetLang = targetLang
 		}
-		if err := c.PerceivePageDOM(WithPageCompileOptions(ctx, pOpts), st, workID, chapterTitle, pageIndex, pageDOM, rawPNG); err != nil {
+		if err := c.perceivePageDOM(WithPageCompileOptions(ctx, pOpts), st, workID, chapterTitle, pageIndex, pageDOM, rawPNG); err != nil {
 			return err
 		}
 	}
@@ -888,8 +894,7 @@ func (c *Compiler) compilePageScriptPipeline(
 	})
 
 	// Stage 2: Incremental Chapter Planner when not already run across a multi-page window.
-	isManualProbe := len(pageDOM.Nodes) == 1 && pageDOM.Nodes[0].ID == "manual_probe"
-	if !opts.SkipChapterPlan && !isManualProbe {
+	if !opts.SkipChapterPlan && !opts.Preview {
 		snap := BuildPageScriptSnapshot(pageIndex, "", pageDOM)
 		if _, err := c.PlanChapterWindow(ctx, st, workID, chapterTitle, targetLang, []PageScriptSnapshot{snap}); err != nil {
 			return err
@@ -921,8 +926,8 @@ func (c *Compiler) compilePageScriptPipeline(
 			if n.KeepOriginal {
 				continue
 			}
-			if n.SpeakerAppearanceB64 != "" {
-				if cached, ok := clusterToChar[n.SpeakerClusterID]; ok {
+			if !opts.Preview && n.SpeakerAppearanceB64 != "" {
+				if cached, ok := clusterToChar[n.SpeakerClusterID]; ok && n.SpeakerClusterID != "" {
 					n.SpeakerClusterID = cached.ClusterKey
 				} else {
 					matched, mErr := st.MatchOrRegisterSpeaker(ctx, workID, n.SpeakerAppearanceB64)
@@ -984,14 +989,6 @@ func (c *Compiler) compilePageScriptPipeline(
 	bindNames(requests, pageNames)
 	matchedGlossary := filterGlossaryForPage(allGlossary, pageDOM.Nodes)
 
-	// Stage 3: Ordered Whole-Page Script Localization & Polish.
-	if c.cfg.LLMVision && len(rawPNG) > 0 {
-		ctx = context.WithValue(ctx, pageImageKey{}, rawPNG)
-		if decoded, _, decErr := image.Decode(bytes.NewReader(rawPNG)); decErr == nil {
-			ctx = context.WithValue(ctx, parsedPageImageKey{}, decoded)
-		}
-	}
-
 	// Build cast/relation/glossary briefs for Stage 3 prompt payload.
 	castBriefs := make([]CharacterProfileBrief, 0, len(existingChars))
 	for _, ch := range existingChars {
@@ -1048,32 +1045,38 @@ func (c *Compiler) compilePageScriptPipeline(
 
 	scriptNodes := buildScriptNodeInputs(requests, domByID)
 
-	// Setup Stage-3 checkpoint keyed by exact localization input.
+	baseInput := ScriptLocalizationInput{
+		TargetLanguage:    targetLang,
+		FormatProfile:     pageDOM.FormatProfile,
+		ChapterSummary:    chapterSummary,
+		Characters:        castBriefs,
+		Relations:         relBriefs,
+		Glossary:          glossBriefs,
+		PrecedingDialogue: priorTurns,
+		NextPagePreview:   opts.NextPagePreview,
+		PageScript:        scriptNodes,
+	}
+
+	if c.cfg.LLMVision && len(rawPNG) > 0 {
+		baseInput.overview = pageOverview(ctx, requests)
+	}
+	// Include internal IDs, crop geometry and validation evidence, which are
+	// deliberately absent from the model's script. Batch size can change on resume.
 	stage3HashBytes, err := json.Marshal(struct {
-		FormatProfile   string
-		TargetLang      string
-		Summary         string
-		Cast            []CharacterProfileBrief
-		Relations       []CharacterRelationBrief
-		Glossary        []GlossaryBrief
-		PriorTurns      []store.DialogueTurn
-		NextPreview     []NextPagePreviewLine
-		Nodes           []ScriptNodeInput
-		Endpoint, Model string
-		ReasoningEffort string
-		Vision          bool
-		Image           [32]byte
-		Implementation  [4][32]byte
+		Script                           ScriptLocalizationInput
+		Requests                         []NodeTranslationRequest
+		Endpoint, Model, ReasoningEffort string
+		Vision                           bool
+		Image                            [32]byte
+		Implementation                   [6][32]byte
 	}{
-		pageDOM.FormatProfile, targetLang, chapterSummary, castBriefs, relBriefs, glossBriefs,
-		priorTurns, opts.NextPagePreview, scriptNodes,
-		c.cfg.LLMBaseURL, c.cfg.LLMModel, c.cfg.LLMReasoningEffort, c.cfg.LLMVision,
-		sha256.Sum256(rawPNG),
-		[4][32]byte{
-			sha256.Sum256(scriptPipelineImplementation),
-			sha256.Sum256(compilerImplementation),
-			sha256.Sum256(fidelityImplementation),
-			dom.SurfaceTextFingerprint(),
+		Script: baseInput, Requests: requests,
+		Endpoint: c.cfg.LLMBaseURL, Model: c.cfg.LLMModel, ReasoningEffort: c.cfg.LLMReasoningEffort,
+		Vision: c.cfg.LLMVision, Image: sha256.Sum256(rawPNG),
+		Implementation: [6][32]byte{
+			localizationDigest, visionDigest,
+			scriptPipelineDigest, compilerDigest,
+			fidelityDigest, dom.SurfaceTextFingerprint(),
 		},
 	})
 	if err != nil {
@@ -1089,42 +1092,25 @@ func (c *Compiler) compilePageScriptPipeline(
 	checkpoint := &translationCheckpoint{
 		progress: pageDOM.TranslationProgress,
 		save: func() error {
-			if st == nil {
+			if st == nil || opts.Preview {
 				return nil
 			}
 			return st.SaveTranslationProgress(ctx, workID, chapterTitle, pageIndex, pageDOM.TranslationProgress)
 		},
 	}
 
-	baseInput := ScriptLocalizationInput{
-		TargetLanguage:    targetLang,
-		FormatProfile:     pageDOM.FormatProfile,
-		ChapterSummary:    chapterSummary,
-		Characters:        castBriefs,
-		Relations:         relBriefs,
-		Glossary:          glossBriefs,
-		PrecedingDialogue: priorTurns,
-		NextPagePreview:   opts.NextPagePreview,
-		PageScript:        scriptNodes,
-	}
-
-	resByID, err := c.localizeScriptComplete(ctx, pipelineBackend, targetLang, baseInput, requests, scriptNodes, checkpoint)
+	resByID, err := c.localizeScriptComplete(ctx, c.backend, targetLang, baseInput, requests, scriptNodes, checkpoint)
 	if err != nil {
 		return fmt.Errorf("stage-3 script localization failed: %w", err)
 	}
 
 	// Optional whole-page polish audit when explicitly enabled by user.
 	if c.cfg.LLMVisionAudit {
-		auditNodes := slices.Clone(scriptNodes)
-		for i := range auditNodes {
-			if res, ok := resByID[auditNodes[i].ID]; ok {
-				auditNodes[i].DraftTranslation = res.TargetText
-			}
-		}
+		auditNodes := scriptContext(scriptNodes, resByID)
 		auditInput := baseInput
 		auditInput.PageScript = auditNodes
 		auditInput.AuditMode = true
-		audited, aErr := c.localizeScriptComplete(ctx, pipelineBackend, targetLang, auditInput, requests, auditNodes, nil)
+		audited, aErr := c.localizeScriptComplete(ctx, c.backend, targetLang, auditInput, requests, auditNodes, nil)
 		if aErr != nil {
 			return fmt.Errorf("stage-3 audit polish failed: %w", aErr)
 		}
@@ -1136,16 +1122,11 @@ func (c *Compiler) compilePageScriptPipeline(
 	// Preserve linked numbered caption continuity for Western comics when present.
 	pageDraft := buildPostPassPageDraft(requests, resByID)
 	if captionReqs := linkedCaptionRequests(pageDraft); len(captionReqs) > 0 {
-		captionNodes := make([]ScriptNodeInput, 0, len(captionReqs))
-		for idx, cr := range captionReqs {
-			sn := buildSingleScriptNodeInput(idx+1, cr, domByID[cr.ID])
-			sn.Correction = cr.Correction
-			captionNodes = append(captionNodes, sn)
-		}
+		captionNodes := selectScriptNodes(scriptNodes, captionReqs)
 		capInput := baseInput
+		capInput.PageScript = scriptContext(scriptNodes, resByID)
 		capInput.RepairMode = true
-		capCtx := context.WithValue(ctx, pageImageKey{}, []byte(nil))
-		fixed, cErr := c.localizeScriptComplete(capCtx, pipelineBackend, targetLang, capInput, captionReqs, captionNodes, nil)
+		fixed, cErr := c.localizeScriptComplete(ctx, c.backend, targetLang, capInput, captionReqs, captionNodes, nil)
 		if cErr != nil {
 			return fmt.Errorf("linked caption review failed: %w", cErr)
 		}
@@ -1180,7 +1161,7 @@ func (c *Compiler) compilePageScriptPipeline(
 				continue
 			}
 			n.TargetRubyPairs = alignTargetRubies(n.TargetText, res.Rubies)
-			if len(n.RubyPairs) == 1 && len(res.Rubies) == 1 && st != nil {
+			if !opts.Preview && len(n.RubyPairs) == 1 && len(res.Rubies) == 1 && st != nil {
 				srcBase := strings.TrimSpace(n.RubyPairs[0].Base)
 				tgtBase := strings.TrimSpace(res.Rubies[0].TargetBase)
 				if utf8.RuneCountInString(srcBase) >= 2 && tgtBase != "" {
@@ -1255,6 +1236,24 @@ func buildScriptNodeInputs(requests []NodeTranslationRequest, domByID map[string
 	return out
 }
 
+// Caption review and compression select a subset, but their badges must
+// still refer to the same lines in the page script.
+func selectScriptNodes(page []ScriptNodeInput, requests []NodeTranslationRequest) []ScriptNodeInput {
+	byID := make(map[string]ScriptNodeInput, len(page))
+	for _, sn := range page {
+		byID[sn.ID] = sn
+	}
+	selected := make([]ScriptNodeInput, 0, len(requests))
+	for _, req := range requests {
+		sn := byID[req.ID]
+		sn.DraftTranslation = req.DraftTranslation
+		sn.Correction = req.Correction
+		sn.DiscourseHint = req.DiscourseHint
+		selected = append(selected, sn)
+	}
+	return selected
+}
+
 func deriveGroundedPageNameBindings(nodes []dom.TextNode, glossary []store.GlossaryTerm, prevNames []dom.NameBinding) []dom.NameBinding {
 	canonical := make(map[string]string)
 	kindBySource := make(map[string]string)
@@ -1282,10 +1281,14 @@ func deriveGroundedPageNameBindings(nodes []dom.TextNode, glossary []store.Gloss
 		}
 	}
 
-	// Sort candidate source terms longest-first so compound names take precedence cleanly.
+	if len(canonical) == 0 {
+		return nil
+	}
 	sources := make([]string, 0, len(canonical))
-	for s := range canonical {
-		sources = append(sources, s)
+	for source := range canonical {
+		if utf8.RuneCountInString(source) >= 2 {
+			sources = append(sources, source)
+		}
 	}
 	sort.Slice(sources, func(i, j int) bool {
 		li, lj := utf8.RuneCountInString(sources[i]), utf8.RuneCountInString(sources[j])
@@ -1294,25 +1297,21 @@ func deriveGroundedPageNameBindings(nodes []dom.TextNode, glossary []store.Gloss
 		}
 		return sources[i] < sources[j]
 	})
-
+	texts := make([]string, len(nodes))
+	for i, n := range nodes {
+		if !n.KeepOriginal && effectiveVisualRole(n.BubbleKind, n.VisualRole) != "sfx" {
+			texts[i] = n.SourceText
+		}
+	}
 	var bindings []dom.NameBinding
-	for _, src := range sources {
-		// Require at least 2 runes to avoid locking single common characters.
-		if utf8.RuneCountInString(src) < 2 {
+	for i, indices := range dom.NameOwners(texts, sources) {
+		if len(indices) == 0 {
 			continue
 		}
-		tgt := canonical[src]
-		var ownerIDs []string
-		for _, n := range nodes {
-			if n.KeepOriginal || effectiveVisualRole(n.BubbleKind, n.VisualRole) == "sfx" {
-				continue
-			}
-			if dom.ContainsName(n.SourceText, src) {
-				ownerIDs = append(ownerIDs, n.ID)
-			}
-		}
-		if len(ownerIDs) == 0 {
-			continue
+		src := sources[i]
+		ownerIDs := make([]string, len(indices))
+		for j, idx := range indices {
+			ownerIDs[j] = nodes[idx].ID
 		}
 		kind := kindBySource[src]
 		if kind == "" {
@@ -1320,7 +1319,7 @@ func deriveGroundedPageNameBindings(nodes []dom.TextNode, glossary []store.Gloss
 		}
 		bindings = append(bindings, dom.NameBinding{
 			Source: src,
-			Target: tgt,
+			Target: canonical[src],
 			Nodes:  ownerIDs,
 			Kind:   kind,
 		})
@@ -1328,217 +1327,12 @@ func deriveGroundedPageNameBindings(nodes []dom.TextNode, glossary []store.Gloss
 	return bindings
 }
 
-func (c *Compiler) localizeScriptComplete(
-	ctx context.Context,
-	backend ScriptPipelineBackend,
-	targetLang string,
-	baseInput ScriptLocalizationInput,
-	requests []NodeTranslationRequest,
-	scriptNodes []ScriptNodeInput,
-	checkpoint *translationCheckpoint,
-) (map[string]NodeTranslationResult, error) {
-	reqByID := make(map[string]NodeTranslationRequest, len(requests))
-	for _, r := range requests {
-		reqByID[r.ID] = r
-	}
-	accepted := make(map[string]NodeTranslationResult, len(scriptNodes))
-	if checkpoint != nil {
-		for _, sn := range scriptNodes {
-			if raw := checkpoint.progress.Results[sn.ID]; len(raw) > 0 {
-				var saved NodeTranslationResult
-				if err := json.Unmarshal(raw, &saved); err == nil && saved.ID == sn.ID && strings.TrimSpace(saved.TargetText) != "" {
-					accepted[sn.ID] = saved
-				}
-			}
-		}
-		if len(accepted) > 0 {
-			log.Printf("[narrative] resumed %d/%d Stage-3 localized nodes", len(accepted), len(scriptNodes))
-		}
-	}
-
-	pending := make([]ScriptNodeInput, 0, len(scriptNodes))
-	for _, sn := range scriptNodes {
-		if _, ok := accepted[sn.ID]; !ok {
-			pending = append(pending, sn)
-		}
-	}
-
-	batchLimit := c.cfg.LLMBatchSize
-	if batchLimit <= 0 || batchLimit > len(pending) {
-		batchLimit = max(1, len(pending))
-	}
-	repairAttempts := make(map[string]int)
-
-	for len(pending) > 0 {
-		batch := pending[:min(batchLimit, len(pending))]
-		input := baseInput
-		input.Nodes = batch
-
-		// Choose stage-appropriate temperature: lively 0.45 for primary translation,
-		// steadier 0.25 for audit/targeted repairs.
-		temp := 0.45
-		if input.AuditMode || input.RepairMode || slices.ContainsFunc(batch, func(n ScriptNodeInput) bool { return n.Correction != "" }) {
-			temp = 0.25
-		}
-		callCtx := context.WithValue(ctx, temperatureOverrideKey{}, temp)
-		if slices.ContainsFunc(batch, func(n ScriptNodeInput) bool { return n.Correction != "" }) {
-			input.RepairMode = true
-		} else {
-			callouts := make([]NodeTranslationRequest, 0, len(batch))
-			for _, sn := range batch {
-				callouts = append(callouts, reqByID[sn.ID])
-			}
-			callCtx = context.WithValue(callCtx, stage3CalloutsKey{}, callouts)
-		}
-
-		started := time.Now()
-		log.Printf("[narrative] Stage-3 localizing %d script nodes (temp=%.2f)", len(batch), temp)
-		turns, err := backend.LocalizeScript(callCtx, targetLang, input)
-		if err != nil {
-			if len(batch) < 2 || ctx.Err() != nil || !errors.Is(err, errTranslationBatchLimit) {
-				return nil, err
-			}
-			batchLimit = max(1, len(batch)/2)
-			log.Printf("[narrative] Stage-3 upstream limited %d nodes; retrying with %d", len(batch), batchLimit)
-			continue
-		}
-		log.Printf("[narrative] Stage-3 localized %d nodes in %s", len(turns), time.Since(started).Round(time.Millisecond))
-
-		if len(turns) != len(batch) {
-			return nil, fmt.Errorf("stage-3 localization returned %d of %d turns", len(turns), len(batch))
-		}
-
-		isTextTrue := true
-		repairs := make(map[string]ScriptNodeInput)
-		for i, turn := range turns {
-			sn := batch[i]
-			if turn.ID != sn.ID {
-				return nil, fmt.Errorf("stage-3 turn %d belongs to %q, got %q", i, sn.ID, turn.ID)
-			}
-			req := reqByID[sn.ID]
-			res := NodeTranslationResult{
-				ID:             sn.ID,
-				SourceText:     req.SourceText,
-				IsText:         &isTextTrue,
-				Reason:         strings.TrimSpace(turn.Intent),
-				TargetText:     strings.Join(turn.TargetSegments, ""),
-				TargetSegments: turn.TargetSegments,
-				Rubies:         turn.Rubies,
-				CaptionOrdinal: req.CaptionOrdinal,
-			}
-			res = removeProtectedCaptionOrdinal(req, res)
-			if isChineseTargetLang(targetLang) {
-				res.TargetText, res.TargetSegments = normalizeChineseEllipses(res.TargetText, res.TargetSegments)
-			}
-
-			issue := translationFidelityIssueForLang(req, res, false, targetLang)
-			if issue == "" {
-				issue = nameIssue(req, res.TargetText)
-			}
-			if issue == "" && isChineseTargetLang(targetLang) &&
-				res.TargetText == req.SourceText &&
-				strings.ContainsFunc(req.SourceText, func(r rune) bool { return unicode.In(r, unicode.Hiragana, unicode.Katakana) }) {
-				issue = "译文直接照抄了日文原文，请改写为自然流畅的中文台词。"
-			}
-			if issue != "" {
-				attempts := repairAttempts[sn.ID]
-				if attempts >= 2 {
-					return nil, fmt.Errorf("translation fidelity repair failed for %s: %s", sn.ID, issue)
-				}
-				repairAttempts[sn.ID] = attempts + 1
-				retryNode := sn
-				if attempts == 0 {
-					retryNode.DraftTranslation = res.TargetText
-				} else {
-					retryNode.DraftTranslation = ""
-				}
-				retryNode.Correction = issue
-				repairs[sn.ID] = retryNode
-				continue
-			}
-			accepted[sn.ID] = res
-		}
-
-		// After initial pass finishes on the whole page, check cross-node bracket balance
-		// and cross-node accidental copy/swap (identical target across distinct non-SFX sources).
-		if len(repairs) == 0 && len(pending) == len(batch) {
-			unbalanced := pageTargetUnbalancedNodes(requests, accepted)
-			for idx := range unbalanced {
-				req := requests[idx]
-				if repairAttempts[req.ID] < 1 {
-					repairAttempts[req.ID]++
-					for _, sn := range scriptNodes {
-						if sn.ID == req.ID {
-							sn.DraftTranslation = accepted[req.ID].TargetText
-							sn.Correction = "括号/引号未成对闭合，请修正配对标点并保持整句自然完整。"
-							delete(accepted, req.ID)
-							repairs[req.ID] = sn
-							break
-						}
-					}
-				}
-			}
-			if dupIDs := findDistinctSourceDuplicateTargets(scriptNodes, accepted); len(dupIDs) > 0 {
-				for _, id := range dupIDs {
-					if repairAttempts[id] < 1 {
-						repairAttempts[id]++
-						for _, sn := range scriptNodes {
-							if sn.ID == id {
-								sn.DraftTranslation = accepted[id].TargetText
-								sn.Correction = fmt.Sprintf("译文与本页另一不同原文气泡完全重复；请严格对照本节点自己的原文 %q 重新翻译，勿错位串台。", sn.SourceText)
-								delete(accepted, id)
-								repairs[id] = sn
-								break
-							}
-						}
-					}
-				}
-			}
-		}
-
-		if checkpoint != nil {
-			for _, sn := range batch {
-				if res, ok := accepted[sn.ID]; ok {
-					if data, mErr := json.Marshal(res); mErr == nil {
-						checkpoint.progress.Results[sn.ID] = data
-					}
-				}
-			}
-			if sErr := checkpoint.save(); sErr != nil {
-				return nil, fmt.Errorf("save Stage-3 translation progress: %w", sErr)
-			}
-		}
-
-		var nextPending []ScriptNodeInput
-		for _, sn := range batch {
-			if retry, needsRepair := repairs[sn.ID]; needsRepair {
-				nextPending = append(nextPending, retry)
-			}
-		}
-		// Include any bracket-repaired nodes from earlier batches on this page.
-		for id, retry := range repairs {
-			if !slices.ContainsFunc(nextPending, func(s ScriptNodeInput) bool { return s.ID == id }) {
-				nextPending = append(nextPending, retry)
-			}
-		}
-		pending = append(nextPending, pending[len(batch):]...)
-	}
-
-	return accepted, nil
-}
-
-// ==================== OpenAICompatibleBackend 3-Stage Implementation ====================
-
 func (b *OpenAICompatibleBackend) PerceivePage(
 	ctx context.Context,
 	formatProfile string,
 	nodes []NodeTranslationRequest,
 ) (PagePerception, error) {
-	rawImg, ok := ctx.Value(pageImageKey{}).([]byte)
-	if !ok || len(rawImg) == 0 {
-		return PagePerception{}, errors.New("stage-1 visual perception requires original page pixels")
-	}
-	source, err := decodePageImage(ctx, rawImg)
+	source, err := decodePageImage(ctx)
 	if err != nil {
 		return PagePerception{}, fmt.Errorf("decode page image: %w", err)
 	}
@@ -1771,6 +1565,7 @@ func (b *OpenAICompatibleBackend) PlanChapter(
 4. relations 记录明确的说话人→受话人称谓与语气关系（使用双方统一的 name_target）。
 5. glossary 收录本批需要严格统一的专有名词（人名、组织、地名、关键术语），排除普通日常词和拟声词。
 6. chapter_summary 用 2~4 句简洁准确的中文整合 existing_summary 与本批新剧情，点明当前场景、核心事件与人物关系。`
+		prompt += fmt.Sprintf("\n请使用%s（%s）及该地区惯用语，原文名与已确认译名保持原样。", chineseWritingSystem(targetLang), targetLang)
 	} else {
 		prompt = fmt.Sprintf(`You are the lead localization editor planning consistent translation into %s across these comic pages.
 Respect all established spellings in existing_characters and existing_glossary.
@@ -1790,316 +1585,3 @@ Respect all established spellings in existing_characters and existing_glossary.
 	}
 	return plan, nil
 }
-
-func findDistinctSourceDuplicateTargets(scriptNodes []ScriptNodeInput, accepted map[string]NodeTranslationResult) []string {
-	normalize := func(s string) string {
-		var b strings.Builder
-		for _, r := range strings.TrimSpace(s) {
-			if unicode.IsSpace(r) {
-				continue
-			}
-			b.WriteRune(unicode.ToLower(r))
-		}
-		return b.String()
-	}
-	type entry struct {
-		id  string
-		src string
-	}
-	byTarget := make(map[string][]entry)
-	for _, sn := range scriptNodes {
-		if sn.Role == "sfx" {
-			continue
-		}
-		res, ok := accepted[sn.ID]
-		if !ok {
-			continue
-		}
-		normSrc := normalize(sn.SourceText)
-		normTgt := normalize(res.TargetText)
-		if utf8.RuneCountInString(normSrc) < 4 || utf8.RuneCountInString(normTgt) < 4 {
-			continue
-		}
-		byTarget[normTgt] = append(byTarget[normTgt], entry{id: sn.ID, src: normSrc})
-	}
-	seen := make(map[string]bool)
-	var flagged []string
-	for _, group := range byTarget {
-		if len(group) < 2 {
-			continue
-		}
-		distinctSrc := false
-		for i := 1; i < len(group); i++ {
-			if group[i].src != group[0].src {
-				distinctSrc = true
-				break
-			}
-		}
-		if !distinctSrc {
-			continue
-		}
-		for _, e := range group {
-			if !seen[e.id] {
-				seen[e.id] = true
-				flagged = append(flagged, e.id)
-			}
-		}
-	}
-	return flagged
-}
-
-func (b *OpenAICompatibleBackend) LocalizeScript(
-	ctx context.Context,
-	targetLang string,
-	input ScriptLocalizationInput,
-) ([]ScriptTurnResult, error) {
-	// Expose ONLY the visual callout badge number (1..N matching #1..#N on the overview image)
-	// on the wire so post-reordering/post-filtering internal node IDs (e.g. node_006 at badge #5)
-	// can never collide with image badges and cause cross-bubble translation swaps.
-	type wireScriptNode struct {
-		Badge                   int                  `json:"badge"`
-		Panel                   *int                 `json:"panel,omitempty"`
-		Role                    string               `json:"role"`
-		Track                   string               `json:"track"`
-		Speaker                 string               `json:"speaker,omitempty"`
-		Addressee               string               `json:"addressee,omitempty"`
-		FirstPersonRule         string               `json:"first_person_rule,omitempty"`
-		SpeechStyleRule         string               `json:"speech_style_rule,omitempty"`
-		RelationHonorific       string               `json:"relation_honorific,omitempty"`
-		SceneCue                string               `json:"scene_cue,omitempty"`
-		SourceText              string               `json:"source_text"`
-		RequiredNames           []dom.NameBinding    `json:"required_names,omitempty"`
-		RubyPairs               []dom.RubyPair       `json:"ruby_pairs,omitempty"`
-		Phonology               PhonologicalFeatures `json:"phonology,omitempty"`
-		DiscourseHint           string               `json:"discourse_hint,omitempty"`
-		CharBudgetMax           int                  `json:"char_budget_max,omitempty"`
-		ProtectedCaptionOrdinal bool                 `json:"protected_caption_ordinal,omitempty"`
-		CaptionOrdinal          string               `json:"caption_ordinal,omitempty"`
-		DraftTranslation        string               `json:"draft_translation,omitempty"`
-		Correction              string               `json:"correction,omitempty"`
-	}
-	toWire := func(sn ScriptNodeInput, fallbackBadge int) wireScriptNode {
-		badge := sn.Index
-		if badge <= 0 {
-			badge = fallbackBadge
-		}
-		return wireScriptNode{
-			Badge:                   badge,
-			Panel:                   sn.Panel,
-			Role:                    sn.Role,
-			Track:                   sn.Track,
-			Speaker:                 sn.Speaker,
-			Addressee:               sn.Addressee,
-			FirstPersonRule:         sn.FirstPersonRule,
-			SpeechStyleRule:         sn.SpeechStyleRule,
-			RelationHonorific:       sn.RelationHonorific,
-			SceneCue:                sn.SceneCue,
-			SourceText:              sn.SourceText,
-			RequiredNames:           sn.RequiredNames,
-			RubyPairs:               sn.RubyPairs,
-			Phonology:               sn.Phonology,
-			DiscourseHint:           sn.DiscourseHint,
-			CharBudgetMax:           sn.CharBudgetMax,
-			ProtectedCaptionOrdinal: sn.ProtectedCaptionOrdinal,
-			CaptionOrdinal:          sn.CaptionOrdinal,
-			DraftTranslation:        sn.DraftTranslation,
-			Correction:              sn.Correction,
-		}
-	}
-
-	wireNodes := make([]wireScriptNode, len(input.Nodes))
-	badges := make([]int, len(input.Nodes))
-	idByBadge := make(map[int]string, len(input.Nodes))
-	hasRubies := false
-	for i, n := range input.Nodes {
-		wn := toWire(n, i+1)
-		wireNodes[i] = wn
-		badges[i] = wn.Badge
-		idByBadge[wn.Badge] = n.ID
-		hasRubies = hasRubies || len(n.RubyPairs) > 0
-	}
-
-	var wirePageScript []wireScriptNode
-	if len(input.PageScript) > 0 {
-		sameFullScript := !input.RepairMode && len(input.PageScript) == len(wireNodes)
-		if sameFullScript {
-			for i, sn := range input.PageScript {
-				badge := sn.Index
-				if badge <= 0 {
-					badge = i + 1
-				}
-				if badge != wireNodes[i].Badge {
-					sameFullScript = false
-					break
-				}
-			}
-		}
-		if !sameFullScript {
-			wirePageScript = make([]wireScriptNode, len(input.PageScript))
-			for i, sn := range input.PageScript {
-				wirePageScript[i] = toWire(sn, i+1)
-			}
-		}
-	}
-
-	wirePayload := struct {
-		TargetLanguage    string                   `json:"target_language"`
-		FormatProfile     string                   `json:"format_profile,omitempty"`
-		ChapterSummary    string                   `json:"chapter_summary,omitempty"`
-		Characters        []CharacterProfileBrief  `json:"characters,omitempty"`
-		Relations         []CharacterRelationBrief `json:"relations,omitempty"`
-		Glossary          []GlossaryBrief          `json:"glossary,omitempty"`
-		PrecedingDialogue []store.DialogueTurn     `json:"preceding_dialogue,omitempty"`
-		NextPagePreview   []NextPagePreviewLine    `json:"next_page_preview,omitempty"`
-		PageScript        []wireScriptNode         `json:"page_script,omitempty"`
-		Nodes             []wireScriptNode         `json:"nodes"`
-	}{
-		TargetLanguage:    input.TargetLanguage,
-		FormatProfile:     input.FormatProfile,
-		ChapterSummary:    input.ChapterSummary,
-		Characters:        input.Characters,
-		Relations:         input.Relations,
-		Glossary:          input.Glossary,
-		PrecedingDialogue: input.PrecedingDialogue,
-		NextPagePreview:   input.NextPagePreview,
-		PageScript:        wirePageScript,
-		Nodes:             wireNodes,
-	}
-	payloadJSON, err := json.Marshal(wirePayload)
-	if err != nil {
-		return nil, err
-	}
-
-	text := map[string]string{"type": "string"}
-	ruby := map[string]any{
-		"type": "object", "additionalProperties": false,
-		"properties": map[string]any{"target_base": text, "target_ruby": text},
-		"required":   []string{"target_base", "target_ruby"},
-	}
-	rubiesSchema := map[string]any{"type": "array", "items": ruby}
-	if !hasRubies {
-		rubiesSchema["maxItems"] = 0
-	}
-	turnSchema := map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"properties": map[string]any{
-			"badge":           map[string]any{"type": "integer", "enum": badges},
-			"intent":          text,
-			"target_segments": map[string]any{"type": "array", "items": text, "minItems": 1},
-			"rubies":          rubiesSchema,
-		},
-		"required": []string{"badge", "intent", "target_segments", "rubies"},
-	}
-	format := map[string]any{
-		"type": "json_schema",
-		"json_schema": map[string]any{
-			"name":   "comic_page_script_localization",
-			"strict": true,
-			"schema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"turns": map[string]any{
-						"type":     "array",
-						"minItems": len(input.Nodes),
-						"maxItems": len(input.Nodes),
-						"items":    turnSchema,
-					},
-				},
-				"required": []string{"turns"},
-			},
-		},
-	}
-
-	var sb strings.Builder
-	if isChineseTargetLang(targetLang) {
-		sb.WriteString("你是资深中文漫画汉化组主笔与精校。请结合整页原图（外置标号 #badge 与 nodes[].badge 一一对应）、人物设定、前序剧情与下一页预览，将本页漫画按阅读顺序译成地道、传神、有画面感的简体中文台词。\n")
-		sb.WriteString("核心原则：\n")
-		sb.WriteString("1. 先懂戏再落笔：必须严格按 nodes 顺序逐条输出 turns（每条 badge 与输入 nodes 一致，严禁串台）。每条先在 intent 中用一句简短中文点明说话人的真实潜台词、动作指向与语气，再据此写出自然中文台词 target_segments。\n")
-		sb.WriteString("2. 彻底去除翻译腔与生硬直译：\n")
-		sb.WriteString("   - 结合画面表情、手势与前后文理解言外之意，切忌望文生义或死搬源语字面词义（例如依据动作与上下文准确区分礼貌婉拒与赞许、区分称呼真人与称呼物体、使用地道中文事件与日常表达）。\n")
-		sb.WriteString("   - 严格区分说话人与动作执行者：原文未点明主语时中文自然省略，绝不要给旁观解说的人擅自添上“我”。\n")
-		sb.WriteString("   - 紧密衔接上下文指代与互动：两人接话、省略谓语或单音节应和/附和/惊讶短句时，必须贴合紧邻前一句的对话反应自然接茬（如赞同、附和、吐槽、质疑），绝不机械复读上句整段话或敷衍成无关感叹词。\n")
-		sb.WriteString("   - 跨气泡或跨页未完句（参考 next_page_preview）保持语序流畅、标点衔接自然。\n")
-		sb.WriteString("3. 人设与译名严格统一：必须遵循 characters 语气风格、relations 称谓敬语，以及 glossary / required_names 中既定的中文译名，不得漂移。\n")
-		sb.WriteString("4. 精准区分角色类型（role）：dialogue/thought 按自然口语或内心独白翻译；narration 按精炼叙述腔翻译；sfx 结合画面动作、物体质感与 phonology（保留 repeated_pulses 节拍数和长音/拖尾节奏）选贴切精短的中文拟声或状态动作词，同格重复动作保持同一译法；绝不把无框对白译成拟声词。\n")
-		sb.WriteString("5. 排版与保真：行文精炼顺口，适度照顾 char_budget_max，但绝不为了省字删减语义或压成残缺电报体。保留多位数、时间日期编号与伏字（如 ××），口语小序数可自然写成中文（如“第三名”）；中文省略号统一用六点“……”，禁止残留任何日文假名；target_segments 按自然词组切分供排版折行，程序会无空格直接拼接为最终文本。只有原文含 ruby_pairs 时才填 rubies。\n")
-		if input.AuditMode {
-			sb.WriteString("6. 精校模式：独立核对每个 draft_translation 与原图/原文，修正语义反转、主语错位、翻译腔、译名不统一和生硬重复，保留已经地道准确的译文。\n")
-		}
-		if input.RepairMode {
-			sb.WriteString("6. 定向修正模式：重点修复每个节点 correction 中指出的具体问题，同时严格对照本节点 source_text 与整页 page_script 语境。\n")
-		}
-	} else {
-		fmt.Fprintf(&sb, "You are a lead comic localizer translating this page into natural, vivid %s in reading order.\n", targetLang)
-		sb.WriteString("1. Output turns strictly in nodes order matching each node's badge number (#badge on the overview image). First write a brief intent explaining speaker subtext, visual action/gesture, and tone, then write natural target_segments.\n")
-		sb.WriteString("2. Ground every utterance in the full page artwork (#1..#N), scene_cue, preceding_dialogue, chapter_summary, and next_page_preview. Never flip speaker vs actor roles, invent unstated first-person subjects, echo a prior speaker mechanically, or flatten short conversational reactions into generic fillers.\n")
-		sb.WriteString("3. Enforce characters, relations, glossary, and required_names verbatim. Match role (dialogue, thought, narration, sfx, sign) and preserve phonology rhythm, quantities, and anonymous masking marks.\n")
-		sb.WriteString("4. Keep lines crisp for char_budget_max without dropping meaning. Segments concatenate verbatim without inserted spaces; populate rubies only when ruby_pairs is provided.\n")
-		if input.AuditMode || input.RepairMode {
-			sb.WriteString("5. Apply any supplied correction and refine stiff phrasing against the node's own source_text and full page_script.\n")
-		}
-	}
-
-	var userContent any = string(payloadJSON)
-	if rawImg, ok := ctx.Value(pageImageKey{}).([]byte); ok && len(rawImg) > 0 && !input.RepairMode {
-		source, err := decodePageImage(ctx, rawImg)
-		if err != nil {
-			return nil, fmt.Errorf("decode page image for Stage 3: %w", err)
-		}
-		// Build scene overview callouts matching exact input.Nodes order (#1..#N).
-		if callouts, ok := ctx.Value(stage3CalloutsKey{}).([]NodeTranslationRequest); ok && len(callouts) == len(input.Nodes) {
-			overviewJPEG, err := buildSceneOverviewJPEGWithLimit(source, callouts, stage3OverviewMaxDim, stage3OverviewJPEGQuality)
-			if err != nil {
-				return nil, fmt.Errorf("build Stage-3 overview: %w", err)
-			}
-			userContent = []map[string]any{
-				{"type": "text", "text": string(payloadJSON)},
-				{"type": "text", "text": "Full original page with numbered callouts #1..#N matching nodes[].badge in exact reading order:"},
-				{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(overviewJPEG), "detail": "low"}},
-			}
-		}
-	}
-
-	raw, err := b.completeJSON(ctx, sb.String(), userContent, format, wireNodes)
-	if err != nil {
-		return nil, err
-	}
-	var decoded struct {
-		Turns []struct {
-			Badge          int               `json:"badge"`
-			Intent         string            `json:"intent"`
-			TargetSegments []string          `json:"target_segments"`
-			Rubies         []RubyTranslation `json:"rubies"`
-		} `json:"turns"`
-	}
-	if err := json.Unmarshal([]byte(extractJSONObject(raw)), &decoded); err != nil {
-		return nil, fmt.Errorf("invalid Stage-3 localization JSON: %w", err)
-	}
-	if len(decoded.Turns) != len(input.Nodes) {
-		return nil, fmt.Errorf("stage-3 localization returned %d of %d turns", len(decoded.Turns), len(input.Nodes))
-	}
-	out := make([]ScriptTurnResult, len(input.Nodes))
-	seenBadge := make(map[int]bool, len(input.Nodes))
-	byBadge := make(map[int]ScriptTurnResult, len(input.Nodes))
-	for _, t := range decoded.Turns {
-		id, ok := idByBadge[t.Badge]
-		if !ok || seenBadge[t.Badge] {
-			return nil, fmt.Errorf("stage-3 localization returned invalid or duplicate badge %d", t.Badge)
-		}
-		seenBadge[t.Badge] = true
-		byBadge[t.Badge] = ScriptTurnResult{
-			ID:             id,
-			Intent:         t.Intent,
-			TargetSegments: t.TargetSegments,
-			Rubies:         t.Rubies,
-		}
-	}
-	for i, bdg := range badges {
-		out[i] = byBadge[bdg]
-	}
-	return out, nil
-}
-
-type stage3CalloutsKey struct{}

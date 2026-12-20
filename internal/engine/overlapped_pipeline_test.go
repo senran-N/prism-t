@@ -87,7 +87,6 @@ func (b *overlappedBackend) LocalizeScript(_ context.Context, _ string, input na
 	for i, n := range input.Nodes {
 		out[i] = narrative.ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "question",
 			TargetSegments: []string{"这是", "超长", "测试", "译文"},
 		}
 	}
@@ -106,10 +105,10 @@ func TestDetectLayoutRestorePageOverlappedMerge(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
+		switch r.URL.RequestURI() {
 		case "/v1/check_seam":
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
-		case "/v1/detect_layout":
+		case "/v1/analyze?stage=layout":
 			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
 				LayoutToken: "tok-123",
 				DOM: dom.PageDOM{
@@ -148,7 +147,7 @@ func TestDetectLayoutRestorePageOverlappedMerge(t *testing.T) {
 					Metrics: dom.PageMetrics{TotalNodes: 2},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Errorf("decode restore_page: %v", err)
@@ -292,68 +291,31 @@ func TestDetectLayoutRestorePageOverlappedMerge(t *testing.T) {
 	}
 }
 
-func TestDetectLayout404FallbackToAnalyze(t *testing.T) {
-	rawPNG := makeEngineTestPNG(80, 80)
-	rawB64 := base64.StdEncoding.EncodeToString(rawPNG)
-	z0B64 := base64.StdEncoding.EncodeToString(makeEngineTestPNG(20, 20))
-	var detectCalls, analyzeCalls, renderCalls atomic.Int32
-
+func TestMissingLayoutStageFailsWithoutRunningFullAnalysis(t *testing.T) {
+	var layouts, unexpected atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
+		switch r.URL.RequestURI() {
+		case "/v1/analyze?stage=layout":
+			layouts.Add(1)
 		case "/v1/check_seam":
-			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
-		case "/v1/detect_layout":
-			detectCalls.Add(1)
-			http.NotFound(w, r)
-		case "/v1/analyze":
-			analyzeCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
-				CleanPreviewPNGB64: rawB64,
-				DOM: dom.PageDOM{
-					SchemaVersion: 1,
-					Width:         80,
-					Height:        80,
-					FormatProfile: "manga_rtl",
-					Nodes: []dom.TextNode{{
-						ID:            "n1",
-						BBox:          []int{10, 10, 20, 20},
-						SourceText:    "おい",
-						CharBudgetMax: 10,
-						Patches:       dom.PatchLayers{ROI: []int{10, 10, 20, 20}, CleanZ0PNGB64: z0B64},
-					}},
-					Metrics: dom.PageMetrics{TotalNodes: 1},
-				},
-			})
-		case "/v1/render":
-			renderCalls.Add(1)
-			var req RenderRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			_ = json.NewEncoder(w).Encode(RenderResponse{DOM: req.DOM, CompositePNGB64: rawB64})
+			json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
+			return
 		default:
-			http.NotFound(w, r)
+			unexpected.Add(1)
 		}
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
-
-	st, err := store.Open(filepath.Join(t.TempDir(), "fallback.db"))
+	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-
 	cfg := config.Default()
 	orch := NewOrchestrator(cfg, st, NewClient(srv.URL), narrative.NewCompilerWithBackend(cfg, &overlappedBackend{}))
-	_, results, err := orch.TranslatePages(context.Background(), []archive.InputPage{
-		{Filename: "001.png", PNGBytes: rawPNG, Width: 80, Height: 80},
-	}, TranslateBatchOptions{WorkTitle: "Fallback", ChapterTitle: "Ch1"})
-	if err != nil {
-		t.Fatalf("TranslatePages fallback failed: %v", err)
-	}
-	if detectCalls.Load() != 1 || analyzeCalls.Load() != 1 || renderCalls.Load() != 1 {
-		t.Fatalf("unexpected call counts: detect=%d analyze=%d render=%d", detectCalls.Load(), analyzeCalls.Load(), renderCalls.Load())
-	}
-	if len(results) != 1 || results[0].DOM.Nodes[0].TargetText != "这是超长测试译文" {
-		t.Fatalf("unexpected fallback result: %+v", results)
+	_, _, err = orch.TranslatePages(context.Background(), []archive.InputPage{{Filename: "001.png", PNGBytes: makeEngineTestPNG(80, 80), Width: 80, Height: 80}}, TranslateBatchOptions{WorkTitle: "Missing stage", ChapterTitle: "Ch1"})
+	if err == nil || !strings.Contains(err.Error(), "detect layout") || layouts.Load() != 1 || unexpected.Load() != 0 {
+		t.Fatalf("err=%v, layout=%d unexpected=%d", err, layouts.Load(), unexpected.Load())
 	}
 }
 
@@ -450,7 +412,7 @@ func TestRestorePageOmitsImageAndRetriesOn410(t *testing.T) {
 	var calls atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/restore_page" {
+		if r.URL.RequestURI() != "/v1/analyze?stage=restore" {
 			http.NotFound(w, r)
 			return
 		}
@@ -460,7 +422,7 @@ func TestRestorePageOmitsImageAndRetriesOn410(t *testing.T) {
 		}
 		seenImg = append(seenImg, req.ImagePNGB64)
 		if calls.Add(1) == 1 {
-			http.Error(w, `{"detail":"layout token evicted"}`, http.StatusGone)
+			http.Error(w, `{"code":"layout_expired","error":"layout token evicted"}`, http.StatusGone)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -503,10 +465,10 @@ func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
+		switch r.URL.RequestURI() {
 		case "/v1/check_seam":
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
-		case "/v1/detect_layout":
+		case "/v1/analyze?stage=layout":
 			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
 				LayoutToken: "tok-decontam",
 				DOM: dom.PageDOM{
@@ -520,7 +482,7 @@ func TestTranslatePagesDecontaminatesOverlappingRejectedRegion(t *testing.T) {
 					},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatal(err)
@@ -708,7 +670,6 @@ func (b *feedbackCompressionBackend) LocalizeScript(_ context.Context, _ string,
 		if callNum >= 2 && n.ID == "n1" {
 			out = append(out, narrative.ScriptTurnResult{
 				ID:             n.ID,
-				Intent:         "short",
 				TargetSegments: []string{"短译"},
 			})
 			continue
@@ -716,13 +677,11 @@ func (b *feedbackCompressionBackend) LocalizeScript(_ context.Context, _ string,
 		if n.ID == "n1" {
 			out = append(out, narrative.ScriptTurnResult{
 				ID:             n.ID,
-				Intent:         "long",
 				TargetSegments: []string{"这是一段超出预算长度很多很多的译文"},
 			})
 		} else {
 			out = append(out, narrative.ScriptTurnResult{
 				ID:             n.ID,
-				Intent:         "yes",
 				TargetSegments: []string{"是的"},
 			})
 		}
@@ -745,10 +704,10 @@ func checkCompressionRender(t *testing.T, trialSize float64) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
+		switch r.URL.RequestURI() {
 		case "/v1/check_seam":
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
-		case "/v1/detect_layout":
+		case "/v1/analyze?stage=layout":
 			_ = json.NewEncoder(w).Encode(DetectLayoutResponse{
 				LayoutToken: "tok-compress",
 				DOM: dom.PageDOM{
@@ -762,7 +721,7 @@ func checkCompressionRender(t *testing.T, trialSize float64) {
 					},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			_ = json.NewEncoder(w).Encode(AnalyzeResponse{
 				CleanPreviewPNGB64: rawB64,
 				DOM: dom.PageDOM{
@@ -895,7 +854,6 @@ func (b *causalStreamBackend) LocalizeScript(_ context.Context, _ string, input 
 		}
 		out = append(out, narrative.ScriptTurnResult{
 			ID:             n.ID,
-			Intent:         "line",
 			TargetSegments: []string{tgt},
 		})
 	}
@@ -913,11 +871,11 @@ func TestTranslatePageStreamSeamStitchAndCausalOrder(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
+		switch r.URL.RequestURI() {
 		case "/v1/check_seam":
 			n := seamCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": n%2 == 1})
-		case "/v1/detect_layout":
+		case "/v1/analyze?stage=layout":
 			var req AnalyzeRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatal(err)
@@ -953,7 +911,7 @@ func TestTranslatePageStreamSeamStitchAndCausalOrder(t *testing.T) {
 					}},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			var req RestoreRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatal(err)
@@ -1088,10 +1046,10 @@ func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *tes
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
+		switch r.URL.RequestURI() {
 		case "/v1/check_seam":
 			_ = json.NewEncoder(w).Encode(map[string]bool{"needs_stitch": false})
-		case "/v1/detect_layout":
+		case "/v1/analyze?stage=layout":
 			var req AnalyzeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			found := -1
@@ -1114,7 +1072,7 @@ func TestTranslatePagesDispatchesStrictlyInPageOrderWithSingleConcurrency(t *tes
 					}},
 				},
 			})
-		case "/v1/restore_page":
+		case "/v1/analyze?stage=restore":
 			cur := activeRestore.Add(1)
 			for {
 				prev := maxActiveRestore.Load()

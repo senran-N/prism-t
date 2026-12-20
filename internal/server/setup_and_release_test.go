@@ -192,14 +192,14 @@ func TestSetupStatusDownloadSHA256AndHealthMetadata(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		pyRel = filepath.Join("Scripts", "python.exe")
 	}
-	stubPy := filepath.Join(cfg.DataDir, "runtime", "venv", pyRel)
+	stubPy := filepath.Join(cfg.DataDir, "runtime", "profiles", "cpu", pyRel)
 	if err := os.MkdirAll(filepath.Dir(stubPy), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(stubPy, []byte("stub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg.DataDir, "runtime", "profile.txt"), []byte("cpu\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, "runtime", "active-profile"), []byte("cpu\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

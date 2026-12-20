@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
 from scipy.optimize import brentq
+from .balloons import dialogue_split
 from .preprocess import fast_edt
 from .schemas import GlyphBox, RubyPair, StyleSpec, TypesetLayout
 
@@ -320,6 +321,19 @@ def _font_variations(path: str, weight: int | bool = 400) -> tuple[float, ...]:
 def resolve_font_path(category: str, needs_cjk: bool = False, bold: bool = False, required_text: str = "") -> str | None:
     norm_cat = "comic_sans" if category == "comic" else category
     required = frozenset(ord(ch) for ch in required_text if not ch.isspace())
+    if category.startswith("user:"):
+        key = category[5:]
+        root = os.environ.get("PRISM_T_DATA_DIR")
+        if not root or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+            raise ValueError("Invalid imported font identifier or missing PRISM_T_DATA_DIR")
+        path = Path(root) / "fonts" / (key + ".font")
+        if not path.is_file() or path.is_symlink():
+            raise ValueError("找不到已导入字体，请重新导入字体文件或换用内置字体")
+        missing = required - _font_coverage(str(path))
+        if missing:
+            sample = "".join(chr(c) for c in sorted(missing)[:8])
+            raise ValueError(f"所选字体缺少字形：{sample}，请换用包含这些字符的字体")
+        return str(path)
     cache_key = (norm_cat, needs_cjk, bold, required)
     with _FONT_RESOLVE_LOCK:
         if cache_key in _font_path_cache:
@@ -529,6 +543,8 @@ def _resolve_style_weight(
     required_text: str = "",
 ) -> int:
     fw = int(getattr(style, "font_weight", 0) or 0)
+    if style.font_id and not fw:
+        return 400
     if fw > 0:
         return _quantize_font_weight(fw)
     bold_floor = 700 if float(style.weight_scale) >= 1.10 else 0
@@ -538,7 +554,7 @@ def _resolve_style_weight(
         fs_eff = float(render_fs) if render_fs > 4.0 else s0
         target_sw = sw * (fs_eff / s0)
         solved = solve_font_weight_for_stroke_width(
-            style.font_category, fs_eff, target_sw, needs_cjk=needs_cjk, required_text=required_text
+            style.font_key, fs_eff, target_sw, needs_cjk=needs_cjk, required_text=required_text
         )
         return max(solved, bold_floor) if bold_floor else solved
     return bold_floor if bold_floor else 400
@@ -601,11 +617,13 @@ def estimate_char_budget_from_sdf(
     scale = float(source_font_size_px or style.source_font_size_px)
     if scale <= 0:
         return 1, 0  # No measured type scale: no invented capacity limit.
-    eff_w = _resolve_style_weight(style, scale, needs_cjk=True, required_text="田")
-    font = load_font(style.font_category, scale, required_text="田", weight=eff_w)
+    # This estimate uses the em box, never require an unrelated glyph from a custom face.
+    sample = "" if style.font_id else "田"
+    eff_w = _resolve_style_weight(style, scale, needs_cjk=True, required_text=sample)
+    font = load_font(style.font_key, scale, required_text=sample, weight=eff_w)
     ascent, descent = _font_metrics(font)
     step = float(ascent + descent)
-    advance = _text_advance(font, "田")
+    advance = scale if style.font_id else _text_advance(font, sample)
     vertical = style.orientation == "vertical"
     support = sdf > float(style.outline_width_px)
     # Each along-axis position must stay within the bubble across the whole
@@ -999,7 +1017,7 @@ def _source_ribbon_plan(tokens, lines, style, vertical, char_spacing, required_t
         if best is not None and scale_cost>best[0]:
             break
         halo = float(style.outline_width_px)*fs/source_scale
-        font = load_font(style.font_category, fs, needs_cjk=needs_cjk_rib, weight=eff_w_rib, required_text=required_text)
+        font = load_font(style.font_key, fs, needs_cjk=needs_cjk_rib, weight=eff_w_rib, required_text=required_text)
         seg, gap = _precompute_token_prefix(flat, font, fs, char_spacing, vertical)
         chords = [(b[1], b[1]+b[3], b[3]) if vertical else (b[0], b[0]+b[2], b[2]) for b in tracks]
         capacities = np.array([b[2] - 2 * halo for b in chords])
@@ -1164,6 +1182,8 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
         edge_uncertainty = max(1.0, float(style.stroke_width_px)) / 2
         if spread[1] > spread[best] + edge_uncertainty:
             alignment = (0.0, 0.5, 1.0)[best]
+    if style.text_align != "auto":
+        alignment = {"start": 0., "center": .5, "end": 1.}[style.text_align]
     if not vertical and len(frames) > 1:
         # Latin cap height is smaller than an em. Use observed baseline spacing
         # as available row height when fitting CJK, rather than treating a thin
@@ -1176,7 +1196,8 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
             if neighbors and along >= cross:
                 available = max(cross, min(neighbors))
                 frames[i] = (origin - v * (available - cross) / 2, u, v, along, available, center)
-        style = style.model_copy(update={"source_font_size_px": float(np.median([f[4] for f in anchor_frames]))})
+        if not style.size_override_px:
+            style = style.model_copy(update={"source_font_size_px": float(np.median([f[4] for f in anchor_frames]))})
 
     block_u_min = float(np.min(all_raw_pts @ along_axis))
     block_u_max = float(np.max(all_raw_pts @ along_axis))
@@ -1195,7 +1216,8 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
             tracks.append([(len(frames) - 1 - i) * stride, 0, f[4], f[3]])
         else:
             tracks.append([inset, i * stride, max(1.0, f[3] - 2.0 * inset), f[4]])
-    plan = _source_ribbon_plan(tokens, tracks, style, vertical, .04, required_text, allowed_breaks)
+    tracking = .04 if style.tracking_em is None else style.tracking_em
+    plan = _source_ribbon_plan(tokens, tracks, style, vertical, tracking, required_text, allowed_breaks)
     _, fs, splits, positions, _ = plan
     alpha = np.zeros(shape, np.float32)
     glyphs, rendered = [], []
@@ -1213,7 +1235,7 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
         height, width = (int(np.ceil(along)), int(np.ceil(cross))) if vertical else (int(np.ceil(cross)), int(np.ceil(along)))
         source_scale = float(style.source_font_size_px) or fs
         local_style = style.model_copy(update={
-            "source_font_size_px": fs,
+            "source_font_size_px": fs, "size_override_px": 0.,
             "outline_width_px": float(style.outline_width_px) * fs / source_scale,
             "outer_outline_width_px": float(getattr(style, "outer_outline_width_px", 0.0) or 0.0) * fs / source_scale,
         })
@@ -1245,7 +1267,7 @@ def _quadrilateral_layout(tokens, quads, shape, style, required_text, allowed_br
                                 [glyph.x+glyph.w,glyph.y+glyph.h],[glyph.x,glyph.y+glyph.h]]) @ axes.T + origin
             lo, hi = corners.min(axis=0), corners.max(axis=0)
             glyphs.append(glyph.model_copy(update={"x":float(lo[0]),"y":float(lo[1]),"w":float(hi[0]-lo[0]),"h":float(hi[1]-lo[1])}))
-    return TypesetLayout(font_size=fs, reference_font_size_px=style.source_font_size_px, lines=rendered, glyphs=glyphs,
+    return TypesetLayout(font_size=fs, reference_font_size_px=style.source_font_size_px, char_spacing=tracking, lines=rendered, glyphs=glyphs,
                          silhouette_score=float(1/(1+plan[0])), ink_density_rendered=float(alpha.mean())), alpha
 
 
@@ -1290,6 +1312,97 @@ def _consistent_tilted_enclosed_angle(
     return None
 
 
+def _paragraph_cut(text, tokens, segments, fraction):
+    """Use only real break positions. Never bisect a ruby, word, or ellipsis."""
+    breaks = _semantic_breaks(text, segments, tokens) or set()
+    candidates = []
+    offset = 0
+    for i, token in enumerate(tokens[:-1], 1):
+        offset += len(token.leading) + len(token.text)
+        left, right = text[:offset].rstrip(), text[offset:].lstrip()
+        if not left or not right or left[-1] in _LINE_END_FORBIDDEN or right[0] in _LINE_START_FORBIDDEN:
+            continue
+        if token.text == "\n":
+            return offset
+        if left[-1] == right[0] and left[-1] in "…—⋯":
+            continue
+        if i in breaks or left[-1] in "。！？!?；;…":
+            # Prefer completed utterances, then the nearest compatible phrase.
+            distance = abs(len(left) / len(text) - fraction)
+            candidates.append((left[-1] not in "。！？!?；;…", distance, offset))
+    return min(candidates)[-1] if candidates else None
+
+
+def _split_dialogue_layout(text, tokens, segments, rubies, sdf, style, lines, quads, split, reading_rtl):
+    vertical = style.orientation == "vertical"
+    groups = split.groups(rtl=vertical if reading_rtl is None else reading_rtl)
+    masses = [sum(lines[i][3 if vertical else 2] for i in group) for group in groups]
+    cut = _paragraph_cut(text, tokens, segments, masses[0] / sum(masses))
+    if cut is None or any(r.char_start < cut < r.char_end for r in rubies):
+        return None
+    if not vertical and split.axis == 0 and "\n" not in text and text[:cut].rstrip()[-1] not in "，。！？!?；;…,":
+        return None
+    if not 0 < split.cut < sdf.shape[1 - split.axis]:
+        return None
+    bounds = [0, cut, len(text)]
+    ends = np.cumsum([len(s) for s in segments]) if segments and "".join(segments) == text else []
+    ink = np.zeros_like(sdf, dtype=np.float32)
+    plans = []
+    for k, group in enumerate(groups):
+        start, end = bounds[k:k+2]
+        start += len(text[start:end]) - len(text[start:end].lstrip())
+        end = start + len(text[start:end].rstrip())
+        stops = [start, *(int(i) for i in ends if start < i < end), end]
+        local_segments = [text[a:b] for a, b in zip(stops, stops[1:])]
+        local_rubies = [r.model_copy(update={"char_start": r.char_start-start, "char_end": r.char_end-start})
+                        for r in rubies if start <= r.char_start < r.char_end <= end]
+        local_lines = [lines[i] for i in group]
+        local_quads = [quads[i] for i in group] if quads and len(quads) == len(lines) else []
+        region = sdf > 0
+        low = group == split.low
+        view = region if split.axis == 1 else region.T
+        view[slice(split.cut, None) if low else slice(None, split.cut)] = False
+        field = fast_edt(np.pad(region, 1))[1:-1, 1:-1]
+        y, x = np.unravel_index(field.argmax(), field.shape)
+        if not field[y, x]:
+            return None
+        plan, alpha = solve_sdf_knuth_plass_layout(
+            text[start:end], local_rubies, field, (x, y), style, source_lines=local_lines,
+            source_quadrilaterals=local_quads, target_segments=local_segments, split_dialogue=False,
+        )
+        if not np.any(alpha) or np.any((alpha > 0) & ~region):
+            return None
+        plans.append(plan)
+        np.maximum(ink, alpha, out=ink)
+    combined = min(plans, key=lambda plan: plan.font_size).model_copy(update={
+        "lines": [line for plan in plans for line in plan.lines],
+        "glyphs": [glyph for plan in plans for glyph in plan.glyphs],
+        "ink_density_rendered": float(ink.mean()),
+        "silhouette_score": min(p.silhouette_score for p in plans),
+    })
+    return combined, ink
+
+
+def _source_block(lines, vertical, em, sdf):
+    """Recover the printed block center and baseline pitch without using the tail."""
+    if not lines or em <= 0:
+        return None
+    cross = 0 if vertical else 1
+    main = np.asarray([b for b in lines if len(b) == 4 and b[3-cross] >= b[cross+2] > 0], float)
+    if not len(main):
+        return None
+    thickness = main[:, cross+2]
+    main = main[thickness >= np.median(thickness) / 2]
+    centers = main[:, :2] + main[:, 2:] / 2
+    x, y = np.median(centers, axis=0)
+    if not (0 <= x < sdf.shape[1] and 0 <= y < sdf.shape[0] and sdf[int(y), int(x)] > 0):
+        return None
+    gaps = np.diff(np.sort(centers[:, cross]))
+    pitches = gaps[(gaps > em/2) & (gaps < 2*em)]
+    pitch = float(np.median(pitches)) / em if pitches.size else None
+    return (float(x), float(y)), pitch, 1 + len(pitches)
+
+
 def solve_sdf_knuth_plass_layout(
     target_text: str,
     ruby_pairs: list[RubyPair],
@@ -1300,6 +1413,8 @@ def solve_sdf_knuth_plass_layout(
     source_lines: list[list[int]] | None = None,
     source_quadrilaterals: list[list[list[float]]] | None = None,
     target_segments: list[str] | None = None,
+    split_dialogue: bool = True,
+    reading_rtl: bool | None = None,
 ) -> tuple[TypesetLayout, np.ndarray]:
     """
     Exact Generalized Knuth-Plass Dynamic Programming Diamond/Ellipsoid Typesetting Solver
@@ -1323,6 +1438,20 @@ def solve_sdf_knuth_plass_layout(
     if not tokens:
         return TypesetLayout(lines=[]), np.zeros((h, w), dtype=np.float32)
 
+    if split_dialogue and enclosed_bubble and source_lines and len(source_lines) > 1:
+        split = dialogue_split(source_lines, vertical, sdf > 0)
+        if split is not None:
+            divided = _split_dialogue_layout(clean_txt, tokens, target_segments, ruby_pairs, sdf, style,
+                                              source_lines, source_quadrilaterals, split, reading_rtl)
+            if divided is not None:
+                return divided
+
+    if style.size_override_px:
+        style = style.model_copy(update={"source_font_size_px": style.size_override_px})
+    # Explicit line breaks and leading require a freely flowing block instead
+    # of the single baseline of a detected sign or effect.
+    if not enclosed_bubble and (style.leading_em or (style.manual_style and "\n" in clean_txt)):
+        source_lines = source_quadrilaterals = None
     if not enclosed_bubble and source_quadrilaterals:
         required = clean_txt + "".join(r.ruby for r in ruby_pairs)
         if vertical:
@@ -1355,7 +1484,7 @@ def solve_sdf_knuth_plass_layout(
                 pole_xy=(cx_pad, cy_pad),
                 style=style,
                 enclosed_bubble=True,
-                source_lines=source_lines,
+                source_lines=None,
                 source_quadrilaterals=None,
                 target_segments=target_segments,
             )
@@ -1401,8 +1530,15 @@ def solve_sdf_knuth_plass_layout(
     max_sdf = float(np.max(sdf))
     s0 = float(getattr(style, "source_font_size_px", 0.0) or 0.0)
     outline_pad = (float(style.outline_width_px) + 0.5) if float(style.outline_width_px) > 0.25 else 0.0
+    source_block = _source_block(source_lines, vertical, s0, sdf) if enclosed_bubble else None
     if enclosed_bubble:
         base_margin = max(0.18 * max_sdf, 0.22 * s0)
+        if source_block:
+            # On a narrow paper strip an em-based margin on both sides can
+            # consume the space for an entire row. Reserve the measured ink
+            # radius, plus the outline, before considering additional padding.
+            spare = max_sdf - s0 * source_block[2] / 2
+            base_margin = min(base_margin, max(style.stroke_width_px / 2, spare))
         margin = min(base_margin + outline_pad, 0.34 * max_sdf)
     else:
         margin = min(max(0.08 * max_sdf, outline_pad), 0.18 * max_sdf)
@@ -1412,6 +1548,8 @@ def solve_sdf_knuth_plass_layout(
         safe_mask = sdf > 0.0
 
     geom_max_fs = max(11.0, min(float(min(h, w)) * 0.65, max(8.0, (max_sdf - margin) * 1.35)))
+    if source_block:
+        geom_max_fs = max(geom_max_fs, min(s0, 2 * (max_sdf - margin)))
     single_column_span = range(0)
     if enclosed_bubble and vertical and s0 > geom_max_fs and not ruby_pairs and "\n" not in clean_txt:
         px, py = pole_xy
@@ -1422,14 +1560,24 @@ def solve_sdf_knuth_plass_layout(
             # length and clearance are checked by the ribbon search below.
             geom_max_fs = width_at_pole
             single_column_span = range(int(left), int(right))
-    if s0 > 4.0:
+    if source_block and source_block[2] == 1 and not ruby_pairs and "\n" not in clean_txt:
+        # A source anchor close to a curved wall can be just outside the
+        # longest safe ribbon. Search the nearby interior before breaking it.
+        along = source_block[0][1 if vertical else 0]
+        cross = source_block[0][0 if vertical else 1]
+        start, end, _ = _ribbon_chord_bounds_at(sdf, margin, along, 0, cross, not vertical, safe_mask)
+        single_column_span = range(int(start), int(end))
+    if s0 > 4.0 or style.size_override_px:
         scale_up = (0.96 if vertical else 0.92) if enclosed_bubble else 0.96
         max_up = 1.02
-        raw_target = min(geom_max_fs, s0 * scale_up)
+        raw_target = min(geom_max_fs, s0 if source_block else s0 * scale_up)
         max_fs = max(9.5, min(geom_max_fs, s0 * max_up))
+        if style.size_override_px:
+            raw_target = max_fs = min(s0, max(float(h), float(w)))
         min_fs = max(8.5, min(raw_target * 0.52, max_fs * 0.55))
-        hi_int = max(8, int(round(max_fs)))
-        lo_int = max(8, min(hi_int, int(np.floor(min_fs))))
+        floor = 1 if style.size_override_px else 8
+        hi_int = max(floor, int(round(max_fs)))
+        lo_int = max(floor, min(hi_int, int(np.floor(min_fs))))
         target_fs = float(np.clip(round(raw_target), lo_int, hi_int))
         fs_candidates = np.arange(hi_int, lo_int - 1, -1, dtype=np.float64)
     else:
@@ -1439,8 +1587,15 @@ def solve_sdf_knuth_plass_layout(
         fs_candidates = np.linspace(max_fs, min_fs, 15)
 
     line_spacing = 1.22 if not ruby_pairs else 1.52
-    char_spacing = 0.04
+    char_spacing = .04 if style.tracking_em is None else style.tracking_em
     pole_x, pole_y = pole_xy
+    if source_block:
+        (pole_x, pole_y), pitch, source_count = source_block
+        if pitch is not None:
+            # Leave a full em for each line and reserve the ruby band.
+            line_spacing = max(1.0 + char_spacing + (0.48 if ruby_pairs else 0.0), pitch)
+    if style.leading_em:
+        line_spacing = max(style.leading_em, 1.48 if ruby_pairs else .85)
     n_tok = len(tokens)
 
     best_plan = None  # (total_score, font_size, line_token_slices, line_coords, chords)
@@ -1462,8 +1617,13 @@ def solve_sdf_knuth_plass_layout(
             lb_obj = 3.5 * ((err_lb / max(target_fs, 1.0)) ** 2) - 0.12 * (fs_f / max(target_fs, 1.0))
             if lb_obj >= best_plan[0]:
                 break
-        font = load_font(style.font_category, fs_f, needs_cjk=has_cjk, weight=eff_weight, required_text=required_text)
+        font = load_font(style.font_key, fs_f, needs_cjk=has_cjk, weight=eff_weight, required_text=required_text)
         pref_seg, pref_gap = _precompute_token_prefix(tokens, font, fs_f, char_spacing, vertical=vertical)
+        # Full-width punctuation has trailing white space. At the final edge
+        # of a narrow caption, only its printed extent needs to fit the chord.
+        if source_block and not vertical and not ruby_pairs and tokens[-1].text in "，。！？；：":
+            right = _font_tight_bbox(font, tokens[-1].text)[2]
+            pref_seg[-1] -= max(0, pref_seg[-1] - pref_seg[-2] - right)
         step_cross = fs_f * line_spacing
 
         cross_span_start, cross_span_end, cross_cap = _ribbon_chord_bounds_at(
@@ -1495,11 +1655,18 @@ def solve_sdf_knuth_plass_layout(
             else:
                 block_center = 0.5 * (cross_span_start + ruby_headroom + cross_span_end)
 
+            # When a caption shrinks, retain the observed baseline pitch if
+            # both outer rows still have clearance at the original center.
+            step = step_cross
+            if source_block and K == source_count and K > 1 and pitch and not ruby_pairs and not style.leading_em:
+                native_span = (K - 1) * pitch * s0 / 2
+                if half_span <= native_span <= min(center_c - c_min_allowed, c_max_allowed - center_c):
+                    step, block_center = pitch * s0, center_c
             line_coords: list[float] = []
             chords: list[tuple[float, float, float]] = []
             feasible_chords = True
             for k in range(K):
-                offset = (k - 0.5 * (K - 1)) * step_cross
+                offset = (k - 0.5 * (K - 1)) * step
                 c_pos = (block_center - offset) if vertical else (block_center + offset)
                 s_c, e_c, len_c = _ribbon_chord_bounds_at(
                     sdf,
@@ -1512,16 +1679,23 @@ def solve_sdf_knuth_plass_layout(
                 )
                 if K == 1 and single_column_span:
                     required = pref_seg[-1] + pref_gap[-2]
-                    if len_c < required:
-                        # The distance maximum can sit off the long axis of an
-                        # irregular capsule. Try the closest intact ribbon.
-                        for candidate_x in sorted(single_column_span, key=lambda x: abs(x - c_pos)):
-                            start, end, length = _ribbon_chord_bounds_at(
-                                sdf, margin, candidate_x, 0.46 * fs_f, pole_y, True, safe_mask,
+                    if len_c < required <= (h if vertical else w):
+                        # Sliding minimum over the glyph-height band finds every
+                        # admissible cross coordinate in one raster pass.
+                        radius = int(np.ceil(0.46 * fs_f))
+                        band = 2 * radius + 1
+                        span = int(np.ceil(required))
+                        kernel = (band, span) if not vertical else (span, band)
+                        fits = cv2.erode(safe_mask.astype(np.uint8), np.ones(kernel, np.uint8),
+                                         borderType=cv2.BORDER_CONSTANT, borderValue=0)
+                        candidates = np.flatnonzero(fits.any(axis=0 if vertical else 1))
+                        candidates = candidates[(candidates >= single_column_span.start) &
+                                                (candidates < single_column_span.stop)]
+                        if candidates.size:
+                            c_pos = float(candidates[np.argmin(np.abs(candidates - c_pos))])
+                            s_c, e_c, len_c = _ribbon_chord_bounds_at(
+                                sdf, margin, c_pos, 0.46 * fs_f, pole_y if vertical else pole_x, vertical, safe_mask,
                             )
-                            if length >= required:
-                                c_pos, s_c, e_c, len_c = candidate_x, start, end, length
-                                break
                 if len_c < fs_f * 0.90:
                     feasible_chords = False
                     break
@@ -1601,9 +1775,15 @@ def solve_sdf_knuth_plass_layout(
                     scale_pen = w_scale * ((err_fs / max(target_fs, 1.0)) ** 2)
                     size_bonus = 0.12 * (min(fs_f, target_fs) / max(target_fs, 1.0))
                     total_obj = mean_badness + scale_pen - size_bonus
+                    if source_block:
+                        # Match the printed line count when it fits. A longer
+                        # translation may still add lines to maintain type size.
+                        total_obj += np.log(K / source_count) ** 2
                 else:
                     size_reward = 1.6 * (fs_f / max(max_fs, 1.0))
                     total_obj = mean_badness - size_reward
+                if style.size_override_px and best_plan is not None and fs_f < best_plan[1]:
+                    break
                 if best_plan is None or total_obj < best_plan[0]:
                     splits: list[list[_Token]] = []
                     curr = n_tok
@@ -1614,6 +1794,8 @@ def solve_sdf_knuth_plass_layout(
                     splits.reverse()
                     best_plan = (total_obj, fs_f, splits, line_coords, chords)
 
+        if style.size_override_px and best_plan is not None:
+            break
         if s0 <= 4.0 and best_plan is not None and best_plan[1] >= fs_f and best_plan[0] < -0.6:
             break
 
@@ -1639,9 +1821,17 @@ def solve_sdf_knuth_plass_layout(
             i1 = ((k_i + 1) * len(fallback_units)) // k_fb
             if i1 > i0:
                 splits_fb.append([token for unit in fallback_units[i0:i1] for token in unit])
+        if "\n" in clean_txt:
+            # Keep author-specified breaks even below the normal size search range.
+            splits_fb = [[]]
+            for token in tokens:
+                if token.text == "\n":
+                    splits_fb.append([])
+                else:
+                    splits_fb[-1].append(token)
         k_fb = len(splits_fb)
         center_c = 0.5 * (cross_s + cross_e)
-        step_fb = min(min_fs * 1.12, cross_c / max(float(k_fb), 1.0))
+        step_fb = min(min_fs * (style.leading_em or 1.12), cross_c / max(float(k_fb), 1.0))
         coords_fb: list[float] = []
         chords_fb: list[tuple[float, float, float]] = []
         min_chord_fb = float(h if vertical else w)
@@ -1664,8 +1854,9 @@ def solve_sdf_knuth_plass_layout(
         # Fit the actual glyph advances, including Latin kerning, spaces and
         # ruby. A fixed minimum font size could silently clip an unbreakable
         # proper name or model-supplied linguistic unit.
-        for fs_fb in range(max(1, int(np.floor(min_fs))), 0, -1):
-            font_fb = load_font(style.font_category, fs_fb, needs_cjk=has_cjk, weight=eff_weight, required_text=required_text)
+        max_fb = min(min_fs, step_fb, style.size_override_px or min_fs)
+        for fs_fb in range(max(1, int(np.floor(max_fb))), 0, -1):
+            font_fb = load_font(style.font_key, fs_fb, needs_cjk=has_cjk, weight=eff_weight, required_text=required_text)
             if all(_measure_token_run(line, font_fb, fs_fb, char_spacing, vertical)
                    <= chord[2] for line, chord in zip(splits_fb, chords_fb)):
                 break
@@ -1674,17 +1865,19 @@ def solve_sdf_knuth_plass_layout(
         best_plan = (0.0, fs_fb, splits_fb, coords_fb, chords_fb)
 
     _, opt_fs, opt_splits, opt_coords, opt_chords = best_plan
+    if source_block and len(opt_coords) > 1:
+        line_spacing = float(np.median(np.abs(np.diff(opt_coords)))) / opt_fs
     render_weight = _resolve_style_weight(style, opt_fs, needs_cjk=has_cjk, required_text=required_text)
-    main_font = load_font(style.font_category, opt_fs, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
+    main_font = load_font(style.font_key, opt_fs, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
     ruby_fs = max(7.0, opt_fs * 0.46)
-    ruby_font = load_font(style.font_category, ruby_fs, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
+    ruby_font = load_font(style.font_key, ruby_fs, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
 
     # Render sharp 2x supersampled anti-aliased grayscale alpha canvas for sub-pixel typography fidelity!
     ss = 2
     canvas_img = Image.new("L", (w * ss, h * ss), 0)
     draw = ImageDraw.Draw(canvas_img)
-    main_font_ss = load_font(style.font_category, opt_fs * ss, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
-    ruby_font_ss = load_font(style.font_category, ruby_fs * ss, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
+    main_font_ss = load_font(style.font_key, opt_fs * ss, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
+    ruby_font_ss = load_font(style.font_key, ruby_fs * ss, needs_cjk=has_cjk, weight=render_weight, required_text=required_text)
 
     glyph_boxes: list[GlyphBox] = []
     rendered_lines: list[str] = []
@@ -1696,6 +1889,15 @@ def solve_sdf_knuth_plass_layout(
         s_c, e_c, _ = opt_chords[k]
         adv = _measure_token_run(line_toks, main_font, opt_fs, char_spacing, vertical=vertical)
         cursor = s_c + style.outline_width_px if not enclosed_bubble else 0.5 * (s_c + e_c) - 0.5 * adv
+        if source_block and e_c - s_c >= adv:
+            anchor = pole_y if vertical else pole_x
+            cursor = float(np.clip(anchor - adv/2, s_c, e_c - adv))
+        elif source_block and not vertical and line_toks[-1].text in "，。！？；：":
+            cursor = s_c
+        if style.text_align != "auto" and e_c - s_c >= adv:
+            align = {"start": 0., "center": .5, "end": 1.}[style.text_align]
+            inset = 0. if enclosed_bubble else min(style.outline_width_px, (e_c - s_c - adv) / 2)
+            cursor = s_c + inset + align * (e_c - s_c - adv - 2 * inset)
         if not vertical:
             # Keep punctuation and CJK on one font baseline. Per-character
             # top anchoring moved commas, periods and ellipses to cap height.
@@ -1714,7 +1916,7 @@ def solve_sdf_knuth_plass_layout(
                     else:
                         tcy_scale = 1.0 if len(tcy_txt) == 1 else (0.78 if len(tcy_txt) == 2 else 0.60)
                     tcy_font_ss = load_font(
-                        style.font_category,
+                        style.font_key,
                         opt_fs * tcy_scale * ss,
                         needs_cjk=has_cjk,
                         weight=render_weight,
@@ -1725,7 +1927,7 @@ def solve_sdf_knuth_plass_layout(
                     if gw > opt_fs * 0.98:
                         tcy_scale *= (opt_fs * 0.96) / gw
                         tcy_font_ss = load_font(
-                            style.font_category,
+                            style.font_key,
                             opt_fs * tcy_scale * ss,
                             needs_cjk=has_cjk,
                             weight=render_weight,

@@ -38,6 +38,7 @@ import (
 )
 
 type Server struct {
+	books      bookCache
 	settingsMu sync.Mutex
 	mu         sync.RWMutex
 	cfg        config.Config
@@ -99,6 +100,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/works", s.handleListWorks)
 	mux.HandleFunc("GET /api/v1/pages", s.handleListPages)
 	mux.HandleFunc("GET /api/v1/pages/{id}/dom", s.handleGetPageDOM)
+	mux.HandleFunc("GET /api/v1/pages/{id}/thumbnail", s.handleGetPageRaw)
 	mux.HandleFunc("GET /api/v1/pages/{id}/raw", s.handleGetPageRaw)
 	mux.HandleFunc("GET /api/v1/pages/{id}/clean", s.handleGetPageClean)
 	mux.HandleFunc("GET /api/v1/pages/{id}/composite", s.handleGetPageComposite)
@@ -118,6 +120,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("POST /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
 	mux.HandleFunc("PATCH /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
+	mux.HandleFunc("POST /api/v1/settings/models", s.requireAuth(s.handleListModels))
 	mux.HandleFunc("POST /api/v1/settings/test-llm", s.requireAuth(s.handleTestLLM))
 	mux.HandleFunc("POST /api/v1/translate", s.requireAuth(s.handleTranslateUpload))
 	mux.HandleFunc("POST /api/v1/jobs/translate", s.requireAuth(s.handleStartTranslateJob))
@@ -125,6 +128,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
 	mux.HandleFunc("POST /api/v1/pages/{id}/translate", s.requireAuth(s.handleRetranslatePage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/translate-box", s.requireAuth(s.handleTranslateSingleBox))
+	mux.HandleFunc("POST /api/v1/pages/{id}/preview", s.requireAuth(s.handlePreviewPage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/rerender", s.requireAuth(s.handleRerenderPage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/review", s.requireAuth(s.handleReviewPage))
 	mux.HandleFunc("DELETE /api/v1/pages/{id}", s.requireAuth(s.handleDeletePage))
@@ -136,6 +140,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/works/{id}/characters/{charId}", s.requireAuth(s.handleDeleteCharacter))
 	mux.HandleFunc("POST /api/v1/works/{id}/relations", s.requireAuth(s.handleUpsertRelation))
 	mux.HandleFunc("DELETE /api/v1/works/{id}/relations", s.requireAuth(s.handleDeleteRelation))
+	mux.HandleFunc("GET /api/v1/fonts", s.requireAuth(s.handleFonts))
+	mux.HandleFunc("POST /api/v1/fonts", s.requireAuth(s.handleFonts))
+	mux.HandleFunc("POST /api/v1/sources/plugins", s.requireAuth(s.handleInstallPlugin))
+	mux.HandleFunc("POST /api/v1/reader/books", s.requireAuth(s.handleOpenBook))
+	mux.HandleFunc("GET /api/v1/reader/books/{book}/{index}", s.requireAuth(s.handleBookPage))
+	mux.HandleFunc("DELETE /api/v1/reader/books/{book}", s.requireAuth(s.handleBookPage))
+	mux.HandleFunc("POST /api/v1/sources/read", s.requireAuth(s.handleSourcePreview))
 	mux.HandleFunc("POST /api/v1/sources", s.requireAuth(s.handleCreateSource))
 	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.requireAuth(s.handleDeleteSource))
 	mux.HandleFunc("POST /api/v1/sources/probe", s.requireAuth(s.handleProbeSource))
@@ -154,16 +165,18 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cfg := s.currentConfig()
 	compCfg := s.compiler.Config()
-	probe, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	defer cancel()
-	engHealth, err := s.client.Health(probe)
-	engOK := err == nil
+	setupStatus := s.setupStatus(cfg)
+	var engHealth engine.HealthStatus
+	if !setupStatus.Installing || setupStatus.Stage != "starting_engine" {
+		probe, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		engHealth, _ = s.client.Health(probe)
+	}
 	llmReady := s.compiler.HasBackend()
 	llmModel := ""
 	if llmReady {
 		llmModel = compCfg.LLMModel
 	}
-	setupStatus := s.setupStatus(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":               "ok",
 		"version":              version.Version,
@@ -171,7 +184,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"releases_url":         version.ReleasesURL,
 		"setup_required":       !setupStatus.Ready,
 		"proxy_url":            apperr.SafeMessage(cfg.ProxyURL),
-		"engine_connected":     engOK,
+		"engine_connected":     engHealth.Status == "ok",
 		"engine":               engHealth,
 		"device":               cfg.Device,
 		"max_concurrency":      cfg.MaxConcurrency,
@@ -179,6 +192,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"llm_configured":       llmReady,
 		"llm_model":            llmModel,
 		"llm_vision":           compCfg.LLMVision,
+		"llm_timeout_seconds":  int(compCfg.LLMRequestTimeout.Seconds()),
 		"llm_reasoning_effort": config.FormatReasoningEffortSetting(compCfg.LLMReasoningEffort),
 		"default_target_lang":  cfg.TargetLang,
 	})
@@ -255,6 +269,13 @@ func (s *Server) writePageImage(w http.ResponseWriter, r *http.Request, id int64
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "page not found")
 		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/thumbnail") {
+		pixels, err = source.ReaderPNG(pixels, 384)
+		if err != nil {
+			writeFailure(w, 422, err)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -655,11 +676,11 @@ func (s *Server) handleStartTranslateJob(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+	stream := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
@@ -671,37 +692,41 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
 
+	var lastVersion uint64
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case payload, open := <-ch:
+		case _, open := <-ch:
 			if !open {
 				return
 			}
-			_, _ = fmt.Fprintf(w, "event: jobs\ndata: %s\n\n", payload)
-			flusher.Flush()
+			feed := s.jobs.snapshot()
+			if feed.Version == lastVersion {
+				continue
+			}
+			payload, err := json.Marshal(feed)
+			if err != nil {
+				log.Printf("encode job feed: %v", err)
+				return
+			}
+			if _, err = fmt.Fprintf(w, "event: jobs\ndata: %s\n\n", payload); err != nil {
+				return
+			}
+			lastVersion = feed.Version
 		case <-keepalive.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+		}
+		if err := stream.Flush(); err != nil {
+			return
 		}
 	}
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, _ *http.Request) {
-	jobs := s.jobs.List()
-	var active *JobSnapshot
-	for i := range jobs {
-		if jobs[i].Status == "running" {
-			jCopy := jobs[i]
-			active = &jCopy
-			break
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"jobs":   jobs,
-		"active": active,
-	})
+	writeJSON(w, http.StatusOK, s.jobs.snapshot())
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -755,7 +780,7 @@ type settingsUpdateRequest struct {
 	ClearAPIKey    bool   `json:"clear_api_key"`
 }
 
-func readCandidateSettings(curCfg config.Config, body io.Reader) (config.Config, error) {
+func readCandidate(curCfg config.Config, body io.Reader, discovery bool) (config.Config, error) {
 	const maxSize = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(body, maxSize+1))
 	if err != nil {
@@ -809,7 +834,17 @@ func readCandidateSettings(curCfg config.Config, body io.Reader) (config.Config,
 		}
 	}
 	next := curCfg
-	if err := config.ApplyRuntimeSettings(&next, req.RuntimeSettings); err != nil {
+	if discovery {
+		next.LLMBaseURL, err = config.NormalizeLLMBaseURL(req.LLMBaseURL)
+		if err != nil {
+			return curCfg, err
+		}
+		next.ProxyURL, err = config.ValidateProxyURL(req.ProxyURL)
+		if err != nil {
+			return curCfg, err
+		}
+		next.LLMAPIKey = strings.TrimSpace(req.LLMAPIKey)
+	} else if err := config.ApplyRuntimeSettings(&next, req.RuntimeSettings); err != nil {
 		return curCfg, err
 	}
 	currentEndpoint, _ := config.NormalizeLLMBaseURL(curCfg.LLMBaseURL)
@@ -846,7 +881,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	curCfg := s.currentConfig()
-	nextCfg, err := readCandidateSettings(curCfg, r.Body)
+	nextCfg, err := readCandidate(curCfg, r.Body, false)
 	if err != nil {
 		writeFailure(w, http.StatusBadRequest, apperr.Wrap(http.StatusBadRequest, "invalid_settings", err.Error(), err))
 		return
@@ -893,7 +928,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
-	candCfg, err := readCandidateSettings(s.currentConfig(), r.Body)
+	candCfg, err := readCandidate(s.currentConfig(), r.Body, false)
 	if err != nil {
 		writeFailure(w, http.StatusBadRequest, apperr.Wrap(http.StatusBadRequest, "invalid_settings", err.Error(), err))
 		return
@@ -964,24 +999,64 @@ func extractUploadedPages(ctx context.Context, headers []*multipart.FileHeader) 
 	return out, nil
 }
 
-func (s *Server) handleRerenderPage(w http.ResponseWriter, r *http.Request) {
+type pageEditRequest struct {
+	DOM          dom.PageDOM `json:"dom"`
+	TargetLang   string      `json:"target_lang"`
+	MarkReviewed bool        `json:"mark_reviewed"`
+	BaseRevision string      `json:"base_revision"`
+}
+
+func readPageEdit(w http.ResponseWriter, r *http.Request) (int64, pageEditRequest, bool) {
+	var req pageEditRequest
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, http.StatusBadRequest, "invalid page id")
-		return
-	}
-	var req struct {
-		DOM          dom.PageDOM `json:"dom"`
-		TargetLang   string      `json:"target_lang"`
-		MarkReviewed bool        `json:"mark_reviewed"`
-		BaseRevision string      `json:"base_revision"`
+		return 0, req, false
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
-		return
+		return 0, req, false
 	}
 	if req.BaseRevision == "" {
 		writeFailure(w, http.StatusPreconditionRequired, apperr.New(http.StatusPreconditionRequired, "page_revision_required", "fetch the page DOM and include its revision as base_revision"))
+		return 0, req, false
+	}
+	return id, req, true
+}
+
+// The preview route accepts the same edits as /rerender. It can never persist
+// data, even if the caller supplies mark_reviewed or a stale page revision.
+func (s *Server) handlePreviewPage(w http.ResponseWriter, r *http.Request) {
+	id, req, ok := readPageEdit(w, r)
+	if !ok {
+		return
+	}
+	if req.MarkReviewed {
+		writeErr(w, http.StatusBadRequest, "preview cannot mark a page reviewed")
+		return
+	}
+	result, err := s.orch.PreviewStoredPage(r.Context(), id, req.DOM, req.TargetLang, req.BaseRevision)
+	if err != nil {
+		writeFailure(w, http.StatusInternalServerError, err)
+		return
+	}
+	sizes := make([]float64, len(result.DOM.Nodes))
+	for i, n := range result.DOM.Nodes {
+		if !n.KeepOriginal && (n.Patches.RenderApplied == nil || *n.Patches.RenderApplied) {
+			sizes[i] = n.Layout.FontSize
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "image/png")
+	if encoded, err := json.Marshal(sizes); err == nil && len(encoded) <= 4096 {
+		w.Header().Set("X-Prism-Font-Sizes", string(encoded))
+	}
+	_, _ = w.Write(result.CompositePNG)
+}
+
+func (s *Server) handleRerenderPage(w http.ResponseWriter, r *http.Request) {
+	id, req, ok := readPageEdit(w, r)
+	if !ok {
 		return
 	}
 	updated, err := s.orch.RerenderStoredPage(r.Context(), id, req.DOM, req.TargetLang, req.MarkReviewed, req.BaseRevision)
@@ -1031,23 +1106,12 @@ func (s *Server) handleGetPersonas(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid work id")
 		return
 	}
-	chars, _ := s.store.ListCharacters(r.Context(), workID)
-	rels, _ := s.store.ListRelations(r.Context(), workID)
-	gloss, _ := s.store.ListGlossary(r.Context(), workID)
-	if chars == nil {
-		chars = []store.Character{}
+	p, err := s.store.Personas(r.Context(), workID)
+	if err != nil {
+		writeFailure(w, http.StatusInternalServerError, err)
+		return
 	}
-	if rels == nil {
-		rels = []store.CharacterRelation{}
-	}
-	if gloss == nil {
-		gloss = []store.GlossaryTerm{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"characters": chars,
-		"relations":  rels,
-		"glossary":   gloss,
-	})
+	writeJSON(w, http.StatusOK, p)
 }
 
 func (s *Server) handleUpsertGlossary(w http.ResponseWriter, r *http.Request) {
@@ -1108,6 +1172,10 @@ func (s *Server) handleUpsertCharacter(w http.ResponseWriter, r *http.Request) {
 	}
 	ch.WorkID = workID
 	id, err := s.store.UpsertCharacter(r.Context(), ch)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "character not found in work")
+		return
+	}
 	if err != nil {
 		writeFailure(w, http.StatusInternalServerError, err)
 		return
@@ -1150,6 +1218,10 @@ func (s *Server) handleUpsertRelation(w http.ResponseWriter, r *http.Request) {
 	}
 	rel.WorkID = workID
 	if err := s.store.UpsertRelation(r.Context(), rel); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "relation character not found in work")
+			return
+		}
 		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}

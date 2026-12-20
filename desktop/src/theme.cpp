@@ -1,4 +1,5 @@
 #include "theme.h"
+#include "app_icon_data.h"
 
 #include "sakuga_stage_dxil.h"
 #include "sakuga_fx_dxil.h"
@@ -317,6 +318,11 @@ StudioFonts init_studio_fonts(etch::Context* ctx) noexcept {
     return fonts;
 }
 
+void StudioIcons::draw_logo(float size) const noexcept {
+    if (prism_logo == etch::kInvalidSprite) return;
+    etch::image({.sprite_id = prism_logo, .width = etch::Sizing::fixed(size), .height = etch::Sizing::fixed(size)});
+}
+
 StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
     StudioIcons ic;
     if (!ctx) return ic;
@@ -327,25 +333,12 @@ StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
     stroke.cap = etch::StrokeCap::Round;
     stroke.join = etch::StrokeJoin::Round;
 
-    {
-        const etch::SvgIconLayer layers[2] = {
-            {
-                .path_d = etch::str_lit("M 12 3 L 21 19 L 3 19 Z M 12 3 L 12 19"),
-                .stroked = true,
-                .stroke = stroke,
-                .color_slot = 0,
-                .opacity = 1.0f,
-            },
-            {
-                .path_d = etch::str_lit("M 2 11 L 8 11 M 16.5 11 L 22 9 M 17.5 13.5 L 22 14"),
-                .stroked = true,
-                .stroke = {.view_box = {0, 0, 24, 24}, .stroke_width = 1.7f, .cap = etch::StrokeCap::Round, .join = etch::StrokeJoin::Round},
-                .color_slot = 1,
-                .opacity = 0.95f,
-            },
-        };
-        ic.prism_logo = etch::register_svg_layered_icon(ctx, layers);
-    }
+    ic.prism_logo = etch::create_sprite_rgba(ctx, {
+        .rgba_pixels = kAppIconRgba,
+        .width = kAppIconWidth,
+        .height = kAppIconHeight,
+        .debug_name = "prismt_logo",
+    });
 
     ic.manga_page = etch::register_svg_stroke_icon(
         ctx,
