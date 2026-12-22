@@ -871,6 +871,13 @@ void test_theme_gpu_shaders_and_inbox() {
     CHECK(shadows.count == 2);
     CHECK(shadows.layers[0].blur_px == 0.0f && shadows.layers[0].offset.x == 4.0f);
 
+    etch::BoxDesc elev_box = {};
+    apply_studio_elevation(elev_box, light, 1.0f);
+    CHECK(elev_box.shadow_count == 2u);
+    CHECK(elev_box.shadows[0].blur_px > 0.0f && elev_box.shadows[1].blur_px > elev_box.shadows[0].blur_px);
+    apply_studio_elevation(elev_box, light, 0.0f);
+    CHECK(elev_box.shadow_count == 0u);
+
     etch::Context* ctx = etch::create_context({.headless = true, .respect_reduced_motion = false});
     CHECK(ctx != nullptr);
     if (!ctx) return;

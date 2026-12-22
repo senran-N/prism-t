@@ -80,22 +80,22 @@ MangaPalette sakuga_paper_palette() noexcept {
         .canvas = Color::rgb_hex(0xF8F7FC),
         .surface = Color::rgb_hex(0xFFFFFF),
         .elevated = Color::rgb_hex(0xFFFFFF),
-        .chrome = Color::rgb_hex(0xF2F0FA),
+        .chrome = Color::rgb_hex(0xF3F2F9),
         .ink = Color::rgb_hex(0x1D1A4A),
-        .ink_secondary = Color::rgb_hex(0x433E7A),
-        .ink_muted = Color::rgb_hex(0x6D689E),
-        .border = Color::rgb_hex(0xDCDAF0),
-        .border_strong = Color::rgb_hex(0xC0BAE8),
-        .offset_shadow = Color::rgb_hex(0xC9C3F0),
+        .ink_secondary = Color::rgb_hex(0x47456E),
+        .ink_muted = Color::rgb_hex(0x727096),
+        .border = Color::rgb_hex(0xE4E2F0),
+        .border_strong = Color::rgb_hex(0xCAC6E2),
+        .offset_shadow = Color::rgb_hex(0xD3CEF0),
         .impact = Color::rgb_hex(0xFF5FA8),
         .primary = Color::rgb_hex(0x5B50F0),
-        .primary_hover = Color::rgb_hex(0x4A3EE2),
-        .cyan = Color::rgb_hex(0x00B4D8),
-        .amber = Color::rgb_hex(0xF59E0B),
-        .emerald = Color::rgb_hex(0x10B981),
+        .primary_hover = Color::rgb_hex(0x4B40E0),
+        .cyan = Color::rgb_hex(0x00A8CC),
+        .amber = Color::rgb_hex(0xD97706),
+        .emerald = Color::rgb_hex(0x059669),
         .danger = Color::rgb_hex(0xE11D48),
-        .selection = Color::rgba8(91, 80, 240, 44),
-        .subtle_tint = Color::rgb_hex(0xECE9FA),
+        .selection = Color::rgba8(91, 80, 240, 38),
+        .subtle_tint = Color::rgb_hex(0xEEECF9),
     };
 }
 
@@ -104,24 +104,24 @@ MangaPalette midnight_ink_palette() noexcept {
     return MangaPalette{
         .dark = true,
         .canvas = Color::rgb_hex(0x100E24),
-        .surface = Color::rgb_hex(0x171432),
-        .elevated = Color::rgb_hex(0x211D45),
-        .chrome = Color::rgb_hex(0x1E1A40),
-        .ink = Color::rgb_hex(0xF3F1FF),
-        .ink_secondary = Color::rgb_hex(0xC9C4EE),
-        .ink_muted = Color::rgb_hex(0x8E89B8),
-        .border = Color::rgb_hex(0x2E295E),
-        .border_strong = Color::rgb_hex(0x47408C),
-        .offset_shadow = Color::rgb_hex(0x070514),
+        .surface = Color::rgb_hex(0x17152B),
+        .elevated = Color::rgb_hex(0x201E38),
+        .chrome = Color::rgb_hex(0x141226),
+        .ink = Color::rgb_hex(0xF4F3FF),
+        .ink_secondary = Color::rgb_hex(0xC4C1DF),
+        .ink_muted = Color::rgb_hex(0x8A86AE),
+        .border = Color::rgb_hex(0x2B2848),
+        .border_strong = Color::rgb_hex(0x3F3B68),
+        .offset_shadow = Color::rgb_hex(0x060512),
         .impact = Color::rgb_hex(0xFF6BB0),
         .primary = Color::rgb_hex(0x8B80FF),
-        .primary_hover = Color::rgb_hex(0xA096FF),
+        .primary_hover = Color::rgb_hex(0x9E94FF),
         .cyan = Color::rgb_hex(0x22D3EE),
         .amber = Color::rgb_hex(0xFBBF24),
         .emerald = Color::rgb_hex(0x34D399),
         .danger = Color::rgb_hex(0xFB7185),
-        .selection = Color::rgba8(139, 128, 255, 68),
-        .subtle_tint = Color::rgb_hex(0x26224F),
+        .selection = Color::rgba8(139, 128, 255, 64),
+        .subtle_tint = Color::rgb_hex(0x232040),
     };
 }
 
@@ -264,6 +264,29 @@ void apply_comic_card_shadows(etch::BoxDesc& box, const MangaPalette& p, float l
     for (uint8_t i = 0; i < cs.count; ++i) {
         box.shadows[i] = cs.layers[i];
     }
+}
+
+void apply_studio_elevation(etch::BoxDesc& box, const MangaPalette& p, float level) noexcept {
+    const float k = (level < 0.0f) ? 0.0f : level;
+    if (k <= 0.01f) {
+        box.shadow_count = 0u;
+        return;
+    }
+    box.shadow_count = 2u;
+    box.shadows[0] = etch::ShadowLayer{
+        .offset = {0.0f, 1.5f * k},
+        .blur_px = 4.0f * k,
+        .spread_px = 0.0f,
+        .color = p.dark ? etch::Color::rgba8(4, 3, 14, 105) : etch::Color::rgba8(29, 26, 74, 16),
+        .inset = false,
+    };
+    box.shadows[1] = etch::ShadowLayer{
+        .offset = {0.0f, 8.0f * k},
+        .blur_px = 24.0f * k,
+        .spread_px = -3.0f,
+        .color = p.dark ? etch::Color::rgba8(4, 3, 14, 155) : etch::Color::rgba8(29, 26, 74, 28),
+        .inset = false,
+    };
 }
 
 StudioFonts init_studio_fonts(etch::Context* ctx) noexcept {
@@ -425,6 +448,10 @@ StudioIcons init_studio_icons(etch::Context* ctx) noexcept {
     ic.arrow_up = etch::builtin_icon(ctx, etch::str_lit("arrow-up"));
     ic.arrow_down = etch::builtin_icon(ctx, etch::str_lit("arrow-down"));
     ic.external_link = etch::builtin_icon(ctx, etch::str_lit("external-link"));
+    ic.copy = etch::register_svg_stroke_icon(
+        ctx,
+        etch::str_lit("M 9 9 L 19 9 A 2 2 0 0 1 21 11 L 21 19 A 2 2 0 0 1 19 21 L 11 21 A 2 2 0 0 1 9 19 Z M 5 15 L 4 15 A 2 2 0 0 1 3 13 L 3 5 A 2 2 0 0 1 5 3 L 13 3 A 2 2 0 0 1 15 5 L 15 6"),
+        stroke);
 
     return ic;
 }

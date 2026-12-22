@@ -39,13 +39,13 @@ void begin_card(uint32_t id, float height, const MangaPalette& p) {
     card.align_y = etch::AlignY::Center;
     card.background = hover ? p.subtle_tint : p.surface;
     card.border_color = etch::focused(id) ? p.impact : hover ? p.primary : p.border;
-    card.border_width = hover || etch::focused(id) ? 1.6f : 1;
+    card.border_width = hover || etch::focused(id) ? 1.25f : 1.0f;
     card.radius = etch::Corners::all(12);
     card.focusable = true;
     card.shrink_width = true;
     card.continuous_corners = true;
     if (hover)
-        apply_comic_card_shadows(card, p, .7f);
+        apply_studio_elevation(card, p, .75f);
     etch::begin_box(card);
 }
 } // namespace

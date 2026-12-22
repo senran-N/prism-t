@@ -133,12 +133,32 @@ inline etch::TextInputDesc styled_input_desc(uint32_t id, char* buf, uint32_t ca
     d.background = p.surface;
     d.border_color = p.border_strong;
     d.hover_border_color = p.primary;
-    d.focus_border_color = p.impact;
+    d.focus_border_color = p.primary;
     d.border_width = 1.0f;
     d.focus_border_width = 1.75f;
-    d.radius = etch::Corners::all(7.0f);
+    d.radius = etch::Corners::all(8.0f);
     d.focus_glow_blur = 6.0f;
     return d;
+}
+
+inline void keycap_badge(etch::Str keys, const MangaPalette& p, const StudioFonts& fonts) noexcept {
+    etch::begin_box({
+        .padding = etch::Padding::xy(6.0f, 2.0f),
+        .align_x = etch::AlignX::Center,
+        .align_y = etch::AlignY::Center,
+        .background = p.dark ? p.elevated : p.chrome,
+        .border_color = p.border_strong,
+        .border_width = 1.0f,
+        .radius = etch::Corners::all(5.0f),
+    });
+    etch::text(keys, {
+        .color = p.ink_secondary,
+        .font_size_px = 10.0f,
+        .font_id = fonts.mono,
+        .wrap = false,
+        .opentype_flags = etch::OpenTypeFlag_TabularNums,
+    });
+    etch::end_box();
 }
 
 } // namespace prismt::panel_controls
