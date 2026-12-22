@@ -16,6 +16,15 @@ namespace prismt {
 
 enum class PageImageLayer { Raw, Composite, Clean };
 
+struct TranslationCacheStats {
+    int entries = 0;
+    int capacity = 0;
+    int64_t hits = 0;
+    int64_t misses = 0;
+    int64_t deduped = 0;
+    int64_t evictions = 0;
+};
+
 struct HealthInfo {
     bool engine_connected = false;
     std::string version;
@@ -28,6 +37,8 @@ struct HealthInfo {
     int llm_timeout_seconds = 300;
     std::string llm_reasoning_effort = "omit";
     std::string default_target_lang = "zh-CN";
+    std::string translation_style = "natural";
+    TranslationCacheStats translation_cache;
     std::string gpu_name;
     int vram_total_mb = 0;
     bool cuda_available = false;
@@ -221,6 +232,7 @@ struct PageDomModel {
     int width = 0;
     int height = 0;
     std::string format_profile;
+    std::string source_lang;
     std::string target_lang;
     bool is_color = false;
     bool is_spread = false;
@@ -402,6 +414,9 @@ struct RuntimeSettings {
     bool llm_vision_audit = false;
     bool preserve_art_text = false;
     int llm_batch_size = 32;
+    std::string translation_style = "natural";
+    std::string translation_context;
+    int translation_cache_size = 512;
 };
 
 struct ModelPreset {
@@ -439,6 +454,30 @@ struct TranslateBoxResult {
     std::string source_text;
     std::string target_text;
     std::vector<std::string> target_segments;
+    std::string detected_source_lang;
+};
+
+struct TranslationAlternative {
+    std::string text;
+    std::string tone;
+    std::string rationale;
+};
+
+struct NodeRefineResult {
+    std::string node_id;
+    std::string source_text;
+    std::string previous_target_text;
+    std::string target_text;
+    std::vector<std::string> target_segments;
+    std::string detected_source_lang;
+    std::string style;
+};
+
+struct NodeAlternativesResult {
+    std::string detected_source_lang;
+    std::string target_lang;
+    std::vector<TranslationAlternative> alternatives;
+    bool cached = false;
 };
 
 struct SetupModelStatus {
@@ -522,6 +561,8 @@ RuntimeSettings parse_runtime_settings(const JsonValue& j);
 SettingsBundle parse_settings_bundle(const JsonValue& j);
 TestLlmOutcome parse_test_llm_outcome(const JsonValue& j);
 TranslateBoxResult parse_translate_box_result(const JsonValue& j);
+NodeRefineResult parse_node_refine_result(const JsonValue& j);
+NodeAlternativesResult parse_node_alternatives_result(const JsonValue& j);
 SetupStatus parse_setup_status(const JsonValue& j);
 UpdateCheckResult parse_update_check(const JsonValue& j);
 
