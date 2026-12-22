@@ -228,10 +228,14 @@ type Compiler struct {
 	cfg           config.Config
 	backend       Backend
 	customBackend bool
+	cache         *TranslationCache
 }
 
 func NewCompiler(cfg config.Config) *Compiler {
-	c := &Compiler{cfg: cfg}
+	c := &Compiler{
+		cfg:   cfg,
+		cache: NewTranslationCache(cfg.TranslationCacheSize, 30*time.Minute),
+	}
 	if strings.TrimSpace(cfg.LLMBaseURL) != "" {
 		c.backend = NewOpenAICompatibleBackend(cfg)
 	}
@@ -243,6 +247,7 @@ func NewCompilerWithBackend(cfg config.Config, backend Backend) *Compiler {
 		cfg:           cfg,
 		backend:       backend,
 		customBackend: backend != nil,
+		cache:         NewTranslationCache(cfg.TranslationCacheSize, 30*time.Minute),
 	}
 }
 
@@ -256,6 +261,11 @@ func (c *Compiler) UpdateConfig(cfg config.Config) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cfg = cfg
+	if c.cache == nil {
+		c.cache = NewTranslationCache(cfg.TranslationCacheSize, 30*time.Minute)
+	} else {
+		c.cache.Resize(cfg.TranslationCacheSize)
+	}
 	if c.customBackend {
 		return
 	}
@@ -263,6 +273,27 @@ func (c *Compiler) UpdateConfig(cfg config.Config) {
 		c.backend = NewOpenAICompatibleBackend(cfg)
 	} else {
 		c.backend = nil
+	}
+}
+
+// CacheStats returns live statistics for the compiler's in-memory translation cache.
+func (c *Compiler) CacheStats() TranslationCacheStats {
+	c.mu.RLock()
+	cache := c.cache
+	c.mu.RUnlock()
+	if cache == nil {
+		return TranslationCacheStats{}
+	}
+	return cache.Stats()
+}
+
+// ClearCache evicts all cached translation results.
+func (c *Compiler) ClearCache() {
+	c.mu.RLock()
+	cache := c.cache
+	c.mu.RUnlock()
+	if cache != nil {
+		cache.Clear()
 	}
 }
 
@@ -279,6 +310,7 @@ func (c *Compiler) snapshot() *Compiler {
 		cfg:           c.cfg,
 		backend:       c.backend,
 		customBackend: c.customBackend,
+		cache:         c.cache,
 	}
 }
 
@@ -962,15 +994,17 @@ func AlignTargetRubies(targetText string, rubies []RubyTranslation) []dom.RubyPa
 // OpenAICompatibleBackend requires Chat Completions with strict JSON Schema
 // structured output. Unsupported endpoints return an explicit upstream error.
 type OpenAICompatibleBackend struct {
-	diagnosticsPath      string
-	baseURL              string
-	apiKey               string
-	model                string
-	targetLang           string
-	reasoningEffort      string
-	preserveArtText      bool
-	reasoningUnsupported atomic.Bool
-	httpClient           *http.Client
+	diagnosticsPath       string
+	baseURL               string
+	apiKey                string
+	model                 string
+	targetLang            string
+	reasoningEffort       string
+	preserveArtText       bool
+	reasoningUnsupported  atomic.Bool
+	jsonSchemaUnsupported atomic.Bool
+	retryBaseDelay        time.Duration
+	httpClient            *http.Client
 }
 
 func NewOpenAICompatibleBackend(cfg config.Config) *OpenAICompatibleBackend {
@@ -982,6 +1016,7 @@ func NewOpenAICompatibleBackend(cfg config.Config) *OpenAICompatibleBackend {
 		targetLang:      strings.TrimSpace(cfg.TargetLang),
 		reasoningEffort: config.NormalizeReasoningEffort(cfg.LLMReasoningEffort),
 		preserveArtText: cfg.PreserveArtText,
+		retryBaseDelay:  1500 * time.Millisecond,
 		httpClient: &http.Client{
 			Transport: config.NewHTTPTransport(cfg.ProxyURL),
 			Timeout:   cfg.LLMRequestTimeout,
@@ -1005,6 +1040,100 @@ func isUnsupportedReasoningEffortResponse(status int, body []byte) bool {
 		}
 	}
 	return false
+}
+
+func isUnsupportedJSONSchemaResponse(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	msg := strings.ToLower(string(body))
+	if strings.Contains(msg, "json_schema") || strings.Contains(msg, "response_format") {
+		for _, marker := range []string{"unsupported", "not supported", "invalid", "unrecognized", "unavailable", "does not support", "unknown"} {
+			if strings.Contains(msg, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTransientHTTPStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 522, 523, 524, 529:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			secs = 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > 30*time.Second {
+			d = 30 * time.Second
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		if d > 30*time.Second {
+			d = 30 * time.Second
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func (b *OpenAICompatibleBackend) retryBackoff(attempt int, retryAfterHeader string) time.Duration {
+	if d, ok := parseRetryAfterHeader(retryAfterHeader, time.Now()); ok {
+		return d
+	}
+	base := b.retryBaseDelay
+	if base <= 0 {
+		base = 1500 * time.Millisecond
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	// Exponential backoff: base * 2^(attempt-1), capped at 20s, with small deterministic jitter.
+	mult := 1 << min(attempt-1, 4)
+	delay := time.Duration(mult) * base
+	jitter := time.Duration(time.Now().UnixNano()%int64(max(1, int(base/4))))
+	delay += jitter
+	if delay > 20*time.Second {
+		delay = 20 * time.Second
+	}
+	return delay
+}
+
+type streamDeltaKey struct{}
+
+// WithStreamDeltaCallback attaches an optional callback invoked for each streamed content delta.
+func WithStreamDeltaCallback(ctx context.Context, fn func(delta string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamDeltaKey{}, fn)
+}
+
+func streamDeltaCallbackFromContext(ctx context.Context) func(string) {
+	fn, _ := ctx.Value(streamDeltaKey{}).(func(string))
+	return fn
 }
 
 func (b *OpenAICompatibleBackend) executeChatCompletionStream(
@@ -1044,9 +1173,10 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 	effectiveEffort := ""
 	effort := b.reasoningEffort
 	allowReasoning := effort != "" && !b.reasoningUnsupported.Load()
+	useJSONObjectFallback := b.jsonSchemaUnsupported.Load() && format != nil && format["type"] == "json_schema"
 	transientRetries := 0
 	const maxTransientRetries = 3
-	for attempt := 0; attempt < 2+maxTransientRetries; attempt++ {
+	for attempt := 0; attempt < 3+maxTransientRetries; attempt++ {
 		sendReasoning := allowReasoning
 		if sendReasoning {
 			effectiveEffort = effort
@@ -1054,6 +1184,20 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 		} else {
 			effectiveEffort = ""
 			delete(request, "reasoning_effort")
+		}
+		if useJSONObjectFallback {
+			request["response_format"] = map[string]any{"type": "json_object"}
+			sysPrompt := prompt + "\nRespond with a single valid JSON object matching the requested schema."
+			request["messages"] = []map[string]any{
+				{"role": "system", "content": sysPrompt},
+				{"role": "user", "content": userContent},
+			}
+		} else {
+			request["response_format"] = format
+			request["messages"] = []map[string]any{
+				{"role": "system", "content": prompt},
+				{"role": "user", "content": userContent},
+			}
 		}
 		reqBody, err := json.Marshal(request)
 		if err != nil {
@@ -1075,7 +1219,7 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 		if err != nil {
 			if ctx.Err() == nil && transientRetries < maxTransientRetries {
 				transientRetries++
-				backoff := time.Duration(transientRetries*2) * time.Second
+				backoff := b.retryBackoff(transientRetries, "")
 				log.Printf("[narrative] LLM transport error (attempt %d/%d); retrying in %s", transientRetries, maxTransientRetries, backoff)
 				select {
 				case <-ctx.Done():
@@ -1095,6 +1239,7 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 			return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), failure
 		}
 		if resp.StatusCode >= 300 {
+			retryAfter := resp.Header.Get("Retry-After")
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			resp.Body.Close()
 			if sendReasoning && isUnsupportedReasoningEffortResponse(resp.StatusCode, errBody) {
@@ -1103,14 +1248,15 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 				log.Printf("[narrative] endpoint rejected reasoning_effort=%q; retrying without reasoning_effort", effort)
 				continue
 			}
-			isTransientHTTP := resp.StatusCode == http.StatusTooManyRequests ||
-				resp.StatusCode == http.StatusBadGateway ||
-				resp.StatusCode == http.StatusServiceUnavailable ||
-				resp.StatusCode == http.StatusGatewayTimeout ||
-				resp.StatusCode == 524
-			if isTransientHTTP && ctx.Err() == nil && transientRetries < maxTransientRetries {
+			if !useJSONObjectFallback && format != nil && format["type"] == "json_schema" && isUnsupportedJSONSchemaResponse(resp.StatusCode, errBody) {
+				b.jsonSchemaUnsupported.Store(true)
+				useJSONObjectFallback = true
+				log.Printf("[narrative] endpoint rejected response_format=json_schema; retrying with json_object fallback")
+				continue
+			}
+			if isTransientHTTPStatus(resp.StatusCode) && ctx.Err() == nil && transientRetries < maxTransientRetries {
 				transientRetries++
-				backoff := time.Duration(transientRetries*3) * time.Second
+				backoff := b.retryBackoff(transientRetries, retryAfter)
 				log.Printf("[narrative] transient HTTP %d from LLM endpoint (attempt %d/%d); retrying in %s", resp.StatusCode, transientRetries, maxTransientRetries, backoff)
 				select {
 				case <-ctx.Done():
@@ -1146,16 +1292,17 @@ func (b *OpenAICompatibleBackend) executeChatCompletionStream(
 			return chatStreamCompletion{}, nil, effectiveEffort, time.Since(started), err
 		}
 
-		completion, streamErr = readChatCompletionStream(resp.Body, func() {
+		onDelta := streamDeltaCallbackFromContext(ctx)
+		completion, streamErr = readChatCompletionStreamWithDelta(resp.Body, func() {
 			log.Printf("[narrative] LLM first stream event after %s", time.Since(started).Round(time.Millisecond))
-		})
+		}, onDelta)
 		resp.Body.Close()
 		var networkErr net.Error
 		if streamErr != nil && completion.FinishReason == "" && ctx.Err() == nil &&
 			(errors.Is(streamErr, io.ErrUnexpectedEOF) || errors.As(streamErr, &networkErr)) {
 			if transientRetries < maxTransientRetries {
 				transientRetries++
-				backoff := time.Duration(transientRetries*2) * time.Second
+				backoff := b.retryBackoff(transientRetries, "")
 				log.Printf("[narrative] interrupted LLM stream (attempt %d/%d): %v; retrying in %s", transientRetries, maxTransientRetries, streamErr, backoff)
 				select {
 				case <-ctx.Done():
@@ -1261,6 +1408,10 @@ type chatStreamCompletion struct {
 // Only a completed, normally stopped SSE response may reach JSON decoding.
 // Partial output and reasoning deltas are never promoted to source/translation.
 func readChatCompletionStream(input io.Reader, firstEvent func()) (chatStreamCompletion, error) {
+	return readChatCompletionStreamWithDelta(input, firstEvent, nil)
+}
+
+func readChatCompletionStreamWithDelta(input io.Reader, firstEvent func(), onDelta func(string)) (chatStreamCompletion, error) {
 	reader := bufio.NewReader(input)
 	var result chatStreamCompletion
 	var text, event strings.Builder
@@ -1320,6 +1471,9 @@ func readChatCompletionStream(input io.Reader, firstEvent func()) (chatStreamCom
 			}
 			text.WriteString(choice.Delta.Content)
 			result.Content = text.String()
+			if onDelta != nil && choice.Delta.Content != "" {
+				onDelta(choice.Delta.Content)
+			}
 			if choice.FinishReason != nil {
 				result.FinishReason = *choice.FinishReason
 				if result.FinishReason != "stop" {

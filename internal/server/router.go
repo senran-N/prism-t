@@ -105,8 +105,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/pages/{id}/clean", s.handleGetPageClean)
 	mux.HandleFunc("GET /api/v1/pages/{id}/composite", s.handleGetPageComposite)
 	mux.HandleFunc("GET /api/v1/pages/{id}/export/psd", s.handleExportPagePSD)
+	mux.HandleFunc("GET /api/v1/pages/{id}/export/script", s.handleExportPageScript)
 	mux.HandleFunc("GET /api/v1/works/{id}/export/cbz", s.handleExportWorkCBZ)
+	mux.HandleFunc("GET /api/v1/works/{id}/export/script", s.handleExportWorkScript)
+	mux.HandleFunc("GET /api/v1/works/{id}/glossary/export", s.handleExportGlossary)
 	mux.HandleFunc("GET /api/v1/works/{id}/personas", s.handleGetPersonas)
+	mux.HandleFunc("GET /api/v1/translation/styles", s.handleListTranslationStyles)
 	mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsSSE)
@@ -123,11 +127,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/settings/models", s.requireAuth(s.handleListModels))
 	mux.HandleFunc("POST /api/v1/settings/test-llm", s.requireAuth(s.handleTestLLM))
 	mux.HandleFunc("POST /api/v1/translate", s.requireAuth(s.handleTranslateUpload))
+	mux.HandleFunc("POST /api/v1/translate/detect", s.requireAuth(s.handleDetectLanguage))
+	mux.HandleFunc("POST /api/v1/translate/text", s.requireAuth(s.handleTranslateText))
+	mux.HandleFunc("POST /api/v1/translate/alternatives", s.requireAuth(s.handleTranslateAlternatives))
 	mux.HandleFunc("POST /api/v1/jobs/translate", s.requireAuth(s.handleStartTranslateJob))
 	mux.HandleFunc("POST /api/v1/jobs/source-translate", s.requireAuth(s.handleStartSourceTranslateJob))
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
 	mux.HandleFunc("POST /api/v1/pages/{id}/translate", s.requireAuth(s.handleRetranslatePage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/translate-box", s.requireAuth(s.handleTranslateSingleBox))
+	mux.HandleFunc("POST /api/v1/pages/{id}/nodes/{nodeId}/refine", s.requireAuth(s.handleRefinePageNode))
+	mux.HandleFunc("POST /api/v1/pages/{id}/nodes/{nodeId}/alternatives", s.requireAuth(s.handlePageNodeAlternatives))
 	mux.HandleFunc("POST /api/v1/pages/{id}/preview", s.requireAuth(s.handlePreviewPage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/rerender", s.requireAuth(s.handleRerenderPage))
 	mux.HandleFunc("POST /api/v1/pages/{id}/review", s.requireAuth(s.handleReviewPage))
@@ -135,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/works/{id}", s.requireAuth(s.handleRenameWork))
 	mux.HandleFunc("DELETE /api/v1/works/{id}", s.requireAuth(s.handleDeleteWork))
 	mux.HandleFunc("POST /api/v1/works/{id}/glossary", s.requireAuth(s.handleUpsertGlossary))
+	mux.HandleFunc("POST /api/v1/works/{id}/glossary/import", s.requireAuth(s.handleImportGlossary))
 	mux.HandleFunc("DELETE /api/v1/works/{id}/glossary/{termId}", s.requireAuth(s.handleDeleteGlossary))
 	mux.HandleFunc("POST /api/v1/works/{id}/characters", s.requireAuth(s.handleUpsertCharacter))
 	mux.HandleFunc("DELETE /api/v1/works/{id}/characters/{charId}", s.requireAuth(s.handleDeleteCharacter))
@@ -195,6 +205,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"llm_timeout_seconds":  int(compCfg.LLMRequestTimeout.Seconds()),
 		"llm_reasoning_effort": config.FormatReasoningEffortSetting(compCfg.LLMReasoningEffort),
 		"default_target_lang":  cfg.TargetLang,
+		"translation_style":    compCfg.TranslationStyle,
+		"translation_cache":    s.compiler.CacheStats(),
 	})
 }
 
@@ -1134,6 +1146,7 @@ func (s *Server) handleUpsertGlossary(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.compiler.ClearCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1156,6 +1169,7 @@ func (s *Server) handleDeleteGlossary(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.compiler.ClearCache()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "work_id": workID, "term_id": termID})
 }
 

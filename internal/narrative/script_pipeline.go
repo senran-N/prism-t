@@ -77,6 +77,8 @@ type GlossaryBrief struct {
 
 type ChapterPlanInput struct {
 	TargetLanguage     string                   `json:"target_language"`
+	TranslationStyle   string                   `json:"translation_style,omitempty"`
+	TranslationContext string                   `json:"translation_context,omitempty"`
 	ExistingSummary    string                   `json:"existing_summary,omitempty"`
 	ExistingCharacters []CharacterProfileBrief  `json:"existing_characters,omitempty"`
 	ExistingRelations  []CharacterRelationBrief `json:"existing_relations,omitempty"`
@@ -123,19 +125,22 @@ type NextPagePreviewLine struct {
 }
 
 type ScriptLocalizationInput struct {
-	TargetLanguage    string                   `json:"target_language"`
-	FormatProfile     string                   `json:"format_profile,omitempty"`
-	ChapterSummary    string                   `json:"chapter_summary,omitempty"`
-	Characters        []CharacterProfileBrief  `json:"characters,omitempty"`
-	Relations         []CharacterRelationBrief `json:"relations,omitempty"`
-	Glossary          []GlossaryBrief          `json:"glossary,omitempty"`
-	PrecedingDialogue []store.DialogueTurn     `json:"preceding_dialogue,omitempty"`
-	NextPagePreview   []NextPagePreviewLine    `json:"next_page_preview,omitempty"`
-	PageScript        []ScriptNodeInput        `json:"page_script,omitempty"`
-	Nodes             []ScriptNodeInput        `json:"nodes"`
-	AuditMode         bool                     `json:"-"`
-	RepairMode        bool                     `json:"-"`
-	overview          func() (string, error)
+	SourceLanguage     string                   `json:"source_language,omitempty"`
+	TargetLanguage     string                   `json:"target_language"`
+	TranslationStyle   string                   `json:"translation_style,omitempty"`
+	TranslationContext string                   `json:"translation_context,omitempty"`
+	FormatProfile      string                   `json:"format_profile,omitempty"`
+	ChapterSummary     string                   `json:"chapter_summary,omitempty"`
+	Characters         []CharacterProfileBrief  `json:"characters,omitempty"`
+	Relations          []CharacterRelationBrief `json:"relations,omitempty"`
+	Glossary           []GlossaryBrief          `json:"glossary,omitempty"`
+	PrecedingDialogue  []store.DialogueTurn     `json:"preceding_dialogue,omitempty"`
+	NextPagePreview    []NextPagePreviewLine    `json:"next_page_preview,omitempty"`
+	PageScript         []ScriptNodeInput        `json:"page_script,omitempty"`
+	Nodes              []ScriptNodeInput        `json:"nodes"`
+	AuditMode          bool                     `json:"-"`
+	RepairMode         bool                     `json:"-"`
+	overview           func() (string, error)
 }
 
 type ScriptTurnResult struct {
@@ -658,8 +663,10 @@ func (c *Compiler) PlanChapterWindow(
 	}
 
 	input := ChapterPlanInput{
-		TargetLanguage: targetLang,
-		Pages:          pages,
+		TargetLanguage:     targetLang,
+		TranslationStyle:   effectiveStyleField(c.cfg.TranslationStyle),
+		TranslationContext: strings.TrimSpace(c.cfg.TranslationContext),
+		Pages:              pages,
 	}
 	if st != nil {
 		if sum, err := st.GetChapterSummary(ctx, workID, chapterTitle); err == nil {
@@ -1045,16 +1052,26 @@ func (c *Compiler) compilePageScriptPipeline(
 
 	scriptNodes := buildScriptNodeInputs(requests, domByID)
 
+	detected := DetectPageSourceLanguage(pageDOM.Nodes)
+	detectedCode := ""
+	if detected.Code != "" && detected.Code != "und" {
+		detectedCode = detected.Code
+		pageDOM.SourceLang = detectedCode
+	}
+
 	baseInput := ScriptLocalizationInput{
-		TargetLanguage:    targetLang,
-		FormatProfile:     pageDOM.FormatProfile,
-		ChapterSummary:    chapterSummary,
-		Characters:        castBriefs,
-		Relations:         relBriefs,
-		Glossary:          glossBriefs,
-		PrecedingDialogue: priorTurns,
-		NextPagePreview:   opts.NextPagePreview,
-		PageScript:        scriptNodes,
+		SourceLanguage:     detectedCode,
+		TargetLanguage:     targetLang,
+		TranslationStyle:   effectiveStyleField(c.cfg.TranslationStyle),
+		TranslationContext: strings.TrimSpace(c.cfg.TranslationContext),
+		FormatProfile:      pageDOM.FormatProfile,
+		ChapterSummary:     chapterSummary,
+		Characters:         castBriefs,
+		Relations:          relBriefs,
+		Glossary:           glossBriefs,
+		PrecedingDialogue:  priorTurns,
+		NextPagePreview:    opts.NextPagePreview,
+		PageScript:         scriptNodes,
 	}
 
 	if c.cfg.LLMVision && len(rawPNG) > 0 {
@@ -1574,6 +1591,12 @@ Respect all established spellings in existing_characters and existing_glossary.
 3. Extract proper names (people, teams/guilds, places, recurring terms) into glossary; exclude common words and sound effects.
 4. Write a concise 2-4 sentence rolling chapter_summary merging existing_summary with the new events.`, targetLang)
 	}
+	if dir := styleDirective(input.TranslationStyle, targetLang); dir != "" {
+		prompt += "\n" + dir
+	}
+	if ctxDir := contextDirective(input.TranslationContext, targetLang); ctxDir != "" {
+		prompt += "\n" + ctxDir
+	}
 
 	raw, err := b.completeJSON(ctx, prompt, string(payloadJSON), format, input.Pages)
 	if err != nil {
@@ -1584,4 +1607,12 @@ Respect all established spellings in existing_characters and existing_glossary.
 		return ChapterPlan{}, fmt.Errorf("invalid Stage-2 chapter plan JSON: %w", err)
 	}
 	return plan, nil
+}
+
+func effectiveStyleField(style string) string {
+	norm, err := NormalizeTranslationStyle(style)
+	if err != nil || norm == "natural" {
+		return ""
+	}
+	return norm
 }
