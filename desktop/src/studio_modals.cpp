@@ -1700,6 +1700,55 @@ void StudioApp::render_settings_modal_(float opacity) {
         });
         etch::end_box();
 
+        card_divider();
+
+        // 2f. Translation memory cache size
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 5.0f});
+        etch::text(tr(lang, "翻译记忆缓存", "Translation Cache"), {
+            .color = palette_.ink,
+            .font_size_px = 12.5f,
+            .font_id = fonts_.bold,
+            .wrap = false,
+        });
+        const auto& tc = state_.health.translation_cache;
+        if (tc.capacity > 0 || tc.entries > 0 || tc.hits > 0 || tc.misses > 0) {
+            char cstats[64] = {};
+            std::snprintf(cstats, sizeof(cstats), "%d/%d · %lld/%lld",
+                          tc.entries, tc.capacity,
+                          static_cast<long long>(tc.hits),
+                          static_cast<long long>(tc.misses));
+            comic_badge(etch::str_cstr(cstats), with_alpha(palette_.cyan, 24u), palette_.cyan,
+                        with_alpha(palette_.cyan, 110u), fonts_);
+        }
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        static constexpr std::array<int, 5> kCachePresets = {0, 128, 512, 1024, 2048};
+        for (size_t i = 0u; i < kCachePresets.size(); ++i) {
+            const int cap = kCachePresets[i];
+            char cbuf[16] = {};
+            etch::Str label = {};
+            if (cap == 0) {
+                label = tr(lang, "关闭", "Off");
+            } else {
+                std::snprintf(cbuf, sizeof(cbuf), "%d", cap);
+                label = etch::str_cstr(cbuf);
+            }
+            if (modal_chip(etch::id_index(etch::id("prismt_set_tcache"), static_cast<uint32_t>(i)),
+                           label, sd.translation_cache_size == cap,
+                           palette_.primary, palette_, fonts_)) {
+                sd.translation_cache_size = cap;
+            }
+        }
+        etch::end_box();
+        etch::text(tr(lang, "缓存重复台词的翻译与备选译文结果，减少模型重复调用并降低成本",
+                      "Caches translations and alternatives for repeated phrasing to reduce redundant LLM calls"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+
         etch::end_box(); // end Card 2
 
         // Card 3: Visual Runtime & Local Models
@@ -1839,6 +1888,48 @@ void StudioApp::render_settings_modal_(float opacity) {
             .wrap = true,
         });
         etch::end_box();
+
+        card_divider();
+
+        // Translation Style
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 6.0f});
+        etch::text(tr(lang, "默认翻译风格", "TRANSLATION STYLE"), {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .wrap = true, .row_gap = 6.0f});
+        for (size_t i = 0u; i < kTranslationStyles.size(); ++i) {
+            if (modal_chip(etch::id_index(etch::id("prismt_set_tstyle"), static_cast<uint32_t>(i)),
+                           str_sv(tr_translation_style(lang, kTranslationStyles[i])),
+                           sd.translation_style_idx == static_cast<int>(i),
+                           palette_.primary, palette_, fonts_)) {
+                sd.translation_style_idx = static_cast<int>(i);
+            }
+        }
+        etch::end_box();
+        etch::end_box();
+
+        card_divider();
+
+        // Translation Context / Work Brief
+        etch::begin_box({.axis = etch::Axis::Col, .width = etch::Sizing::grow(), .gap = 5.0f});
+        etch::text(tr(lang, "全局翻译语境 / 作品背景", "TRANSLATION CONTEXT / WORK BRIEF"),
+                   {.color = palette_.ink_muted, .font_size_px = 10.0f, .font_id = fonts_.mono});
+        auto tctx_d = modal_input_desc(etch::id("prismt_set_tctx"), sd.translation_context, sizeof(sd.translation_context),
+                                       tr(lang, "例如：校园喜剧、保留日式敬语、避免现代网络流行语...",
+                                          "e.g. Slice-of-life comedy, keep honorifics, avoid modern slang..."),
+                                       palette_, fonts_);
+        tctx_d.height = etch::Sizing::fixed(64.0f);
+        tctx_d.multiline = true;
+        tctx_d.word_wrap = true;
+        tctx_d.background = palette_.surface;
+        etch::text_input(tctx_d);
+        etch::text(tr(lang, "注入翻译与润色提示词作为全局背景说明，帮助保持语气与术语一致",
+                      "Injected as background guidance into translation and refinement prompts to keep tone consistent"), {
+            .color = palette_.ink_muted,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = true,
+        });
+        etch::end_box();
+
         etch::end_box(); // end Card 2
     } else {
         // Tab 3: Network & Service

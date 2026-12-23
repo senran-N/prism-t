@@ -27,7 +27,8 @@
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /` | 返回控制平面服务元信息 JSON：`{"service":"Prism-T Control Plane","api":"/api/v1/health"}` |
-| `GET /api/v1/health` | 控制平面、算子状态和 LLM 配置（含 `llm_timeout_seconds`）。算子启动期间 `engine_connected=false`，可查询初始化进度。 |
+| `GET /api/v1/health` | 控制平面、算子状态和 LLM 配置（含 `llm_timeout_seconds`、`translation_style` 与 `translation_cache` 命中统计）。算子启动期间 `engine_connected=false`，可查询初始化进度。 |
+| `GET /api/v1/translation/styles` | 列出内置翻译风格/语域预设（`natural`、`faithful`、`concise`、`literary`、`colloquial`、`formal`、`technical`）及其说明 |
 | `GET /api/v1/stats` | 已收录作品数、总页数、待复核页数、角色簇数与术语表规模 |
 | `GET /api/v1/setup/status` | 校验和安装期间返回阶段、消息及进度，结束后返回运行时配置、模型校验结果和可恢复的模型字节数。仅在 `progress_known=true` 时将 `progress` 显示为百分比。 |
 | `GET /api/v1/works` | 作品书架列表（含页数、章节数、封面 `cover_page_id` 与待复核计数） |
@@ -39,6 +40,9 @@
 | `GET /api/v1/pages/{id}/export/psd` | 实时编码下载单页原生多图层 `.psd`（`00_Original_Raw` / `01_Restored_Clean_Z0` / `Z1` / `99_Foreground_Occluders_Z2`） |
 | `GET /api/v1/works/{id}/export/cbz` | 按阅读顺序打包。默认遇到未完成页返回 409，加 `?skip_incomplete=1` 则导出已完成页。成功响应头 `X-Prism-Exported-Pages`、`X-Prism-Skipped-Pages` 和 `X-Prism-Archive-Entries` 分别给出已导出的书架页数、未完成页数和包内图片数。条漫画布回切后可能产生多张图片。 |
 | `GET /api/v1/works/{id}/personas` | 获取作品角色人设簇、双向称谓关系图与术语表 |
+| `GET /api/v1/works/{id}/glossary/export?format=json\|csv\|tsv` | 将作品术语表导出为 JSON、CSV 或 TSV |
+| `GET /api/v1/pages/{id}/export/script?format=json\|markdown\|tsv` | 按阅读顺序导出单页双语对照脚本（含原文、译文、说话人、角色与源/目标语言） |
+| `GET /api/v1/works/{id}/export/script?format=json\|markdown\|tsv` | 按章节与页序导出整部作品的双语对照脚本 |
 | `GET /api/v1/jobs` | 返回当前和近期任务的完整快照，字段为 `version`、`jobs` 和 `active`。没有运行中的任务时 `active` 为 `null`。 |
 | `GET /api/v1/jobs/{id}` | 查询指定异步任务的实时进度（下载数、完成页数、阶段与错误信息） |
 | `GET /api/v1/events` | Server-Sent Events（`text/event-stream`）实时推送异步任务快照（`event: jobs`，20 秒心跳） |
@@ -64,11 +68,16 @@
 | `POST /api/v1/settings/models` | 使用设置草稿查询服务商的 `GET /models`。需管理员令牌。传 `{}` 使用当前配置，也可传 `llm_base_url`、`llm_api_key`、`proxy_url` 或预设；无需模型 ID。只返回去重排序后的 `{"models":["…"]}`，不保存设置。禁止跟随重定向，超时 15 秒，响应上限 4 MiB。 |
 | `POST /api/v1/settings/test-llm` | 实时探测当前 LLM 端点连通性与延迟 |
 | `POST /api/v1/translate` | `multipart/form-data` 同步上传单图、多图或 `.cbz`（可选 `ref_files`）执行解构/翻译 |
+| `POST /api/v1/translate/detect` | 本地零依赖自动识别输入文本的源语言代码（`ja`、`ko`、`zh-Hans`、`zh-Hant`、`en` 等）与置信度 |
+| `POST /api/v1/translate/text` | 自由文本或多段批量文本翻译，支持源语言自动识别、风格预设、上下文提示、作品术语表绑定、占位符与代码块保护、LRU+Singleflight 缓存；传 `stream: true` 或 `?stream=1` 时以 SSE（`event: delta` / `event: result`）流式输出 |
+| `POST /api/v1/translate/alternatives` | 为源文本生成多条不同语气的备选译文与说明 |
 | `POST /api/v1/jobs/translate` | `multipart/form-data` 异步提交批量上传或本地目录图片翻译任务，立即返回 `202 Accepted` 与 `job` ID |
 | `POST /api/v1/jobs/source-translate` | 从远程图源、图片直链、归档或通用漫画图集页启动流式译制 |
 | `POST /api/v1/jobs/{id}/cancel` | 取消运行中的异步翻译任务 |
 | `POST /api/v1/pages/{id}/translate` | 对指定页面重新执行翻译与嵌字 |
-| `POST /api/v1/pages/{id}/translate-box` | 对单框执行只读识别与翻译。读取作品上下文，不写整页检查点、不改变页面版本。客户端收到有效译文后，使用原 `base_revision` 提交 `/rerender`。关闭「结合画面翻译」时返回 422 `vision_required`。 |
+| `POST /api/v1/pages/{id}/translate-box` | 对单框执行只读识别与翻译（响应包含 `detected_source_lang`）。读取作品上下文，不写整页检查点、不改变页面版本。客户端收到有效译文后，使用原 `base_revision` 提交 `/rerender`。关闭「结合画面翻译」时返回 422 `vision_required`。 |
+| `POST /api/v1/pages/{id}/nodes/{nodeId}/refine` | 结合页面上下文与术语表对指定气泡节点执行指令式改写/润色（返回建议译文，不直接修改页面版本） |
+| `POST /api/v1/pages/{id}/nodes/{nodeId}/alternatives` | 结合作品术语表与页面源语言为指定气泡节点生成多条备选译文 |
 | `POST /api/v1/pages/{id}/preview` | 只读排版预览。提交完整 `dom`、`base_revision` 和可选 `target_lang`，返回 `image/png`，不更新版本、不调用翻译模型。`X-Prism-Font-Sizes` 是按节点顺序排列的实际字号 JSON 数组，跳过的节点为 0，超过 4096 字节时省略。 |
 | `POST /api/v1/pages/{id}/rerender` | 提交编辑后的 `Comic DOM` 节点文本/排版/框位置，跳过 OCR 与底图修复即时重排合成 |
 | `POST /api/v1/pages/{id}/review` | 将已完成翻译和渲染的页面标记为已审。待翻译页返回 HTTP 409，并保留当前进度。 |
@@ -76,6 +85,7 @@
 | `PATCH /api/v1/works/{id}` | 重命名作品 |
 | `DELETE /api/v1/works/{id}` | 级联删除整部作品及其所有页面、角色与术语记录 |
 | `POST /api/v1/works/{id}/glossary` | 新增或更新作品级专有名词及振假名覆盖规则 |
+| `POST /api/v1/works/{id}/glossary/import?format=json\|csv\|tsv&replace=0\|1` | 批量导入作品术语表（支持 JSON/CSV/TSV，默认合并更新，`replace=1` 原子替换并清空翻译缓存） |
 | `POST /api/v1/works/{id}/characters` | 更新角色簇名称、第一人称与口癖风格 |
 | `POST /api/v1/works/{id}/relations` | 更新角色间双向称谓与语域规则 |
 | `GET /api/v1/fonts`、`POST /api/v1/fonts` | 列出字体，或以 multipart 字段 `font` 上传一份 TTF/OTF，返回 `{id,name}`。 |

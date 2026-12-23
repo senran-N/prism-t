@@ -160,6 +160,17 @@ inline std::string_view tr_device_option(UiLang lang, std::string_view dev) noex
     return dev;
 }
 
+inline std::string_view tr_translation_style(UiLang lang, std::string_view style) noexcept {
+    if (style == "natural")    return (lang == UiLang::Zh) ? "自然流畅" : "Natural";
+    if (style == "faithful")   return (lang == UiLang::Zh) ? "忠实直译" : "Faithful";
+    if (style == "concise")    return (lang == UiLang::Zh) ? "精炼紧凑" : "Concise";
+    if (style == "literary")   return (lang == UiLang::Zh) ? "文学润色" : "Literary";
+    if (style == "colloquial") return (lang == UiLang::Zh) ? "地道口语" : "Colloquial";
+    if (style == "formal")     return (lang == UiLang::Zh) ? "正式书面" : "Formal";
+    if (style == "technical")  return (lang == UiLang::Zh) ? "专业术语" : "Technical";
+    return style;
+}
+
 inline etch::Str tr_font_category(UiLang lang, size_t idx) noexcept {
     switch (idx) {
         case 0u: return tr(lang, "黑体", "Gothic");

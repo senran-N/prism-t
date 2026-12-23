@@ -154,6 +154,8 @@ private:
     } preview_;
     uint32_t plate_request_ = 0, original_request_ = 0;
     void retranslate_active_page_();
+    void refine_selected_node_(std::string_view instruction_override = {}, std::string_view style_override = {});
+    void fetch_selected_node_alternatives_();
     void open_folder_import_dialog_();
     void start_export_dialog_(PendingDialogKind kind);
     void launch_daemon_now_();

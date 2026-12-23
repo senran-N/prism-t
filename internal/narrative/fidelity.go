@@ -23,6 +23,10 @@ var writtenDigits = regexp.MustCompile(`\p{Nd}+`)
 // not names or dialogue mappings; their spelling and multiplicity must survive.
 var anonymousMarks = regexp.MustCompile(`[×〇○●]{2,}`)
 
+// Format placeholders such as {{var}}, {name}, %(key)s, %1$s, %s, %d must survive verbatim.
+// Numeric percentages like "100%" or "50% off" are deliberately excluded.
+var formatPlaceholders = regexp.MustCompile(`\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\}|\{[A-Za-z_][A-Za-z0-9_.-]*\}|%\([A-Za-z_][A-Za-z0-9_.-]*\)[sdifqvx]|%(?:[1-9]\$)?[sdifqvx]\b`)
+
 var captionOrdinal = regexp.MustCompile(`^([0-9]+)\s+(\p{Latin}.*)`)
 var captionPreludes = regexp.MustCompile(`^(?:\([^\n()]+\)\s+)+`)
 var brokenLatinWord = regexp.MustCompile(`(\p{Latin}+)[-‐]\s*$`)
@@ -472,7 +476,41 @@ func translationFidelityIssueForLang(request NodeTranslationRequest, result Node
 			return fmt.Sprintf("%s must match the source exactly, including repetitions (missing=%q, extra=%q; keep source digits and symbols verbatim rather than dropping or altering quantities); source=%q, draft=%q", evidence.label, missing, extra, source, result.TargetText)
 		}
 	}
+	if placeholderErr := placeholderPreservationIssue(source, result.TargetText); placeholderErr != "" {
+		return placeholderErr
+	}
 	return ""
+}
+
+// placeholderPreservationIssue verifies that format placeholders ({name}, {{var}}, %s, %d, etc.)
+// present in source appear with identical multiplicity in target.
+func placeholderPreservationIssue(source, target string) string {
+	srcTokens := formatPlaceholders.FindAllString(source, -1)
+	if len(srcTokens) == 0 {
+		return ""
+	}
+	balance := make(map[string]int, len(srcTokens))
+	for _, tok := range srcTokens {
+		balance[tok]++
+	}
+	for _, tok := range formatPlaceholders.FindAllString(target, -1) {
+		balance[tok]--
+	}
+	var missing, extra []string
+	for tok, count := range balance {
+		for i := 0; i < count; i++ {
+			missing = append(missing, tok)
+		}
+		for i := 0; i < -count; i++ {
+			extra = append(extra, tok)
+		}
+	}
+	if len(missing) == 0 && len(extra) == 0 {
+		return ""
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	return fmt.Sprintf("format placeholders must be preserved verbatim (missing=%q, extra=%q); source=%q, draft=%q", missing, extra, source, target)
 }
 
 func trailingDotCount(text string) int {

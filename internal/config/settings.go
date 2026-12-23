@@ -29,8 +29,11 @@ type RuntimeSettings struct {
 	LLMVision          bool   `json:"llm_vision"`
 	LLMSourcePrepass   bool   `json:"llm_source_prepass"`
 	LLMVisionAudit     bool   `json:"llm_vision_audit"`
-	PreserveArtText    bool   `json:"preserve_art_text"`
-	LLMBatchSize       int    `json:"llm_batch_size"`
+	PreserveArtText      bool   `json:"preserve_art_text"`
+	LLMBatchSize         int    `json:"llm_batch_size"`
+	TranslationStyle     string `json:"translation_style"`
+	TranslationContext   string `json:"translation_context"`
+	TranslationCacheSize int    `json:"translation_cache_size"`
 }
 
 // ModelPreset describes a locally discovered OpenAI-compatible model endpoint without exposing secrets.
@@ -104,22 +107,33 @@ func SettingsFromConfig(cfg Config) RuntimeSettings {
 	if dev == "" {
 		dev = "auto"
 	}
+	style, err := ValidateTranslationStyle(cfg.TranslationStyle)
+	if err != nil {
+		style = "natural"
+	}
+	cacheSize := cfg.TranslationCacheSize
+	if cacheSize < 0 {
+		cacheSize = 512
+	}
 	return RuntimeSettings{
-		Device:             dev,
-		MaxConcurrency:     maxConc,
-		LLMMaxConcurrency:  llmMaxConc,
-		TargetLang:         targetLang,
-		ProxyURL:           strings.TrimSpace(cfg.ProxyURL),
-		LLMBaseURL:         strings.TrimRight(strings.TrimSpace(cfg.LLMBaseURL), "/"),
-		LLMAPIKey:          strings.TrimSpace(cfg.LLMAPIKey),
-		LLMModel:           strings.TrimSpace(cfg.LLMModel),
-		LLMReasoningEffort: FormatReasoningEffortSetting(cfg.LLMReasoningEffort),
-		LLMTimeoutSeconds:  timeoutSec,
-		LLMVision:          cfg.LLMVision,
-		LLMSourcePrepass:   cfg.LLMSourcePrepass,
-		LLMVisionAudit:     cfg.LLMVisionAudit,
-		PreserveArtText:    cfg.PreserveArtText,
-		LLMBatchSize:       batchSize,
+		Device:               dev,
+		MaxConcurrency:       maxConc,
+		LLMMaxConcurrency:    llmMaxConc,
+		TargetLang:           targetLang,
+		ProxyURL:             strings.TrimSpace(cfg.ProxyURL),
+		LLMBaseURL:           strings.TrimRight(strings.TrimSpace(cfg.LLMBaseURL), "/"),
+		LLMAPIKey:            strings.TrimSpace(cfg.LLMAPIKey),
+		LLMModel:             strings.TrimSpace(cfg.LLMModel),
+		LLMReasoningEffort:   FormatReasoningEffortSetting(cfg.LLMReasoningEffort),
+		LLMTimeoutSeconds:    timeoutSec,
+		LLMVision:            cfg.LLMVision,
+		LLMSourcePrepass:     cfg.LLMSourcePrepass,
+		LLMVisionAudit:       cfg.LLMVisionAudit,
+		PreserveArtText:      cfg.PreserveArtText,
+		LLMBatchSize:         batchSize,
+		TranslationStyle:     style,
+		TranslationContext:   strings.TrimSpace(cfg.TranslationContext),
+		TranslationCacheSize: cacheSize,
 	}
 }
 
@@ -137,6 +151,13 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 	if err != nil {
 		return err
 	}
+	style, err := ValidateTranslationStyle(rs.TranslationStyle)
+	if err != nil {
+		return err
+	}
+	if len([]rune(strings.TrimSpace(rs.TranslationContext))) > 2000 {
+		return fmt.Errorf("translation_context must be at most 2000 characters")
+	}
 	for _, limit := range []struct {
 		field            string
 		value, low, high int
@@ -145,6 +166,7 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 		{"llm_max_concurrency", rs.LLMMaxConcurrency, 1, 16},
 		{"llm_timeout_seconds", rs.LLMTimeoutSeconds, 15, 1800},
 		{"llm_batch_size", rs.LLMBatchSize, 1, 64},
+		{"translation_cache_size", rs.TranslationCacheSize, 0, 10000},
 	} {
 		if limit.value < limit.low || limit.value > limit.high {
 			return fmt.Errorf("%s must be between %d and %d", limit.field, limit.low, limit.high)
@@ -171,6 +193,9 @@ func ApplyRuntimeSettings(cfg *Config, rs RuntimeSettings) error {
 	cfg.LLMVisionAudit = rs.LLMVisionAudit
 	cfg.PreserveArtText = rs.PreserveArtText
 	cfg.LLMBatchSize = rs.LLMBatchSize
+	cfg.TranslationStyle = style
+	cfg.TranslationContext = strings.TrimSpace(rs.TranslationContext)
+	cfg.TranslationCacheSize = rs.TranslationCacheSize
 	return nil
 }
 

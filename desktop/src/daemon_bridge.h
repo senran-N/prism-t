@@ -120,6 +120,18 @@ struct BoxTranslatedPayload {
     TranslateBoxResult result;
 };
 
+struct NodeRefinedPayload {
+    int64_t page_id = 0;
+    std::string node_id;
+    NodeRefineResult result;
+};
+
+struct NodeAlternativesPayload {
+    int64_t page_id = 0;
+    std::string node_id;
+    NodeAlternativesResult result;
+};
+
 struct PageDeletedPayload {
     int64_t page_id = 0;
     int64_t work_id = 0;
@@ -223,6 +235,8 @@ using DaemonPayload = std::variant<
     PageRerenderedPayload,
     PageRetranslatedPayload,
     BoxTranslatedPayload,
+    NodeRefinedPayload,
+    NodeAlternativesPayload,
     PageDeletedPayload,
     WorkRenamedPayload,
     WorkDeletedPayload,
@@ -298,6 +312,19 @@ public:
         std::string orientation,
         std::string target_lang, int timeout_seconds);
     void cancel_box();
+    uint32_t refine_node(
+        int64_t page_id,
+        std::string node_id,
+        std::string instruction,
+        std::string style,
+        std::string target_lang,
+        int timeout_seconds);
+    uint32_t fetch_node_alternatives(
+        int64_t page_id,
+        std::string node_id,
+        int count,
+        std::string target_lang,
+        int timeout_seconds);
     uint32_t delete_page(int64_t page_id);
     uint32_t rename_work(int64_t work_id, std::string title);
     uint32_t delete_work(int64_t work_id);

@@ -40,6 +40,9 @@ type Config struct {
 	LLMSourceLineBatchSize int
 	MaxConcurrency         int
 	LLMMaxConcurrency      int
+	TranslationStyle       string
+	TranslationContext     string
+	TranslationCacheSize   int
 }
 
 // ResolveDefaultDirs determines default data and engine directories for either
@@ -188,6 +191,31 @@ func Default() Config {
 		LLMSourceLineBatchSize: envInt("PRISM_T_SOURCE_LINES_PER_REQUEST", 24),
 		MaxConcurrency:         envInt("PRISM_T_CONCURRENCY", 1),
 		LLMMaxConcurrency:      envInt("PRISM_T_LLM_MAX_CONCURRENCY", envInt("PRISM_LLM_MAX_CONCURRENCY", 8)),
+		TranslationStyle:       normalizeStyleDefault(os.Getenv("PRISM_T_TRANSLATION_STYLE")),
+		TranslationContext:     strings.TrimSpace(os.Getenv("PRISM_T_TRANSLATION_CONTEXT")),
+		TranslationCacheSize:   envIntNonNeg("PRISM_T_TRANSLATION_CACHE_SIZE", 512),
+	}
+}
+
+func normalizeStyleDefault(v string) string {
+	norm, err := ValidateTranslationStyle(v)
+	if err != nil {
+		return "natural"
+	}
+	return norm
+}
+
+// ValidateTranslationStyle validates and normalizes a translation style preset.
+func ValidateTranslationStyle(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return "natural", nil
+	}
+	switch norm {
+	case "natural", "faithful", "concise", "literary", "colloquial", "formal", "technical":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("unsupported translation_style %q (valid: natural, faithful, concise, literary, colloquial, formal, technical)", raw)
 	}
 }
 
@@ -262,6 +290,14 @@ func envBool(key string, fallback bool) bool {
 func envInt(key string, fallback int) int {
 	v := strings.TrimSpace(os.Getenv(key))
 	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
+	}
+	return fallback
+}
+
+func envIntNonNeg(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 		return n
 	}
 	return fallback

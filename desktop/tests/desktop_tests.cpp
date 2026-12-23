@@ -5106,6 +5106,225 @@ void test_startup_nonblocking_probe_and_lazy_quality() {
     etch::set_current_context(nullptr);
 }
 
+void test_translation_upgrade_controls_and_parsers() {
+    using namespace prismt;
+    // 1. HealthInfo with translation_style & translation_cache
+    {
+        auto j = parse_json(R"({
+            "status":"ok",
+            "version":"0.2.0",
+            "translation_style":"colloquial",
+            "translation_cache":{"entries":42,"capacity":512,"hits":120,"misses":18}
+        })");
+        CHECK(j.ok && j.error.empty());
+        HealthInfo h = parse_health(j.value);
+        CHECK(h.version == "0.2.0");
+        CHECK(h.translation_style == "colloquial");
+        CHECK(h.translation_cache.entries == 42);
+        CHECK(h.translation_cache.capacity == 512);
+        CHECK(h.translation_cache.hits == 120);
+        CHECK(h.translation_cache.misses == 18);
+    }
+
+    // 2. RuntimeSettings & SettingsDraft diffing for translation_style, translation_context, translation_cache_size
+    {
+        auto j = parse_json(R"({
+            "target_lang":"zh-CN",
+            "translation_style":"literary",
+            "translation_context":"Fantasy light novel adaptation",
+            "translation_cache_size":1024
+        })");
+        CHECK(j.ok && j.error.empty());
+        RuntimeSettings rs = parse_runtime_settings(j.value);
+        CHECK(rs.translation_style == "literary");
+        CHECK(rs.translation_context == "Fantasy light novel adaptation");
+        CHECK(rs.translation_cache_size == 1024);
+
+        SettingsBundle bundle;
+        bundle.settings = rs;
+        SettingsDraft sd;
+        sd.sync_from_bundle(bundle);
+        CHECK(sd.translation_style_idx == 3); // literary
+        CHECK(std::string(sd.translation_context) == "Fantasy light novel adaptation");
+        CHECK(sd.translation_cache_size == 1024);
+
+        JsonValue unchanged = sd.build_payload();
+        CHECK(unchanged.find("translation_style") == nullptr);
+        CHECK(unchanged.find("translation_context") == nullptr);
+        CHECK(unchanged.find("translation_cache_size") == nullptr);
+
+        sd.translation_style_idx = 2; // concise
+        copy_str_to_buf("Keep honorifics intact", sd.translation_context, sizeof(sd.translation_context));
+        sd.translation_cache_size = 2048;
+
+        JsonValue changed = sd.build_payload();
+        CHECK(changed.get_string("translation_style") == "concise");
+        CHECK(changed.get_string("translation_context") == "Keep honorifics intact");
+        CHECK(changed.get_int("translation_cache_size") == 2048);
+    }
+
+    // 3. PageDomModel source_lang & TranslateBoxResult detected_source_lang (object & string)
+    {
+        auto pj = parse_json(R"({
+            "summary":{"id":10,"work_id":1,"filename":"001.png"},
+            "dom":{"schema_version":1,"source_lang":"ko","target_lang":"zh-CN","width":800,"height":1200,"nodes":[]}
+        })");
+        CHECK(pj.ok && pj.error.empty());
+        PageDomModel dom = PageDomModel::parse_from_page_dom_response(pj.value);
+        CHECK(dom.source_lang == "ko");
+
+        auto bj1 = parse_json(R"({
+            "source_text":"안녕",
+            "target_text":"你好",
+            "detected_source_lang":{"code":"ko","name":"Korean","confidence":0.98,"script":"Hangul"}
+        })");
+        CHECK(bj1.ok);
+        TranslateBoxResult br1 = parse_translate_box_result(bj1.value);
+        CHECK(br1.detected_source_lang == "ko");
+
+        auto bj2 = parse_json(R"({
+            "source_text":"Bonjour",
+            "target_text":"你好",
+            "detected_source_lang":"fr"
+        })");
+        CHECK(bj2.ok);
+        TranslateBoxResult br2 = parse_translate_box_result(bj2.value);
+        CHECK(br2.detected_source_lang == "fr");
+    }
+
+    // 4. NodeRefineResult & NodeAlternativesResult parsers
+    {
+        auto rj = parse_json(R"({
+            "node_id":"n_01",
+            "source_text":"もう限界だ！",
+            "previous_target_text":"我已经到极限了！",
+            "target_text":"撑不住了！",
+            "target_segments":["撑不住了！"],
+            "detected_source_lang":{"code":"ja","name":"Japanese","confidence":0.99},
+            "style":"concise"
+        })");
+        CHECK(rj.ok && rj.error.empty());
+        NodeRefineResult rr = parse_node_refine_result(rj.value);
+        CHECK(rr.node_id == "n_01");
+        CHECK(rr.target_text == "撑不住了！");
+        CHECK(rr.target_segments.size() == 1u && rr.target_segments[0] == "撑不住了！");
+        CHECK(rr.detected_source_lang == "ja");
+        CHECK(rr.style == "concise");
+
+        auto aj = parse_json(R"({
+            "detected_source_lang":{"code":"ja","name":"Japanese","confidence":0.99},
+            "target_lang":"zh-CN",
+            "cached":true,
+            "alternatives":[
+                {"text":"撑不住了！","tone":"concise","rationale":"Fits tight vertical bubble"},
+                {"text":"快到极限了！","tone":"natural","rationale":"Balanced dramatic tone"}
+            ]
+        })");
+        CHECK(aj.ok && aj.error.empty());
+        NodeAlternativesResult ar = parse_node_alternatives_result(aj.value);
+        CHECK(ar.detected_source_lang == "ja");
+        CHECK(ar.target_lang == "zh-CN");
+        CHECK(ar.cached);
+        CHECK(ar.alternatives.size() == 2u);
+        CHECK(ar.alternatives[0].text == "撑不住了！");
+        CHECK(ar.alternatives[0].tone == "concise");
+        CHECK(ar.alternatives[1].rationale == "Balanced dramatic tone");
+    }
+
+    // 5. Headless StudioApp UI & daemon event integration for refine/alternatives & settings tabs
+    {
+        etch::Context* ctx = etch::create_context({
+            .max_prims_per_frame = 4096u,
+            .headless = true,
+            .respect_reduced_motion = false,
+        });
+        CHECK(ctx != nullptr);
+        if (!ctx) return;
+
+        LaunchOptions opts;
+        opts.demo_mode = true;
+        opts.autostart_daemon = false;
+        opts.width = 1280u;
+        opts.height = 800u;
+
+        StudioApp app;
+        app.init(ctx, nullptr, opts);
+
+        const etch::Vec2 vp{1280.0f, 800.0f};
+        auto step_frame = [&]() {
+            etch::begin_frame(ctx, {.viewport_w = 1280u, .viewport_h = 800u, .dt_seconds = 1.0f / 60.0f});
+            app.tick_and_render(1.0f / 60.0f, vp);
+            etch::end_frame(ctx);
+        };
+
+        step_frame();
+        CHECK(app.state().active_dom.has_value());
+        CHECK(app.state().active_dom->source_lang == "ja");
+        CHECK(app.state().health.translation_style == "natural");
+        CHECK(app.state().health.translation_cache.capacity == 512);
+
+        // Render Settings -> General and Settings -> Performance with new translation controls
+        app.state().active_modal = ActiveModal::Settings;
+        app.state().settings_draft.active_tab = SettingsTab::General;
+        step_frame();
+        app.state().settings_draft.active_tab = SettingsTab::Performance;
+        step_frame();
+        app.state().active_modal = ActiveModal::None;
+
+        // Simulate NodeAlternativesPayload and NodeRefinedPayload for selected bubble
+        const int64_t page_id = app.state().active_dom->summary.id;
+        const std::string node_id = app.state().active_dom->nodes[0].id;
+        app.state().selected_node_idx = 0;
+        app.state().right_tab = RightDockTab::Bubble;
+        app.state().node_assist.reset_for_node(page_id, node_id);
+        app.state().node_assist.open = true;
+        app.state().node_assist.alternatives_request = 77u;
+
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            ev.request_id = 77u;
+            auto& p = ev.payload.emplace<NodeAlternativesPayload>();
+            p.page_id = page_id;
+            p.node_id = node_id;
+            p.result.detected_source_lang = "ja";
+            p.result.target_lang = "zh-CN";
+            p.result.alternatives = {
+                TranslationAlternative{.text = "快停下！", .tone = "concise", .rationale = "Short and urgent"},
+                TranslationAlternative{.text = "快住手吧！", .tone = "colloquial", .rationale = "Natural spoken"},
+            };
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+        CHECK(app.state().node_assist.alternatives_request == 0u);
+        CHECK(app.state().node_assist.alternatives.size() == 2u);
+        CHECK(app.state().node_assist.detected_source_lang == "ja");
+
+        app.state().node_assist.refine_request = 88u;
+        {
+            DaemonEvent ev;
+            ev.ok = true;
+            ev.request_id = 88u;
+            auto& p = ev.payload.emplace<NodeRefinedPayload>();
+            p.page_id = page_id;
+            p.node_id = node_id;
+            p.result.node_id = node_id;
+            p.result.target_text = "别动，快停下！";
+            p.result.detected_source_lang = "ja";
+            p.result.style = "concise";
+            app.bridge().post_event(std::move(ev));
+        }
+        step_frame();
+        CHECK(app.state().node_assist.refine_request == 0u);
+        CHECK(std::string(app.state().node_draft.target_text.data()) == "别动，快停下！");
+        CHECK(app.state().node_draft.dirty);
+
+        app.shutdown();
+        etch::destroy_context(ctx);
+        etch::set_current_context(nullptr);
+    }
+}
+
 }
 
 int main() {
@@ -5138,6 +5357,7 @@ int main() {
     test_setup_ux_welcome_and_settings_controls();
     test_keep_original_and_font_weight_controls();
     test_startup_nonblocking_probe_and_lazy_quality();
+    test_translation_upgrade_controls_and_parsers();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "desktop_core_tests FAILED with %d failure(s)\n", g_failures);
