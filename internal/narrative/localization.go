@@ -266,6 +266,17 @@ func localizationPrompt(lang string, input ScriptLocalizationInput) string {
 结合画面、scene_cue 和紧邻的问答理解动作、潜台词、停顿与语气。分清说话人、受话人和动作执行者，主语不明时自然省略。保留否定、条件、疑问、讽刺和委婉程度。跨气泡的半句话要接得上，不重复上一句。
 遵循人物口吻、自称、关系和敬称，严格使用 glossary 和 required_names 的定名。重叠词条优先匹配完整名称，勿重复补入简称。对白和心声要像人在说话，旁白精炼，招牌符合场景。sfx 根据动作和材质选用拟声或状态词，保持 repeated_pulses 的节拍和长音；同格同声保持一致。
 char_budget_max 仅供参考，不能为省字删义。保留数字、时间、编号和伏字；口语小序数可写成汉字。省略号用“……”，不残留日文假名。target_segments 按自然词组切分，直接拼接为完整译文，不额外加空格。`, chineseWritingSystem(lang), lang)
+		if input.SourceLanguage != "" && input.SourceLanguage != "und" {
+			fmt.Fprintf(&sb, "\n检测到的源语言：%s。", input.SourceLanguage)
+		}
+		if dir := styleDirective(input.TranslationStyle, lang); dir != "" {
+			sb.WriteByte('\n')
+			sb.WriteString(dir)
+		}
+		if ctxDir := contextDirective(input.TranslationContext, lang); ctxDir != "" {
+			sb.WriteByte('\n')
+			sb.WriteString(ctxDir)
+		}
 		if input.AuditMode {
 			sb.WriteString("\n精校 draft_translation：逐句核对原文与上下文，修正误译、翻译腔和称谓漂移，保留准确自然的译文。")
 		}
@@ -277,6 +288,17 @@ char_budget_max 仅供参考，不能为省字删义。保留数字、时间、�
 Return only the requested nodes, in order, with their exact page badges. Use page_script, artwork, scene cues, preceding dialogue and next-page preview for context. Keep each line's meaning with its own badge. Connect split sentences without borrowing or repeating neighboring text.
 Distinguish speaker, listener and actor. Preserve negation, conditions, irony, register and the force of short replies. Follow character voice, relations, glossary and required_names. Prefer the full name for overlapping terms; do not append its short form. Match role and sound rhythm. Preserve quantities and masking marks.
 Use char_budget_max as a preference; never drop meaning for space. Split target_segments at natural phrase boundaries. They concatenate verbatim: include all necessary spaces and punctuation.`, lang)
+		if input.SourceLanguage != "" && input.SourceLanguage != "und" {
+			fmt.Fprintf(&sb, "\nDetected source language: %s.", input.SourceLanguage)
+		}
+		if dir := styleDirective(input.TranslationStyle, lang); dir != "" {
+			sb.WriteByte('\n')
+			sb.WriteString(dir)
+		}
+		if ctxDir := contextDirective(input.TranslationContext, lang); ctxDir != "" {
+			sb.WriteByte('\n')
+			sb.WriteString(ctxDir)
+		}
 		if input.AuditMode {
 			sb.WriteString("\nReview each draft against its source, preserving accurate idiomatic lines.")
 		}

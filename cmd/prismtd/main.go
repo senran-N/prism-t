@@ -213,6 +213,12 @@ func runTranslate(args []string) error {
 	resume := fs.Bool("resume", false, "Resume directory translation by skipping pages already completed in DB (implies --stream)")
 	continueOnError := fs.Bool("continue-on-error", false, "Log per-page errors and continue translating remaining pages in stream mode")
 	fs.BoolVar(&cfg.PreserveArtText, "preserve-art-text", cfg.PreserveArtText, "Leave decorative body tattoos, clothing prints, and in-art pattern text untouched to preserve artwork aesthetics")
+	fs.Func("style", "Translation tone/style preset (natural, faithful, concise, literary, colloquial, formal, technical)", func(raw string) error {
+		var err error
+		cfg.TranslationStyle, err = config.ValidateTranslationStyle(raw)
+		return err
+	})
+	fs.StringVar(&cfg.TranslationContext, "context", cfg.TranslationContext, "Optional domain/genre/style context hint for translation")
 	fs.Func("device", "Compute device (auto, cpu, gpu, cuda, dml)", func(raw string) error { var err error; cfg.Device, err = config.ValidateDevice(raw); return err })
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
 	fs.StringVar(&cfg.EngineURL, "engine-url", cfg.EngineURL, "Local prism-t-engine URL")
@@ -749,13 +755,30 @@ func runGlossary(args []string) error {
 	cfg := config.Default()
 	fs := flag.NewFlagSet("glossary", flag.ContinueOnError)
 	workTitle := fs.String("work", "", "Work title (required)")
-	importPath := fs.String("import", "", "JSON file of glossary entries [{source_term, target_term, ruby_override, notes}]")
+	importPath := fs.String("import", "", "File of glossary entries to import (JSON, CSV, or TSV)")
+	exportPath := fs.String("export", "", "Optional destination file path to export glossary (JSON, CSV, or TSV)")
+	format := fs.String("format", "", "Glossary format (json, csv, tsv; inferred from file extension when omitted)")
+	replace := fs.Bool("replace", false, "Replace existing work glossary entries during --import")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite WAL database")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*workTitle) == "" {
 		return apperr.New(http.StatusBadRequest, "", "--work is required")
+	}
+
+	inferFormat := func(path, explicit string) (string, error) {
+		if strings.TrimSpace(explicit) != "" {
+			return narrative.NormalizeGlossaryFormat(explicit)
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".csv":
+			return "csv", nil
+		case ".tsv":
+			return "tsv", nil
+		default:
+			return "json", nil
+		}
 	}
 
 	st, err := store.Open(cfg.DBPath)
@@ -771,21 +794,23 @@ func runGlossary(args []string) error {
 	}
 
 	if *importPath != "" {
+		fmtName, err := inferFormat(*importPath, *format)
+		if err != nil {
+			return apperr.New(http.StatusBadRequest, "", err.Error())
+		}
 		raw, err := os.ReadFile(*importPath)
 		if err != nil {
 			return err
 		}
-		var terms []store.GlossaryTerm
-		if err := json.Unmarshal(raw, &terms); err != nil {
+		terms, err := narrative.ParseGlossary(raw, fmtName)
+		if err != nil {
+			return apperr.New(http.StatusBadRequest, "", err.Error())
+		}
+		imported, err := st.ImportGlossaryTerms(ctx, work.ID, terms, *replace)
+		if err != nil {
 			return err
 		}
-		for _, t := range terms {
-			t.WorkID = work.ID
-			if err := st.UpsertGlossaryTerm(ctx, t); err != nil {
-				return err
-			}
-		}
-		fmt.Printf("Imported %d glossary entries into %q (work_id=%d)\n", len(terms), work.Title, work.ID)
+		fmt.Printf("Imported %d glossary entries (%s) into %q (work_id=%d)\n", imported, fmtName, work.Title, work.ID)
 		return nil
 	}
 
@@ -793,9 +818,23 @@ func runGlossary(args []string) error {
 	if err != nil {
 		return err
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(terms)
+	fmtName, err := inferFormat(*exportPath, *format)
+	if err != nil {
+		return apperr.New(http.StatusBadRequest, "", err.Error())
+	}
+	data, _, err := narrative.ExportGlossary(terms, fmtName)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*exportPath) != "" {
+		if err := writeFileAtomic(*exportPath, data); err != nil {
+			return err
+		}
+		fmt.Printf("Exported %d glossary entries (%s) to %s\n", len(terms), fmtName, *exportPath)
+		return nil
+	}
+	_, err = os.Stdout.Write(data)
+	return err
 }
 
 func runStats(args []string) error {

@@ -230,6 +230,7 @@ type PageDOM struct {
 	Width               int                  `json:"width"`
 	Height              int                  `json:"height"`
 	FormatProfile       string               `json:"format_profile"`
+	SourceLang          string               `json:"source_lang,omitempty"`
 	TargetLang          string               `json:"target_lang,omitempty"`
 	IsColor             bool                 `json:"is_color"`
 	PaperTintRGB        []int                `json:"paper_tint_rgb"`

@@ -170,10 +170,11 @@ func (s *Server) handleTranslateSingleBox(w http.ResponseWriter, r *http.Request
 	}
 	n := tempDOM.Nodes[0]
 	writeJSON(w, http.StatusOK, map[string]any{
-		"is_text":         true,
-		"source_text":     n.SourceText,
-		"target_text":     n.TargetText,
-		"target_segments": n.TargetSegments,
+		"is_text":              true,
+		"source_text":          n.SourceText,
+		"target_text":          n.TargetText,
+		"target_segments":      n.TargetSegments,
+		"detected_source_lang": narrative.DetectSourceLanguage(n.SourceText),
 	})
 }
 

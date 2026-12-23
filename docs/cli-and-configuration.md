@@ -46,6 +46,8 @@ prismtd <command> [flags]
 | `--chapter` | `Chapter 1` | 章节名 |
 | `--profile` | `auto` | 版式配置（`auto`、`manga_rtl`、`webtoon_vertical`、`comic_ltr`） |
 | `--lang` | `zh-CN` | 目标语言（如 `zh-CN`、`zh-TW`、`en`、`ko`） |
+| `--style` | `natural` | 翻译风格/语域预设（`natural`、`faithful`、`concise`、`literary`、`colloquial`、`formal`、`technical`） |
+| `--context` | `""` | 可选作品/场景/领域上下文提示，用于引导术语与语气选择 |
 | `--analyze-only` | `false` | 仅执行去字修复与版面反编译，不调用 LLM |
 | `--psd` | `false` | 输出目录模式下同步为每页生成分层 `.psd` |
 | `--stream` | `false` | 目录流式逐页翻译，恒定内存并逐页立即原子写盘 |
@@ -73,7 +75,7 @@ prismtd <command> [flags]
 
 - `prismtd export --page-id <ID> --out ./page.psd`：导出单页原生多图层 `.psd`。
 - `prismtd export --work-id <ID> --out ./work.cbz`（或传目录路径批量导出 `.psd`）。
-- `prismtd glossary --work "<作品名>" [--import ./terms.json]`：JSON 格式为 `[{"source_term":"...","target_term":"...","ruby_override":"...","notes":"..."}]`。
+- `prismtd glossary --work "<作品名>" [--import ./terms.json] [--export ./terms.csv] [--format json|csv|tsv] [--replace]`：支持 JSON（数组或 `{"terms":[...]}`）、CSV、TSV 导入导出；默认合并更新，传 `--replace` 原子替换该作品全部术语。
 - `prismtd stats [--db ./data/prism_t.db]`：输出 JSON 统计摘要。
 
 ---
@@ -121,6 +123,9 @@ Windows 下可通过 `start-studio.bat` 或 `scripts/start-studio.ps1` 启动桌
 | `PRISM_T_AUTO_ENGINE` | `true` | 是否由 `prismtd` 自动拉起并监督 `prism-t-engine` |
 | `PRISM_T_DEVICE` | `auto` | 计算设备（`auto` / `cpu` / `gpu` / `cuda` / `dml`） |
 | `PRISM_T_TARGET_LANG` | `zh-CN` | 默认目标语言 |
+| `PRISM_T_TRANSLATION_STYLE` | `natural` | 默认翻译风格预设（`natural`、`faithful`、`concise`、`literary`、`colloquial`、`formal`、`technical`） |
+| `PRISM_T_TRANSLATION_CONTEXT` | `""` | 默认领域/作品背景上下文提示（最多 2000 字符） |
+| `PRISM_T_TRANSLATION_CACHE_SIZE` | `512` | 文本翻译/改写/备选译文的 LRU 缓存容量（`0` 表示禁用，最大 `10000`） |
 | `PRISM_T_LLM_BASE_URL` | `""` | OpenAI 兼容 Chat Completions Base URL |
 | `PRISM_T_LLM_API_KEY` | `""` | LLM API 密钥 |
 | `PRISM_T_LLM_MODEL` | `gpt-4o-mini` | LLM 模型名称 |

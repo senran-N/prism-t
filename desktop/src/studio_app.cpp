@@ -200,6 +200,7 @@ void populate_demo_raw_dom(PageDomModel& dom) {
     root.set("width", dom.width);
     root.set("height", dom.height);
     root.set("format_profile", dom.format_profile);
+    if (!dom.source_lang.empty()) root.set("source_lang", dom.source_lang);
     root.set("target_lang", dom.target_lang);
     root.set("is_color", dom.is_color);
     root.set("is_spread", dom.is_spread);
@@ -607,6 +608,15 @@ void StudioApp::load_demo_workspace() {
     state_.health.llm_vision = true;
     state_.health.llm_reasoning_effort = "medium";
     state_.health.default_target_lang = "zh-CN";
+    state_.health.translation_style = "natural";
+    state_.health.translation_cache = TranslationCacheStats{
+        .entries = 12,
+        .capacity = 512,
+        .hits = 48,
+        .misses = 12,
+        .deduped = 5,
+        .evictions = 0,
+    };
     state_.health.gpu_name = "RTX 4090 (24GB)";
     state_.health.vram_total_mb = 24564;
     state_.health.cuda_available = true;
@@ -704,6 +714,7 @@ void StudioApp::load_demo_workspace() {
     dom.nodes[2].char_budget_max = 22;
     dom.nodes[3].char_budget_min = 3;
     dom.nodes[3].char_budget_max = 8;
+    dom.source_lang = "ja";
     populate_demo_raw_dom(dom);
     state_.active_dom = std::move(dom);
 
@@ -1834,6 +1845,57 @@ void StudioApp::handle_daemon_event_(DaemonEvent&& ev) {
             }
             push_toast_(tr_cstr(lang, "识字框已变更，请重新识字", "Region changed. Run OCR again."), {}, ToastLevel::Warn);
         },
+        [&](NodeRefinedPayload& p) {
+            if (ev.request_id != state_.node_assist.refine_request) return;
+            state_.node_assist.refine_request = 0;
+            if (!ev.ok) {
+                state_.node_assist.error = ev.error.empty()
+                    ? tr_cstr(lang, "AI 润色失败", "Refinement failed")
+                    : ev.error;
+                push_toast_(tr_cstr(lang, "AI 润色失败", "Refinement Failed"), state_.node_assist.error, ToastLevel::Error);
+                return;
+            }
+            state_.node_assist.error.clear();
+            if (!p.result.detected_source_lang.empty()) {
+                state_.node_assist.detected_source_lang = p.result.detected_source_lang;
+                if (state_.active_dom && state_.active_dom->summary.id == p.page_id && state_.active_dom->source_lang.empty()) {
+                    state_.active_dom->source_lang = p.result.detected_source_lang;
+                }
+            }
+            const TextNodeView* cur = current_node_();
+            if (state_.active_dom && state_.active_dom->summary.id == p.page_id && cur && cur->id == p.node_id &&
+                !p.result.target_text.empty()) {
+                if (state_.node_draft.target_text.size() < p.result.target_text.size() + 4096u) {
+                    state_.node_draft.target_text.resize(p.result.target_text.size() + 4096u);
+                }
+                copy_str_to_buf(p.result.target_text, state_.node_draft.target_text.data(), state_.node_draft.target_text.size());
+                state_.node_draft.dirty = true;
+                push_toast_(tr_cstr(lang, "译文已润色（待提交）", "Translation Refined (Unsaved)"),
+                            p.result.target_text, ToastLevel::Info);
+            }
+        },
+        [&](NodeAlternativesPayload& p) {
+            if (ev.request_id != state_.node_assist.alternatives_request) return;
+            state_.node_assist.alternatives_request = 0;
+            if (!ev.ok) {
+                state_.node_assist.error = ev.error.empty()
+                    ? tr_cstr(lang, "获取备选译文失败", "Failed to fetch alternatives")
+                    : ev.error;
+                push_toast_(tr_cstr(lang, "获取备选译文失败", "Alternatives Failed"), state_.node_assist.error, ToastLevel::Error);
+                return;
+            }
+            state_.node_assist.error.clear();
+            state_.node_assist.alternatives = std::move(p.result.alternatives);
+            if (!p.result.detected_source_lang.empty()) {
+                state_.node_assist.detected_source_lang = p.result.detected_source_lang;
+                if (state_.active_dom && state_.active_dom->summary.id == p.page_id && state_.active_dom->source_lang.empty()) {
+                    state_.active_dom->source_lang = p.result.detected_source_lang;
+                }
+            }
+            if (state_.node_assist.alternatives.empty()) {
+                state_.node_assist.error = tr_cstr(lang, "未生成备选译文", "No alternative phrasings returned");
+            }
+        },
         [&](PageDeletedPayload& p) {
             if (!ev.ok) {
                 push_toast_(tr_cstr(lang, "删除页面失败", "Delete Page Failed"), ev.error, ToastLevel::Error);
@@ -2584,6 +2646,7 @@ void StudioApp::clear_page_view_() {
     state_.undo_stack.clear();
     state_.selected_node_idx = -1;
     state_.node_draft.clear();
+    state_.node_assist.reset_for_node(0, {});
     state_.page_image_request = 0;
     state_.page_detail_request = 0;
     state_.page_image_error.clear();
@@ -2724,6 +2787,11 @@ void StudioApp::step_page_(int delta) {
 void StudioApp::select_node_(int node_idx) noexcept {
     state_.selected_node_idx = state_.active_dom && node_idx >= 0 &&
         static_cast<size_t>(node_idx) < state_.active_dom->nodes.size() ? node_idx : -1;
+    if (const TextNodeView* cur = current_node_(); cur && state_.active_dom) {
+        state_.node_assist.reset_for_node(state_.active_dom->summary.id, cur->id);
+    } else {
+        state_.node_assist.reset_for_node(0, {});
+    }
     sync_node_draft_if_needed_();
 }
 
@@ -2957,6 +3025,79 @@ void StudioApp::retranslate_active_page_() {
     }
     const auto& page = *state_.active_dom;
     state_.retranslate_request = bridge_.retranslate_page(page.summary.id, page.target_lang, page.revision);
+}
+
+void StudioApp::refine_selected_node_(std::string_view instruction_override, std::string_view style_override) {
+    const TextNodeView* node = current_node_();
+    if (!state_.active_dom || !node || node->id.empty()) return;
+    auto& na = state_.node_assist;
+    na.reset_for_node(state_.active_dom->summary.id, node->id);
+    const std::string instr = !instruction_override.empty()
+        ? std::string(instruction_override)
+        : std::string(na.instruction);
+    if (state_.demo_mode) {
+        std::string refined = state_.node_draft.target_text.data();
+        if (refined.empty()) refined = node->target_text;
+        if (style_override == "concise") {
+            refined = (state_.ui_lang == UiLang::Zh) ? "边界线已破，全员迎击！" : "Border breached — engage!";
+        } else if (style_override == "colloquial") {
+            refined = (state_.ui_lang == UiLang::Zh) ? "糟了，边界线裂开了！快上！" : "Uh oh, the border's cracking! Move!";
+        } else if (!instr.empty()) {
+            refined += (state_.ui_lang == UiLang::Zh) ? "（已按指令润色）" : " (refined)";
+        }
+        auto& buf = state_.node_draft.target_text;
+        if (buf.size() < refined.size() + 2048u) buf.resize(refined.size() + 4096u);
+        copy_str_to_buf(refined, buf.data(), buf.size());
+        state_.node_draft.dirty = true;
+        na.error.clear();
+        push_toast_(tr_cstr(state_.ui_lang, "AI 润色完成（演示）", "Refined (Demo)"), refined, ToastLevel::Success);
+        return;
+    }
+    na.error.clear();
+    na.refine_request = bridge_.refine_node(
+        state_.active_dom->summary.id,
+        node->id,
+        instr,
+        std::string(style_override),
+        state_.active_dom->target_lang,
+        state_.health.llm_timeout_seconds);
+}
+
+void StudioApp::fetch_selected_node_alternatives_() {
+    const TextNodeView* node = current_node_();
+    if (!state_.active_dom || !node || node->id.empty()) return;
+    auto& na = state_.node_assist;
+    na.reset_for_node(state_.active_dom->summary.id, node->id);
+    na.open = true;
+    if (state_.demo_mode) {
+        na.detected_source_lang = state_.active_dom->source_lang.empty() ? "ja" : state_.active_dom->source_lang;
+        na.error.clear();
+        na.alternatives = {
+            TranslationAlternative{
+                .text = "边界线撑不住了——全员准备迎击！",
+                .tone = "natural",
+                .rationale = "自然流畅的漫画热血对话语气",
+            },
+            TranslationAlternative{
+                .text = "边界线要破了，快迎战！",
+                .tone = "concise",
+                .rationale = "字数更紧凑，适合窄气泡竖排",
+            },
+            TranslationAlternative{
+                .text = "界线即将崩裂，即刻迎敌。",
+                .tone = "literary",
+                .rationale = "更具史诗感的书面表达",
+            },
+        };
+        return;
+    }
+    na.error.clear();
+    na.alternatives_request = bridge_.fetch_node_alternatives(
+        state_.active_dom->summary.id,
+        node->id,
+        3,
+        state_.active_dom->target_lang,
+        state_.health.llm_timeout_seconds);
 }
 
 void StudioApp::open_folder_import_dialog_() {

@@ -118,6 +118,48 @@ func (s *Store) DeleteGlossaryTerm(ctx context.Context, workID, termID int64) er
 	return requireMatch(res, err)
 }
 
+// ImportGlossaryTerms atomically upserts terms for workID, optionally clearing existing terms first when replace is true.
+func (s *Store) ImportGlossaryTerms(ctx context.Context, workID int64, terms []GlossaryTerm, replace bool) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if replace {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM glossary_terms WHERE work_id = ?`, workID); err != nil {
+			return 0, err
+		}
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO glossary_terms(work_id, source_term, target_term, ruby_override, notes)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(work_id, source_term) DO UPDATE SET
+			target_term = excluded.target_term,
+			ruby_override = excluded.ruby_override,
+			notes = excluded.notes
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	imported := 0
+	for _, t := range terms {
+		src := strings.TrimSpace(t.SourceTerm)
+		tgt := strings.TrimSpace(t.TargetTerm)
+		if src == "" || tgt == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, workID, src, tgt, strings.TrimSpace(t.RubyOverride), strings.TrimSpace(t.Notes)); err != nil {
+			return 0, err
+		}
+		imported++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return imported, nil
+}
+
 // InsertAutoGlossaryTermIfAbsent records an automatically discovered term only
 // when no manual or previously recorded glossary entry exists for SourceTerm.
 func (s *Store) InsertAutoGlossaryTermIfAbsent(ctx context.Context, t GlossaryTerm) error {

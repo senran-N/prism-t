@@ -197,3 +197,38 @@ func TestCLIEndpointOverrideUsesOnlyAMatchingCredential(t *testing.T) {
 		t.Fatal("the explicitly configured environment endpoint did not receive its own key")
 	}
 }
+
+func TestTranslationStyleContextAndCacheSettings(t *testing.T) {
+	t.Setenv("PRISM_T_TRANSLATION_STYLE", "literary")
+	t.Setenv("PRISM_T_TRANSLATION_CONTEXT", "Medieval fantasy")
+	t.Setenv("PRISM_T_TRANSLATION_CACHE_SIZE", "256")
+
+	cfg := Default()
+	if cfg.TranslationStyle != "literary" || cfg.TranslationContext != "Medieval fantasy" || cfg.TranslationCacheSize != 256 {
+		t.Fatalf("unexpected env-loaded translation settings: %+v", cfg)
+	}
+
+	rs := SettingsFromConfig(cfg)
+	rs.TranslationStyle = "invalid-style"
+	if err := ApplyRuntimeSettings(&cfg, rs); err == nil {
+		t.Fatal("expected error for invalid translation_style")
+	}
+
+	rs = SettingsFromConfig(cfg)
+	rs.TranslationCacheSize = 20000
+	if err := ApplyRuntimeSettings(&cfg, rs); err == nil {
+		t.Fatal("expected error for out-of-range translation_cache_size")
+	}
+
+	rs = SettingsFromConfig(cfg)
+	rs.TranslationStyle = "concise"
+	rs.TranslationContext = "Fast-paced action"
+	rs.TranslationCacheSize = 1024
+	if err := ApplyRuntimeSettings(&cfg, rs); err != nil {
+		t.Fatalf("ApplyRuntimeSettings failed: %v", err)
+	}
+	if cfg.TranslationStyle != "concise" || cfg.TranslationContext != "Fast-paced action" || cfg.TranslationCacheSize != 1024 {
+		t.Fatalf("applied settings mismatch: %+v", cfg)
+	}
+}
+

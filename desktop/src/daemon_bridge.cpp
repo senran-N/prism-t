@@ -48,6 +48,23 @@ std::vector<uint8_t> string_to_bytes(const std::string& s) {
     return std::vector<uint8_t>(s.begin(), s.end());
 }
 
+std::string url_encode_path_segment(std::string_view s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0Fu]);
+            out.push_back(kHex[c & 0x0Fu]);
+        }
+    }
+    return out;
+}
+
 #ifdef _WIN32
 std::wstring utf8_to_wide_path(std::string_view s) {
     if (s.empty()) return {};
@@ -1136,6 +1153,86 @@ uint32_t DaemonBridge::translate_box(
     }};
     vision_cv_.notify_one();
     return id;
+}
+
+uint32_t DaemonBridge::refine_node(
+    int64_t page_id,
+    std::string node_id,
+    std::string instruction,
+    std::string style,
+    std::string target_lang,
+    int timeout_seconds)
+{
+    JsonValue body_json = JsonValue::object();
+    if (!instruction.empty()) body_json.set("instruction", std::move(instruction));
+    if (!style.empty()) body_json.set("style", std::move(style));
+    if (!target_lang.empty()) body_json.set("target_lang", std::move(target_lang));
+    const std::string body = body_json.dump();
+    const int timeout_ms = (std::clamp(timeout_seconds, 15, 1800) + 30) * 1000;
+
+    return enqueue([this, page_id, node_id = std::move(node_id), body, timeout_ms](HttpClient& http, uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<NodeRefinedPayload>();
+        payload.page_id = page_id;
+        payload.node_id = node_id;
+
+        const std::string url = "/api/v1/pages/" + std::to_string(page_id) + "/nodes/" +
+                                url_encode_path_segment(node_id) + "/refine";
+        const auto r = http.post_json(url, body, timeout_ms);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "refine node failed", &ev.error_code);
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid refine response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        payload.result = parse_node_refine_result(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
+}
+
+uint32_t DaemonBridge::fetch_node_alternatives(
+    int64_t page_id,
+    std::string node_id,
+    int count,
+    std::string target_lang,
+    int timeout_seconds)
+{
+    JsonValue body_json = JsonValue::object();
+    if (count >= 2 && count <= 5) body_json.set("count", count);
+    if (!target_lang.empty()) body_json.set("target_lang", std::move(target_lang));
+    const std::string body = body_json.dump();
+    const int timeout_ms = (std::clamp(timeout_seconds, 15, 1800) + 30) * 1000;
+
+    return enqueue([this, page_id, node_id = std::move(node_id), body, timeout_ms](HttpClient& http, uint32_t req_id) {
+        DaemonEvent ev;
+        auto& payload = ev.payload.emplace<NodeAlternativesPayload>();
+        payload.page_id = page_id;
+        payload.node_id = node_id;
+
+        const std::string url = "/api/v1/pages/" + std::to_string(page_id) + "/nodes/" +
+                                url_encode_path_segment(node_id) + "/alternatives";
+        const auto r = http.post_json(url, body, timeout_ms);
+        if (!r.ok()) {
+            ev.error = extract_http_error(r, "alternatives failed", &ev.error_code);
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        const auto parsed = parse_json(r.body);
+        if (!parsed.ok) {
+            ev.error = "invalid alternatives response JSON: " + parsed.error;
+            post_event_with_id(req_id, std::move(ev));
+            return;
+        }
+        payload.result = parse_node_alternatives_result(parsed.value);
+        ev.ok = true;
+        post_event_with_id(req_id, std::move(ev));
+    });
 }
 
 uint32_t DaemonBridge::delete_page(int64_t page_id) {

@@ -220,6 +220,15 @@ HealthInfo parse_health(const JsonValue& j) {
     h.llm_timeout_seconds = std::clamp(j.get_int("llm_timeout_seconds", 300), 15, 1800);
     h.llm_reasoning_effort = j.get_string("llm_reasoning_effort", "omit");
     h.default_target_lang = j.get_string("default_target_lang", "zh-CN");
+    h.translation_style = j.get_string("translation_style", "natural");
+    if (const JsonValue* tc = j.find("translation_cache"); tc && tc->is_object()) {
+        h.translation_cache.entries = tc->get_int("entries", 0);
+        h.translation_cache.capacity = tc->get_int("capacity", 0);
+        h.translation_cache.hits = tc->get_int64("hits", 0);
+        h.translation_cache.misses = tc->get_int64("misses", 0);
+        h.translation_cache.deduped = tc->get_int64("deduped", 0);
+        h.translation_cache.evictions = tc->get_int64("evictions", 0);
+    }
 
     const JsonValue& eng = j.at("engine");
     const JsonValue& hw = eng.at("hardware");
@@ -381,6 +390,7 @@ PageDomModel PageDomModel::parse_from_page_dom_response(const JsonValue& resp) {
     model.width = d.get_int("width", model.summary.width);
     model.height = d.get_int("height", model.summary.height);
     model.format_profile = d.get_string("format_profile", model.summary.format_profile);
+    model.source_lang = d.get_string("source_lang");
     model.target_lang = d.get_string("target_lang");
     model.is_color = d.get_bool("is_color", false);
     model.is_spread = d.get_bool("is_spread", false);
@@ -918,6 +928,9 @@ RuntimeSettings parse_runtime_settings(const JsonValue& j) {
     s.llm_vision_audit = j.get_bool("llm_vision_audit", false);
     s.preserve_art_text = j.get_bool("preserve_art_text", false);
     s.llm_batch_size = j.get_int("llm_batch_size", 32);
+    s.translation_style = j.get_string("translation_style", "natural");
+    s.translation_context = j.get_string("translation_context");
+    s.translation_cache_size = j.get_int("translation_cache_size", 512);
     return s;
 }
 
@@ -961,6 +974,12 @@ TestLlmOutcome parse_test_llm_outcome(const JsonValue& j) {
     return o;
 }
 
+static std::string parse_detected_lang_code(const JsonValue& v) {
+    if (v.is_string()) return v.as_string();
+    if (v.is_object()) return v.get_string("code");
+    return {};
+}
+
 TranslateBoxResult parse_translate_box_result(const JsonValue& j) {
     TranslateBoxResult r;
     if (!j.is_object()) return r;
@@ -968,6 +987,42 @@ TranslateBoxResult parse_translate_box_result(const JsonValue& j) {
     r.source_text = j.get_string("source_text");
     r.target_text = j.get_string("target_text");
     r.target_segments = parse_string_list(j.at("target_segments"));
+    r.detected_source_lang = parse_detected_lang_code(j.at("detected_source_lang"));
+    return r;
+}
+
+NodeRefineResult parse_node_refine_result(const JsonValue& j) {
+    NodeRefineResult r;
+    if (!j.is_object()) return r;
+    r.node_id = j.get_string("node_id");
+    r.source_text = j.get_string("source_text");
+    r.previous_target_text = j.get_string("previous_target_text");
+    r.target_text = j.get_string("target_text");
+    r.target_segments = parse_string_list(j.at("target_segments"));
+    r.detected_source_lang = parse_detected_lang_code(j.at("detected_source_lang"));
+    r.style = j.get_string("style");
+    return r;
+}
+
+NodeAlternativesResult parse_node_alternatives_result(const JsonValue& j) {
+    NodeAlternativesResult r;
+    if (!j.is_object()) return r;
+    r.detected_source_lang = parse_detected_lang_code(j.at("detected_source_lang"));
+    r.target_lang = j.get_string("target_lang");
+    r.cached = j.get_bool("cached", false);
+    if (const JsonValue* alts = j.find("alternatives"); alts && alts->is_array()) {
+        r.alternatives.reserve(alts->size());
+        for (const auto& item : alts->as_array()) {
+            if (!item.is_object()) continue;
+            TranslationAlternative alt;
+            alt.text = item.get_string("text");
+            alt.tone = item.get_string("tone");
+            alt.rationale = item.get_string("rationale");
+            if (!alt.text.empty()) {
+                r.alternatives.push_back(std::move(alt));
+            }
+        }
+    }
     return r;
 }
 

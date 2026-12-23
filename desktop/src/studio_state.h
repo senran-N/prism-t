@@ -159,6 +159,10 @@ inline constexpr std::array<const char*, 5> kReasoningEfforts = {
     "omit", "none", "low", "medium", "high",
 };
 
+inline constexpr std::array<const char*, 7> kTranslationStyles = {
+    "natural", "faithful", "concise", "literary", "colloquial", "formal", "technical",
+};
+
 inline void copy_str_to_buf(std::string_view src, char* dst, size_t cap) noexcept {
     if (!dst || cap == 0u) return;
     const size_t n = std::min(src.size(), cap - 1u);
@@ -501,6 +505,9 @@ struct SettingsDraft {
     bool llm_prepass = false;
     bool llm_audit = false;
     bool preserve_art_text = false;
+    int translation_style_idx = 0;
+    char translation_context[2048] = {};
+    int translation_cache_size = 512;
     bool clear_api_key = false;
     char server_url[256] = "http://127.0.0.1:3090";
     char admin_token[256] = {};
@@ -542,6 +549,9 @@ struct SettingsDraft {
         llm_prepass = b.settings.llm_source_prepass;
         llm_audit = b.settings.llm_vision_audit;
         preserve_art_text = b.settings.preserve_art_text;
+        translation_style_idx = find_cstr_index(kTranslationStyles.data(), kTranslationStyles.size(), b.settings.translation_style, 0);
+        copy_str_to_buf(b.settings.translation_context, translation_context, sizeof(translation_context));
+        translation_cache_size = std::clamp(b.settings.translation_cache_size, 0, 4096);
         clear_api_key = false;
         preset_idx = -1;
         loaded = true;
@@ -570,6 +580,11 @@ struct SettingsDraft {
         set_changed("llm_vision_audit", llm_audit, prior.llm_vision_audit);
         set_changed("preserve_art_text", preserve_art_text, prior.preserve_art_text);
         set_changed("llm_batch_size", std::clamp(batch_size, 1, 64), prior.llm_batch_size);
+        const int clamped_style = std::clamp(translation_style_idx, 0, static_cast<int>(kTranslationStyles.size()) - 1);
+        const std::string prior_style = prior.translation_style.empty() ? std::string("natural") : prior.translation_style;
+        set_changed("translation_style", std::string(kTranslationStyles[static_cast<size_t>(clamped_style)]), prior_style);
+        set_changed("translation_context", std::string(translation_context), prior.translation_context.substr(0, sizeof(translation_context) - 1));
+        set_changed("translation_cache_size", std::clamp(translation_cache_size, 0, 4096), prior.translation_cache_size);
         if (preset_idx >= 0 && static_cast<size_t>(preset_idx) < bundle.local_presets.size()) {
             const auto& preset = bundle.local_presets[static_cast<size_t>(preset_idx)];
             if (preset.base_url == llm_base_url) {
@@ -729,6 +744,34 @@ struct CommandPaletteState {
     bool focus_input_next = false;
 };
 
+struct NodeAssistState {
+    bool open = false;
+    int64_t page_id = 0;
+    std::string node_id;
+    char instruction[256] = {};
+    uint32_t refine_request = 0;
+    uint32_t alternatives_request = 0;
+    std::vector<TranslationAlternative> alternatives;
+    std::string detected_source_lang;
+    std::string error;
+
+    void reset_results() {
+        refine_request = 0;
+        alternatives_request = 0;
+        alternatives.clear();
+        detected_source_lang.clear();
+        error.clear();
+    }
+
+    void reset_for_node(int64_t next_page_id, std::string next_node_id) {
+        if (page_id == next_page_id && node_id == next_node_id) return;
+        page_id = next_page_id;
+        node_id = std::move(next_node_id);
+        instruction[0] = '\0';
+        reset_results();
+    }
+};
+
 struct WorkRenameState {
     int64_t work_id = 0;
     char title_buf[256] = {};
@@ -877,6 +920,7 @@ struct StudioState {
     ImportDraft& file_draft() { return page == StudioPage::Read ? reading.local : import_draft; }
     SourceProbeDraft source_draft;
     PersonasDraft personas_draft;
+    NodeAssistState node_assist;
     CommandPaletteState palette_state;
     WorkRenameState work_rename;
 

@@ -1417,8 +1417,8 @@ void StudioApp::render_bubble_tab_() {
     etch::BoxDesc meta_card = {};
     meta_card.axis = etch::Axis::Col;
     meta_card.width = etch::Sizing::grow();
-    meta_card.padding = etch::Padding::all(11.0f);
-    meta_card.gap = 7.0f;
+    meta_card.padding = etch::Padding::xy(10.0f, 8.0f);
+    meta_card.gap = 5.0f;
     meta_card.background = palette_.surface;
     meta_card.border_color = palette_.border_strong;
     meta_card.border_width = 1.0f;
@@ -1487,8 +1487,17 @@ void StudioApp::render_bubble_tab_() {
         .letter_spacing = 0.5f,
     });
     etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+    const std::string& src_lang_code =
+        (!state_.node_assist.detected_source_lang.empty() && state_.node_assist.node_id == node->id)
+            ? state_.node_assist.detected_source_lang
+            : state_.active_dom->source_lang;
+    if (!src_lang_code.empty()) {
+        const std::string lang_lbl = (lang == UiLang::Zh ? "源语: " : "SRC: ") + src_lang_code;
+        comic_badge(to_etch_str(lang_lbl), with_alpha(palette_.cyan, 26u), palette_.cyan,
+                    with_alpha(palette_.cyan, 115u), fonts_);
+    }
     if (!raw_src.empty() && mini_icon_btn(etch::id("prismt_copy_src"), icons_.copy, palette_.primary, palette_,
-                                          tr_cstr(lang, "复制源文 OCR", "Copy source OCR"))) {
+                                          tr_cstr(lang, "复制源文 OCR", "Copy source OCR"), 18.0f)) {
         SDL_SetClipboardText(raw_src.c_str());
         push_toast_(tr_cstr(lang, "已复制源文", "Source Copied"), raw_src, ToastLevel::Success, 2.2f);
     }
@@ -1571,13 +1580,13 @@ void StudioApp::render_bubble_tab_() {
     });
     if (cur_chars > 0) {
         if (mini_icon_btn(etch::id("prismt_copy_tgt"), icons_.copy, palette_.primary, palette_,
-                          tr_cstr(lang, "复制译文", "Copy translation"))) {
+                          tr_cstr(lang, "复制译文", "Copy translation"), 18.0f)) {
             const std::string tgt_copy(state_.node_draft.target_text.data());
             SDL_SetClipboardText(tgt_copy.c_str());
             push_toast_(tr_cstr(lang, "已复制译文", "Translation Copied"), tgt_copy, ToastLevel::Success, 2.2f);
         }
         if (mini_icon_btn(etch::id("prismt_clear_tgt"), icons_.close, palette_.danger, palette_,
-                          tr_cstr(lang, "清空译文", "Clear translation"))) {
+                          tr_cstr(lang, "清空译文", "Clear translation"), 18.0f)) {
             state_.node_draft.target_text[0] = '\0';
             state_.node_draft.dirty = true;
         }
@@ -1592,7 +1601,7 @@ void StudioApp::render_bubble_tab_() {
         text_buffer.data(),
         static_cast<uint32_t>(std::min<size_t>(text_buffer.size(), UINT32_MAX)),
         tr(lang, "输入本地化漫画台词...", "Enter localized manga dialogue..."),
-        palette_, fonts_, 76.0f);
+        palette_, fonts_, 66.0f);
     td.multiline = true;
     td.word_wrap = true;
     td.font_size_px = 13.0f;
@@ -1609,6 +1618,144 @@ void StudioApp::render_bubble_tab_() {
         .track_color = palette_.chrome,
         .fill_color = budget_col,
     });
+
+    // AI Translation Assist (Refine + Alternatives)
+    if (!node->id.empty() && !node->local_box) {
+        auto& na = state_.node_assist;
+        na.reset_for_node(state_.active_dom->summary.id, node->id);
+        const bool assist_busy = (na.refine_request != 0 || na.alternatives_request != 0);
+
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center, .wrap = true});
+        if (compact_chip(etch::id("prismt_node_alts_btn"),
+                         na.alternatives_request != 0
+                             ? tr(lang, "生成备选中...", "Loading...")
+                             : tr(lang, "备选译文", "Alternatives"),
+                         etch::kInvalidIcon,
+                         !na.alternatives.empty(),
+                         palette_.cyan, palette_, fonts_, 24.0f,
+                         tr_cstr(lang, "为当前台词生成多种语气的备选译文", "Generate alternative phrasings with different tones"))) {
+            if (!assist_busy) fetch_selected_node_alternatives_();
+        }
+        if (compact_chip(etch::id("prismt_node_refine_tog"),
+                         na.refine_request != 0
+                             ? tr(lang, "润色中...", "Refining...")
+                             : tr(lang, "AI 润色", "AI Refine"),
+                         etch::kInvalidIcon,
+                         na.open || na.refine_request != 0,
+                         palette_.primary, palette_, fonts_, 24.0f,
+                         tr_cstr(lang, "按自定义指令或风格润色当前气泡译文", "Refine this bubble's translation with a custom instruction or style"))) {
+            na.open = !na.open;
+        }
+        etch::end_box();
+
+        if (na.open) {
+            etch::begin_box({
+                .axis = etch::Axis::Col,
+                .width = etch::Sizing::grow(),
+                .padding = etch::Padding::all(8.0f),
+                .gap = 6.0f,
+                .background = palette_.chrome,
+                .border_color = palette_.border,
+                .border_width = 1.0f,
+                .radius = etch::Corners::all(7.0f),
+            });
+
+            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
+            auto instr_d = styled_input_desc(
+                etch::id("prismt_node_refine_instr"),
+                na.instruction,
+                static_cast<uint32_t>(sizeof(na.instruction)),
+                tr(lang, "润色指令（如：更口语、更简短）", "Instruction (e.g. punchier, casual)"),
+                palette_, fonts_, 28.0f);
+            instr_d.width = etch::Sizing::grow();
+            instr_d.font_size_px = 12.0f;
+            if (etch::text_input(instr_d).submitted && !assist_busy) {
+                refine_selected_node_();
+            }
+            if (compact_chip(etch::id("prismt_node_refine_go"),
+                             tr(lang, "润色", "Apply"),
+                             etch::kInvalidIcon, true, palette_.primary, palette_, fonts_, 26.0f)) {
+                if (!assist_busy) refine_selected_node_();
+            }
+            etch::end_box();
+
+            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .wrap = true, .row_gap = 4.0f});
+            static constexpr std::array<const char*, 3> kQuickRefineStyles = {"concise", "colloquial", "faithful"};
+            for (size_t q = 0u; q < kQuickRefineStyles.size(); ++q) {
+                if (compact_chip(etch::id_index(etch::id("prismt_node_qrefine"), static_cast<uint32_t>(q)),
+                                 str_sv(tr_translation_style(lang, kQuickRefineStyles[q])),
+                                 etch::kInvalidIcon, false, palette_.impact, palette_, fonts_, 21.0f)) {
+                    if (!assist_busy) refine_selected_node_({}, kQuickRefineStyles[q]);
+                }
+            }
+            etch::end_box();
+
+            if (!na.error.empty()) {
+                etch::text(to_etch_str(na.error), {
+                    .color = palette_.danger,
+                    .font_size_px = 11.0f,
+                    .font_id = fonts_.sans,
+                    .wrap = true,
+                });
+            }
+
+            if (!na.alternatives.empty()) {
+                etch::text(tr(lang, "点击备选译文填入草稿", "Click an alternative to fill draft"), {
+                    .color = palette_.ink_muted,
+                    .font_size_px = 10.0f,
+                    .font_id = fonts_.mono,
+                });
+                for (size_t a = 0u; a < na.alternatives.size(); ++a) {
+                    const auto& alt = na.alternatives[a];
+                    const uint32_t alt_id = etch::id_index(etch::id("prismt_node_alt_card"), static_cast<uint32_t>(a));
+                    const bool alt_hov = etch::hovered(alt_id);
+                    if (alt_hov) etch::set_cursor(etch::Cursor::Hand);
+                    etch::begin_box({
+                        .id = alt_id,
+                        .axis = etch::Axis::Col,
+                        .width = etch::Sizing::grow(),
+                        .padding = etch::Padding::xy(8.0f, 6.0f),
+                        .gap = 3.0f,
+                        .background = alt_hov ? with_alpha(palette_.primary, 16u) : palette_.surface,
+                        .border_color = alt_hov ? palette_.primary : palette_.border_strong,
+                        .border_width = 1.0f,
+                        .radius = etch::Corners::all(6.0f),
+                    });
+                    if (!alt.tone.empty()) {
+                        etch::text(to_etch_str(alt.tone), {
+                            .color = palette_.cyan,
+                            .font_size_px = 9.5f,
+                            .font_id = fonts_.mono,
+                            .wrap = false,
+                        });
+                    }
+                    etch::text(to_etch_str(alt.text), {
+                        .color = palette_.ink,
+                        .font_size_px = 12.0f,
+                        .font_id = fonts_.sans,
+                        .wrap = true,
+                    });
+                    if (!alt.rationale.empty()) {
+                        etch::text(to_etch_str(alt.rationale), {
+                            .color = palette_.ink_muted,
+                            .font_size_px = 10.5f,
+                            .font_id = fonts_.sans,
+                            .wrap = true,
+                        });
+                    }
+                    etch::end_box();
+                    if (etch::clicked(alt_id) && !alt.text.empty()) {
+                        if (text_buffer.size() < alt.text.size() + 4096u) {
+                            text_buffer.resize(alt.text.size() + 4096u);
+                        }
+                        copy_str_to_buf(alt.text, text_buffer.data(), text_buffer.size());
+                        state_.node_draft.dirty = true;
+                    }
+                }
+            }
+            etch::end_box();
+        }
+    }
     etch::end_box();
 
     etch::BoxDesc style_card = {};

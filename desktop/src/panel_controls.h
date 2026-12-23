@@ -88,14 +88,14 @@ inline bool compact_chip(uint32_t id, etch::Str label, uint16_t icon_id, bool ac
 }
 
 inline bool mini_icon_btn(uint32_t id, uint16_t icon_id, etch::Color col, const MangaPalette& p,
-                          const char* tooltip = nullptr) noexcept {
+                          const char* tooltip = nullptr, float size_px = 22.0f) noexcept {
     const bool hov = etch::hovered(id);
     if (hov)
         etch::set_cursor(etch::Cursor::Hand);
     etch::begin_box({
         .id = id,
-        .width = etch::Sizing::fixed(22.0f),
-        .height = etch::Sizing::fixed(22.0f),
+        .width = etch::Sizing::fixed(size_px),
+        .height = etch::Sizing::fixed(size_px),
         .align_x = etch::AlignX::Center,
         .align_y = etch::AlignY::Center,
         .background = hov ? p.subtle_tint : etch::Color::transparent(),
@@ -105,7 +105,8 @@ inline bool mini_icon_btn(uint32_t id, uint16_t icon_id, etch::Color col, const 
         .focusable = true,
     });
     const bool activated = etch::button_behavior(id, tooltip ? etch::str_cstr(tooltip) : etch::Str{});
-    etch::icon({.icon_id = icon_id, .size_px = 12.5f, .color = hov ? col : p.ink_muted});
+    const float glyph_px = size_px <= 19.0f ? 11.0f : 12.5f;
+    etch::icon({.icon_id = icon_id, .size_px = glyph_px, .color = hov ? col : p.ink_muted});
     etch::end_box();
     if (tooltip)
         etch::set_tooltip(id, etch::str_cstr(tooltip));
