@@ -173,7 +173,8 @@ bool comic_button(
     etch::Vec2 viewport = {},
     bool disabled = false,
     float height_px = 30.0f,
-    etch::Str shortcut_hint = {}) noexcept;
+    etch::Str shortcut_hint = {},
+    bool full_width = false) noexcept;
 
 bool comic_pill_tab(
     uint32_t tab_id,

@@ -88,14 +88,14 @@ inline bool compact_chip(uint32_t id, etch::Str label, uint16_t icon_id, bool ac
 }
 
 inline bool mini_icon_btn(uint32_t id, uint16_t icon_id, etch::Color col, const MangaPalette& p,
-                          const char* tooltip = nullptr) noexcept {
+                          const char* tooltip = nullptr, float size_px = 22.0f) noexcept {
     const bool hov = etch::hovered(id);
     if (hov)
         etch::set_cursor(etch::Cursor::Hand);
     etch::begin_box({
         .id = id,
-        .width = etch::Sizing::fixed(22.0f),
-        .height = etch::Sizing::fixed(22.0f),
+        .width = etch::Sizing::fixed(size_px),
+        .height = etch::Sizing::fixed(size_px),
         .align_x = etch::AlignX::Center,
         .align_y = etch::AlignY::Center,
         .background = hov ? p.subtle_tint : etch::Color::transparent(),
@@ -105,7 +105,8 @@ inline bool mini_icon_btn(uint32_t id, uint16_t icon_id, etch::Color col, const 
         .focusable = true,
     });
     const bool activated = etch::button_behavior(id, tooltip ? etch::str_cstr(tooltip) : etch::Str{});
-    etch::icon({.icon_id = icon_id, .size_px = 12.5f, .color = hov ? col : p.ink_muted});
+    const float glyph_px = size_px <= 19.0f ? 11.0f : 12.5f;
+    etch::icon({.icon_id = icon_id, .size_px = glyph_px, .color = hov ? col : p.ink_muted});
     etch::end_box();
     if (tooltip)
         etch::set_tooltip(id, etch::str_cstr(tooltip));
@@ -133,12 +134,32 @@ inline etch::TextInputDesc styled_input_desc(uint32_t id, char* buf, uint32_t ca
     d.background = p.surface;
     d.border_color = p.border_strong;
     d.hover_border_color = p.primary;
-    d.focus_border_color = p.impact;
+    d.focus_border_color = p.primary;
     d.border_width = 1.0f;
     d.focus_border_width = 1.75f;
-    d.radius = etch::Corners::all(7.0f);
+    d.radius = etch::Corners::all(8.0f);
     d.focus_glow_blur = 6.0f;
     return d;
+}
+
+inline void keycap_badge(etch::Str keys, const MangaPalette& p, const StudioFonts& fonts) noexcept {
+    etch::begin_box({
+        .padding = etch::Padding::xy(6.0f, 2.0f),
+        .align_x = etch::AlignX::Center,
+        .align_y = etch::AlignY::Center,
+        .background = p.dark ? p.elevated : p.chrome,
+        .border_color = p.border_strong,
+        .border_width = 1.0f,
+        .radius = etch::Corners::all(5.0f),
+    });
+    etch::text(keys, {
+        .color = p.ink_secondary,
+        .font_size_px = 10.0f,
+        .font_id = fonts.mono,
+        .wrap = false,
+        .opentype_flags = etch::OpenTypeFlag_TabularNums,
+    });
+    etch::end_box();
 }
 
 } // namespace prismt::panel_controls

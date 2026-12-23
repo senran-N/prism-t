@@ -43,6 +43,7 @@ struct ComicCardShadows {
 
 ComicCardShadows comic_card_shadows(const MangaPalette& p, float lift = 1.0f) noexcept;
 void apply_comic_card_shadows(etch::BoxDesc& box, const MangaPalette& p, float lift = 1.0f) noexcept;
+void apply_studio_elevation(etch::BoxDesc& box, const MangaPalette& p, float level = 1.0f) noexcept;
 
 struct StudioFonts {
     uint16_t sans = etch::kFontSans;
@@ -113,6 +114,7 @@ struct StudioIcons {
     uint16_t arrow_up = etch::kInvalidIcon;
     uint16_t arrow_down = etch::kInvalidIcon;
     uint16_t external_link = etch::kInvalidIcon;
+    uint16_t copy = etch::kInvalidIcon;
 };
 
 StudioIcons init_studio_icons(etch::Context* ctx) noexcept;

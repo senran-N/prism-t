@@ -45,7 +45,20 @@ void StudioApp::render_stage_toolbar_() {
     };
     if (two_rows) begin_row();
     const uint32_t kModeHero = etch::id("prismt_stage_mode_hero");
-    const float tab_pad = compact_bar ? 6.0f : 8.5f;
+    const float tab_pad = compact_bar ? 6.0f : 9.0f;
+    etch::begin_box({
+        .axis = etch::Axis::Row,
+        .width = etch::Sizing::fit(),
+        .height = etch::Sizing::fixed(32.0f),
+        .padding = etch::Padding::all(2.0f),
+        .gap = 2.0f,
+        .align_y = etch::AlignY::Center,
+        .background = palette_.chrome,
+        .border_color = palette_.border,
+        .border_width = 1.0f,
+        .radius = etch::Corners::all(9.0f),
+        .continuous_corners = true,
+    });
     if (comic_pill_tab(etch::id("prismt_vm_final"), kModeHero, tr(lang, "成图", "Final"), etch::kInvalidIcon,
                        state_.view_mode == StageViewMode::Final, palette_, fonts_, -1, tab_pad)) {
         set_view_mode(StageViewMode::Final);
@@ -72,6 +85,7 @@ void StudioApp::render_stage_toolbar_() {
         set_view_mode(StageViewMode::OpticalDiff);
     }
     etch::set_tooltip(etch::id("prismt_vm_diff"), tr(lang, "像素差异热力图 (5)", "Optical Diff Heatmap (5)"));
+    etch::end_box();
 
     if (state_.view_mode == StageViewMode::Split) {
         if (compact_chip(etch::id("prismt_slash_deg"), etch::str_lit("10°"), etch::kInvalidIcon,

@@ -1,6 +1,7 @@
 #include "studio_app.h"
 #include "panel_controls.h"
 
+#include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_keycode.h>
 
 #include <algorithm>
@@ -137,22 +138,23 @@ void StudioApp::render_works_tab_() {
         card.padding = etch::Padding::xy(10.0f, 9.0f);
         card.gap = 9.0f;
         card.align_y = etch::AlignY::Center;
-        card.background = active ? palette_.surface : (hov ? palette_.elevated : palette_.surface);
-        card.border_color = active ? (palette_.dark ? palette_.primary : palette_.ink)
+        card.background = active ? (palette_.dark ? palette_.elevated : palette_.surface)
+                                 : (hov ? palette_.elevated : palette_.surface);
+        card.border_color = active ? palette_.primary
                                    : (hov ? palette_.border_strong : palette_.border);
-        card.border_width = active ? 1.5f : 1.0f;
-        card.radius = etch::Corners::all(9.0f);
+        card.border_width = active ? 1.25f : 1.0f;
+        card.radius = etch::Corners::all(10.0f);
         card.continuous_corners = true;
         card.focusable = true;
         if (active) {
-            apply_comic_card_shadows(card, palette_, 0.9f);
+            apply_studio_elevation(card, palette_, 0.65f);
         }
         etch::begin_box(card);
 
         etch::box({
             .width = etch::Sizing::fixed(3.5f),
             .height = etch::Sizing::fixed(36.0f),
-            .background = active ? palette_.impact : palette_.border,
+            .background = active ? palette_.primary : palette_.border,
             .radius = etch::Corners::all(2.0f),
         });
 
@@ -366,15 +368,15 @@ void StudioApp::render_pages_tab_() {
         card.padding = etch::Padding::xy(8.0f, 7.0f);
         card.gap = 9.0f;
         card.align_y = etch::AlignY::Center;
-        card.background = palette_.surface;
-        card.border_color = active ? (palette_.dark ? palette_.impact : palette_.ink)
+        card.background = active ? (palette_.dark ? palette_.elevated : palette_.surface) : palette_.surface;
+        card.border_color = active ? palette_.primary
                                    : (hov ? palette_.border_strong : palette_.border);
-        card.border_width = active ? 1.5f : 1.0f;
-        card.radius = etch::Corners::all(8.0f);
+        card.border_width = active ? 1.25f : 1.0f;
+        card.radius = etch::Corners::all(9.0f);
         card.continuous_corners = true;
         card.focusable = true;
         if (active) {
-            apply_comic_card_shadows(card, palette_, 0.8f);
+            apply_studio_elevation(card, palette_, 0.6f);
         }
         etch::begin_box(card);
 
@@ -1072,11 +1074,11 @@ void StudioApp::render_welcome_stage_() {
     card.gap = 12.0f;
     card.align_x = etch::AlignX::Center;
     card.background = palette_.surface;
-    card.border_color = palette_.dark ? palette_.primary : palette_.ink;
-    card.border_width = 1.5f;
+    card.border_color = palette_.border_strong;
+    card.border_width = 1.0f;
     card.radius = etch::Corners::all(14.0f);
     card.continuous_corners = true;
-    apply_comic_card_shadows(card, palette_, 1.5f);
+    apply_studio_elevation(card, palette_, 1.3f);
     etch::begin_box(card);
 
     icons_.draw_logo(48.0f);
@@ -1326,11 +1328,40 @@ void StudioApp::render_bubble_tab_() {
     }
     const bool recognizing = state_.busy_translate_box() || state_.vision.save;
     const bool blocked = recognizing || state_.writing_page() || state_.retranslate_request;
+    const size_t translatable_total = (page_nodes.size() > static_cast<size_t>(kept))
+        ? (page_nodes.size() - static_cast<size_t>(kept)) : 0u;
     const auto count_label = tr_cstr(lang, "已译 ", "Translated ") + std::to_string(filled) + " / " +
-                             std::to_string(page_nodes.size() - kept);
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8, .align_y = etch::AlignY::Center, .wrap = true});
-    etch::text(to_etch_str(count_label), {.color = palette_.ink, .font_size_px = 13, .font_id = fonts_.bold});
+                             std::to_string(translatable_total);
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6, .align_y = etch::AlignY::Center, .wrap = true});
+    etch::text(to_etch_str(count_label), {.color = palette_.ink, .font_size_px = 12.5f, .font_id = fonts_.bold,
+                                          .opentype_flags = etch::OpenTypeFlag_TabularNums});
+    if (translatable_total > 0u) {
+        const float done_frac = std::clamp(static_cast<float>(filled) / static_cast<float>(translatable_total), 0.0f, 1.0f);
+        etch::progress_bar({
+            .id = etch::id("prismt_page_trans_prog"),
+            .fraction = done_frac,
+            .width = etch::Sizing::fixed(54.0f),
+            .height = etch::Sizing::fixed(5.0f),
+            .radius = etch::Corners::all(3.0f),
+            .track_color = palette_.border,
+            .fill_color = (filled >= static_cast<int>(translatable_total)) ? palette_.emerald : palette_.primary,
+        });
+    }
     etch::box({.width = etch::Sizing::grow()});
+    if (page_nodes.size() >= 2u) {
+        if (mini_icon_btn(etch::id("prismt_bubble_prev"), icons_.chevron_left, palette_.primary, palette_,
+                          tr_cstr(lang, "上一个气泡", "Previous bubble"))) {
+            const int n = static_cast<int>(page_nodes.size());
+            const int next_idx = (state_.selected_node_idx <= 0) ? (n - 1) : (state_.selected_node_idx - 1);
+            select_node_(next_idx);
+        }
+        if (mini_icon_btn(etch::id("prismt_bubble_next"), icons_.chevron_right, palette_.primary, palette_,
+                          tr_cstr(lang, "下一个气泡", "Next bubble"))) {
+            const int n = static_cast<int>(page_nodes.size());
+            const int next_idx = (state_.selected_node_idx + 1) % n;
+            select_node_(next_idx);
+        }
+    }
     if (state_.vision.fill_remaining) {
         if (comic_button(etch::id("vision_stop"), tr(lang, "本框完成后停止", "Stop after this box"), icons_.close,
                          ComicBtnStyle::Ghost, palette_, fonts_, nullptr, state_.viewport, false, 28.f))
@@ -1386,14 +1417,14 @@ void StudioApp::render_bubble_tab_() {
     etch::BoxDesc meta_card = {};
     meta_card.axis = etch::Axis::Col;
     meta_card.width = etch::Sizing::grow();
-    meta_card.padding = etch::Padding::all(10.0f);
-    meta_card.gap = 6.0f;
+    meta_card.padding = etch::Padding::xy(10.0f, 8.0f);
+    meta_card.gap = 5.0f;
     meta_card.background = palette_.surface;
-    meta_card.border_color = palette_.dark ? palette_.border_strong : palette_.ink;
-    meta_card.border_width = 1.25f;
-    meta_card.radius = etch::Corners::all(9.0f);
+    meta_card.border_color = palette_.border_strong;
+    meta_card.border_width = 1.0f;
+    meta_card.radius = etch::Corners::all(10.0f);
     meta_card.continuous_corners = true;
-    apply_comic_card_shadows(meta_card, palette_, 0.75f);
+    apply_studio_elevation(meta_card, palette_, 0.6f);
     etch::begin_box(meta_card);
 
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.0f, .align_y = etch::AlignY::Center, .wrap = true, .row_gap = 4.0f});
@@ -1446,6 +1477,8 @@ void StudioApp::render_bubble_tab_() {
         });
     }
 
+    const auto& shown = state_.node_draft.baseline;
+    const std::string raw_src = !shown.source_text.empty() ? shown.source_text : shown.ocr_text;
     etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 6.0f, .align_y = etch::AlignY::Center});
     etch::text(tr(lang, "源文 OCR", "SOURCE OCR"), {
         .color = palette_.ink_muted,
@@ -1463,6 +1496,11 @@ void StudioApp::render_bubble_tab_() {
         comic_badge(to_etch_str(lang_lbl), with_alpha(palette_.cyan, 26u), palette_.cyan,
                     with_alpha(palette_.cyan, 115u), fonts_);
     }
+    if (!raw_src.empty() && mini_icon_btn(etch::id("prismt_copy_src"), icons_.copy, palette_.primary, palette_,
+                                          tr_cstr(lang, "复制源文 OCR", "Copy source OCR"), 18.0f)) {
+        SDL_SetClipboardText(raw_src.c_str());
+        push_toast_(tr_cstr(lang, "已复制源文", "Source Copied"), raw_src, ToastLevel::Success, 2.2f);
+    }
     etch::end_box();
     etch::begin_box({
         .width = etch::Sizing::grow(),
@@ -1470,13 +1508,11 @@ void StudioApp::render_bubble_tab_() {
         .background = palette_.chrome,
         .border_color = palette_.border,
         .border_width = 1.0f,
-        .radius = etch::Corners::all(6.0f),
+        .radius = etch::Corners::all(7.0f),
     });
-    const auto& shown = state_.node_draft.baseline;
-    const std::string src_txt = !shown.source_text.empty() ? shown.source_text :
-        (!shown.ocr_text.empty() ? shown.ocr_text : tr_cstr(lang, "待识字 · 点击下方「识别当前框」", "Use Recognize box below"));
+    const std::string src_txt = !raw_src.empty() ? raw_src : tr_cstr(lang, "待识字 · 点击下方「识别当前框」", "Use Recognize box below");
     etch::text(to_etch_str(src_txt), {
-        .color = palette_.ink,
+        .color = raw_src.empty() ? palette_.ink_muted : palette_.ink,
         .font_size_px = 12.5f,
         .font_id = fonts_.sans,
         .wrap = true,
@@ -1521,7 +1557,7 @@ void StudioApp::render_bubble_tab_() {
     const etch::Color budget_col = (cur_chars > budget_max) ? palette_.danger
                                  : ((cur_chars >= budget_max - 2) ? palette_.amber : palette_.emerald);
 
-    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .align_y = etch::AlignY::Center});
+    etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 4.0f, .align_y = etch::AlignY::Center});
     etch::text(tr(lang, "译文排版 (Z1)", "LOCALIZED TEXT (Z1)"), {
         .color = palette_.ink,
         .font_size_px = 10.0f,
@@ -1542,6 +1578,19 @@ void StudioApp::render_bubble_tab_() {
         .wrap = false,
         .opentype_flags = etch::OpenTypeFlag_TabularNums,
     });
+    if (cur_chars > 0) {
+        if (mini_icon_btn(etch::id("prismt_copy_tgt"), icons_.copy, palette_.primary, palette_,
+                          tr_cstr(lang, "复制译文", "Copy translation"), 18.0f)) {
+            const std::string tgt_copy(state_.node_draft.target_text.data());
+            SDL_SetClipboardText(tgt_copy.c_str());
+            push_toast_(tr_cstr(lang, "已复制译文", "Translation Copied"), tgt_copy, ToastLevel::Success, 2.2f);
+        }
+        if (mini_icon_btn(etch::id("prismt_clear_tgt"), icons_.close, palette_.danger, palette_,
+                          tr_cstr(lang, "清空译文", "Clear translation"), 18.0f)) {
+            state_.node_draft.target_text[0] = '\0';
+            state_.node_draft.dirty = true;
+        }
+    }
     etch::end_box();
 
     auto& text_buffer = state_.node_draft.target_text;
@@ -1552,7 +1601,7 @@ void StudioApp::render_bubble_tab_() {
         text_buffer.data(),
         static_cast<uint32_t>(std::min<size_t>(text_buffer.size(), UINT32_MAX)),
         tr(lang, "输入本地化漫画台词...", "Enter localized manga dialogue..."),
-        palette_, fonts_, 76.0f);
+        palette_, fonts_, 66.0f);
     td.multiline = true;
     td.word_wrap = true;
     td.font_size_px = 13.0f;
@@ -2030,7 +2079,7 @@ void StudioApp::render_bubble_tab_() {
     if (comic_button(etch::id("prismt_btn_commit_z1"),
                      saving ? tr(lang, "正在保存本页…", "Saving page…") : to_etch_str(commit_label),
                      icons_.spark_vfx, ComicBtnStyle::Primary, palette_, fonts_, &fx_, state_.viewport,
-                     saving || recognizing || state_.retranslate_request, 34.0f, etch::str_lit("Ctrl+Enter"))) {
+                     saving || recognizing || state_.retranslate_request, 34.0f, etch::str_lit("Ctrl+Enter"), true)) {
         commit_node_edit_(false, true);
     }
 
@@ -2562,9 +2611,23 @@ void StudioApp::render_jobs_drawer_() {
         progress += tr_cstr(lang, " 页完成", " pages completed");
         if (running && job.eta_ms > 0) progress += std::string(tr_cstr(lang, " · 预计剩余 ", " · ETA ")) +
                                                    std::to_string((job.eta_ms + 999) / 1000) + " s";
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f, .align_y = etch::AlignY::Center});
         text_line(progress, palette_.ink, true);
+        if (job.total_units > 0) {
+            const float jfrac = std::clamp(static_cast<float>(job.completed_units) / static_cast<float>(job.total_units), 0.0f, 1.0f);
+            etch::progress_bar({
+                .id = etch::id("prismt_job_prog_bar"),
+                .fraction = jfrac,
+                .width = etch::Sizing::fixed(96.0f),
+                .height = etch::Sizing::fixed(5.0f),
+                .radius = etch::Corners::all(3.0f),
+                .track_color = palette_.border,
+                .fill_color = (job.status == "failed") ? palette_.danger : (running ? palette_.primary : palette_.emerald),
+            });
+        }
+        etch::end_box();
         if (running && (!job.current_stage.empty() || !job.current_file.empty())) {
-            text_line(std::string(tr_stage(lang, job.current_stage)) + " " + job.current_file, palette_.ink_secondary);
+            text_line(std::string(tr_stage(lang, job.current_stage)) + " · " + job.current_file, palette_.ink_secondary);
         }
         if (!job.error.empty() || !job.error_code.empty())
             text_line((job.error_code.empty() ? "" : "[" + job.error_code + "] ") + job.error, palette_.danger);
@@ -2602,13 +2665,43 @@ void StudioApp::render_jobs_drawer_() {
                 if (only_failed && unit.stage != "failed") continue;
                 if (visible_index++ < offset) continue;
                 if (visible_index > offset + page_size) break;
-                text_line("#" + std::to_string(unit.index + 1) + "  " + unit.filename + " · " +
-                          std::string(tr_stage(lang, unit.stage)), unit.stage == "failed" ? palette_.danger : palette_.ink);
-                if (!unit.error_code.empty() || !unit.error.empty())
-                    text_line((unit.error_code.empty() ? "" : "[" + unit.error_code + "] ") + unit.error, palette_.danger);
+                const bool unit_failed = (unit.stage == "failed");
+                const bool unit_done = (unit.stage == "page_done" || unit.stage == "done" || unit.stage == "completed");
+                const etch::Color st_col = unit_failed ? palette_.danger : (unit_done ? palette_.emerald : palette_.primary);
+                etch::begin_box({
+                    .axis = etch::Axis::Col,
+                    .width = etch::Sizing::grow(),
+                    .padding = etch::Padding::xy(9.0f, 6.0f),
+                    .gap = 3.0f,
+                    .background = palette_.canvas,
+                    .border_color = unit_failed ? with_alpha(palette_.danger, 110u) : palette_.border,
+                    .border_width = 1.0f,
+                    .radius = etch::Corners::all(7.0f),
+                });
+                etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f, .align_y = etch::AlignY::Center});
+                char idx_buf[16] = {};
+                std::snprintf(idx_buf, sizeof(idx_buf), "#%d", unit.index + 1);
+                etch::text(etch::str_cstr(idx_buf), {
+                    .color = palette_.ink_muted,
+                    .font_size_px = 11.0f,
+                    .font_id = fonts_.mono,
+                    .wrap = false,
+                    .opentype_flags = etch::OpenTypeFlag_TabularNums,
+                });
+                etch::text(to_etch_str(unit.filename), {
+                    .color = unit_failed ? palette_.danger : palette_.ink,
+                    .font_size_px = 11.5f,
+                    .font_id = fonts_.sans,
+                    .wrap = false,
+                    .ellipsis = true,
+                });
+                comic_badge(str_sv(tr_stage(lang, unit.stage)),
+                            with_alpha(st_col, palette_.dark ? 42u : 22u),
+                            st_col, with_alpha(st_col, 110u), fonts_);
+                etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
                 if (unit.page_id > 0 && job.work_id > 0 &&
                     comic_button(etch::id_index(detail_id, static_cast<uint32_t>(unit.index)),
-                        tr(lang,"打开书架页","Open page"), icons_.manga_page, ComicBtnStyle::Secondary,
+                        tr(lang, "打开页", "Open"), icons_.manga_page, ComicBtnStyle::Ghost,
                         palette_, fonts_, &fx_, state_.viewport, false, 22)) {
                     const bool refresh_list = job.work_id != state_.selected_work_id || state_.pages_review_only;
                     state_.pages_review_only = false;
@@ -2616,6 +2709,10 @@ void StudioApp::render_jobs_drawer_() {
                     state_.left_tab = LeftDockTab::Pages;
                     select_page_(unit.page_id);
                 }
+                etch::end_box();
+                if (!unit.error_code.empty() || !unit.error.empty())
+                    text_line((unit.error_code.empty() ? "" : "[" + unit.error_code + "] ") + unit.error, palette_.danger);
+                etch::end_box();
             }
         }
         etch::end_box();

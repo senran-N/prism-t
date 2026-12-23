@@ -3457,7 +3457,7 @@ void StudioApp::render_title_bar_() {
                              .background = palette_.chrome,
                              .active_bg = palette_.surface,
                              .hover_bg = palette_.subtle_tint,
-                             .accent = palette_.impact,
+                             .accent = palette_.primary,
                              .text_color = palette_.ink_secondary,
                              .active_text_color = palette_.primary})) {
         etch::tab_item({.id = read_id, .label = tr(lang, "阅读", "Read"), .icon_id = icons_.manga_page});
@@ -3683,21 +3683,13 @@ void StudioApp::render_title_bar_() {
         lang_pill.align_y = etch::AlignY::Center;
         lang_pill.background = palette_.surface;
         lang_pill.hover_background = palette_.subtle_tint;
-        lang_pill.border_color = hov ? palette_.impact : (palette_.dark ? palette_.primary : palette_.ink);
-        lang_pill.border_width = 1.25f;
+        lang_pill.border_color = hov ? palette_.primary : palette_.border_strong;
+        lang_pill.border_width = 1.0f;
         lang_pill.radius = etch::Corners::all(999.0f);
         lang_pill.focusable = true;
         lang_pill.continuous_corners = true;
-        lang_pill.press_scale = 0.94f;
+        lang_pill.press_scale = 0.95f;
         lang_pill.transition = etch::SpringSpec::snappy();
-        lang_pill.shadow_count = 1u;
-        lang_pill.shadows[0] = etch::ShadowLayer{
-            .offset = {1.5f, 1.5f},
-            .blur_px = 0.0f,
-            .spread_px = 0.0f,
-            .color = palette_.offset_shadow,
-            .inset = false,
-        };
         etch::begin_box(lang_pill);
         const bool change_language = etch::button_behavior(kLangBtnId, tr(lang, "切换语言", "Switch language"));
         etch::text(tr(lang, "中", "EN"), {
@@ -4237,12 +4229,12 @@ void StudioApp::render_toasts_() {
         card.padding = etch::Padding::xy(10.0f, 9.0f);
         card.gap = 9.0f;
         card.align_y = etch::AlignY::Center;
-        card.background = palette_.surface;
-        card.border_color = palette_.dark ? stripe : palette_.ink;
-        card.border_width = 1.5f;
-        card.radius = etch::Corners::all(9.0f);
+        card.background = palette_.elevated;
+        card.border_color = with_alpha(stripe, palette_.dark ? 120u : 95u);
+        card.border_width = 1.0f;
+        card.radius = etch::Corners::all(10.0f);
         card.continuous_corners = true;
-        apply_comic_card_shadows(card, palette_, 0.9f);
+        apply_studio_elevation(card, palette_, 1.0f);
         etch::begin_box(card);
 
         etch::box({
@@ -4308,14 +4300,14 @@ void StudioApp::render_drag_drop_overlay_() {
     card.padding = etch::Padding::all(28.0f);
     card.gap = 10.0f;
     card.align_x = etch::AlignX::Center;
-    card.background = palette_.surface;
-    card.border_color = palette_.impact;
+    card.background = palette_.elevated;
+    card.border_color = palette_.primary;
     card.border_width = 2.0f;
     card.border_dash_px = 8.0f;
     card.border_gap_px = 5.0f;
     card.radius = etch::Corners::all(14.0f);
     card.continuous_corners = true;
-    apply_comic_card_shadows(card, palette_, 1.5f);
+    apply_studio_elevation(card, palette_, 1.5f);
     etch::begin_box(card);
 
     const UiLang lang = state_.ui_lang;

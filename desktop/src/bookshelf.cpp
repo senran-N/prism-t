@@ -157,8 +157,19 @@ void StudioApp::render_shelf_rows_() {
             else if (page) meta += tr_cstr(lang, "   ·   已读完", "   ·   Finished");
             if (single && work.review_count > 0)
                 meta += "   ·   " + std::to_string(work.review_count) + tr_cstr(lang, " 页待审", " to review");
-            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .align_y = etch::AlignY::Center});
-            etch::text(str_sv(meta), {.color = p.ink_secondary, .font_size_px = single ? 15.f : 13.f, .font_id = fonts_.sans});
+            etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 5.f, .align_y = etch::AlignY::Center});
+            etch::text(str_sv(meta), {.color = p.ink_secondary, .font_size_px = single ? 15.f : 12.5f, .font_id = fonts_.sans});
+            if (!single && work.review_count > 0) {
+                char rev_buf[24] = {};
+                if (lang == UiLang::Zh) {
+                    std::snprintf(rev_buf, sizeof(rev_buf), "%d 待审", work.review_count);
+                } else {
+                    std::snprintf(rev_buf, sizeof(rev_buf), "%d rev", work.review_count);
+                }
+                comic_badge(etch::str_cstr(rev_buf),
+                            with_alpha(p.amber, p.dark ? 44u : 24u),
+                            p.amber, with_alpha(p.amber, 130u), fonts_);
+            }
             bool edit = false;
             if (!single) {
                 etch::box({.width = etch::Sizing::grow()});

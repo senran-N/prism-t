@@ -355,13 +355,13 @@ void StudioApp::render_command_palette_(float opacity) {
     card.width = etch::Sizing::fixed(std::min(580.0f, std::max(360.0f, state_.viewport.x - 48.0f)));
     card.height = etch::Sizing::fit(0.0f, std::min(500.0f, state_.viewport.y - 120.0f));
     card.background = palette_.surface;
-    card.border_color = palette_.dark ? palette_.primary : palette_.ink;
-    card.border_width = 1.5f;
-    card.radius = etch::Corners::all(12.0f);
+    card.border_color = palette_.border_strong;
+    card.border_width = 1.0f;
+    card.radius = etch::Corners::all(13.0f);
     card.clip_children = true;
     card.continuous_corners = true;
     card.hitbox_behavior = etch::HitboxBehavior::BlockMouse;
-    apply_comic_card_shadows(card, palette_, 1.5f);
+    apply_studio_elevation(card, palette_, 1.5f);
     etch::begin_box(card);
 
     etch::set_a11y_override({
@@ -455,16 +455,16 @@ void StudioApp::render_command_palette_(float opacity) {
             .gap = 8.0f,
             .align_y = etch::AlignY::Center,
             .background = sel ? palette_.subtle_tint : etch::Color::transparent(),
-            .border_color = sel ? palette_.primary : etch::Color::transparent(),
+            .border_color = sel ? with_alpha(palette_.primary, palette_.dark ? 130u : 110u) : etch::Color::transparent(),
             .border_width = sel ? 1.0f : 0.0f,
-            .radius = etch::Corners::all(7.0f),
+            .radius = etch::Corners::all(8.0f),
             .continuous_corners = true,
         });
 
         etch::box({
             .width = etch::Sizing::fixed(3.0f),
             .height = etch::Sizing::fixed(16.0f),
-            .background = sel ? palette_.impact : etch::Color::transparent(),
+            .background = sel ? palette_.primary : etch::Color::transparent(),
             .radius = etch::Corners::all(1.5f),
         });
         etch::icon({.icon_id = e.icon_id, .size_px = 13.5f, .color = sel ? palette_.primary : palette_.ink_muted});
@@ -604,13 +604,13 @@ void StudioApp::render_import_modal_(float opacity) {
     card.width = etch::Sizing::fixed(std::min(560.0f, state_.viewport.x - 40.0f));
     card.height = etch::Sizing::fit(0.0f, state_.viewport.y - 60.0f);
     card.background = palette_.surface;
-    card.border_color = palette_.dark ? palette_.primary : palette_.ink;
-    card.border_width = 1.5f;
-    card.radius = etch::Corners::all(12.0f);
+    card.border_color = palette_.border_strong;
+    card.border_width = 1.0f;
+    card.radius = etch::Corners::all(13.0f);
     card.clip_children = true;
     card.continuous_corners = true;
     card.hitbox_behavior = etch::HitboxBehavior::BlockMouse;
-    apply_comic_card_shadows(card, palette_, 1.5f);
+    apply_studio_elevation(card, palette_, 1.5f);
     etch::begin_box(card);
 
     etch::set_a11y_override({
@@ -1053,13 +1053,13 @@ void StudioApp::render_settings_modal_(float opacity) {
     card.width = etch::Sizing::fixed(std::min(904.0f, std::max(540.0f, state_.viewport.x - 40.0f)));
     card.height = etch::Sizing::fixed(std::min(712.0f, std::max(420.0f, state_.viewport.y - 56.0f)));
     card.background = palette_.surface;
-    card.border_color = palette_.dark ? palette_.primary : palette_.ink;
-    card.border_width = 1.5f;
-    card.radius = etch::Corners::all(12.0f);
+    card.border_color = palette_.border_strong;
+    card.border_width = 1.0f;
+    card.radius = etch::Corners::all(13.0f);
     card.clip_children = true;
     card.continuous_corners = true;
     card.hitbox_behavior = etch::HitboxBehavior::BlockMouse;
-    apply_comic_card_shadows(card, palette_, 1.5f);
+    apply_studio_elevation(card, palette_, 1.5f);
     etch::begin_box(card);
 
     etch::set_a11y_override({
@@ -2151,13 +2151,13 @@ void StudioApp::render_about_modal_(float opacity) {
     card.width = etch::Sizing::fixed(std::min(560.0f, state_.viewport.x - 40.0f));
     card.height = etch::Sizing::fit(0.0f, state_.viewport.y - 60.0f);
     card.background = palette_.surface;
-    card.border_color = palette_.dark ? palette_.primary : palette_.ink;
-    card.border_width = 1.5f;
-    card.radius = etch::Corners::all(12.0f);
+    card.border_color = palette_.border_strong;
+    card.border_width = 1.0f;
+    card.radius = etch::Corners::all(13.0f);
     card.clip_children = true;
     card.continuous_corners = true;
     card.hitbox_behavior = etch::HitboxBehavior::BlockMouse;
-    apply_comic_card_shadows(card, palette_, 1.5f);
+    apply_studio_elevation(card, palette_, 1.5f);
     etch::begin_box(card);
 
     etch::set_a11y_override({
@@ -2375,6 +2375,44 @@ void StudioApp::render_about_modal_(float opacity) {
         .font_id = fonts_.sans,
         .wrap = true,
     });
+    etch::end_box();
+
+    // Keyboard Shortcuts Quick Reference Card
+    etch::begin_box({
+        .axis = etch::Axis::Col,
+        .width = etch::Sizing::grow(),
+        .padding = etch::Padding::all(12.0f),
+        .gap = 8.0f,
+        .background = palette_.canvas,
+        .border_color = palette_.border,
+        .border_width = 1.0f,
+        .radius = etch::Corners::all(10.0f),
+    });
+    etch::text(tr(lang, "常用快捷键速查", "KEYBOARD SHORTCUTS"), {
+        .color = palette_.ink,
+        .font_size_px = 11.0f,
+        .font_id = fonts_.bold,
+        .letter_spacing = 0.4f,
+    });
+    auto shortcut_row = [&](const char* keys, const char* desc_zh, const char* desc_en) {
+        etch::begin_box({.axis = etch::Axis::Row, .width = etch::Sizing::grow(), .gap = 8.0f, .align_y = etch::AlignY::Center});
+        etch::text(etch::str_cstr(tr_cstr(lang, desc_zh, desc_en)), {
+            .color = palette_.ink_secondary,
+            .font_size_px = 11.0f,
+            .font_id = fonts_.sans,
+            .wrap = false,
+        });
+        etch::box({.width = etch::Sizing::grow(), .height = etch::Sizing::fixed(1.0f)});
+        panel_controls::keycap_badge(etch::str_cstr(keys), palette_, fonts_);
+        etch::end_box();
+    };
+    shortcut_row("1 / 2 / 3 / 4 / 5", "切换视图：成图 / 原图 / 底图 / 斜切 / 差异", "Views: Final / Raw / Clean / Split / Diff");
+    shortcut_row("B / F / Z / N / 0", "气泡框 / 阅读流 / 放大镜 / 新建框 / 适应视口", "Boxes / Flow / Loupe / New Box / Fit");
+    shortcut_row("[ / ] / R", "上一页 / 下一页 / 沉浸阅读器", "Prev Page / Next Page / Reader");
+    shortcut_row("Ctrl+Enter", "提交本页气泡草稿并重渲 Z1", "Commit page bubble drafts & re-render Z1");
+    shortcut_row("Ctrl+Z / Ctrl+Shift+Z", "撤销 / 重做页面编辑", "Undo / Redo page edits");
+    shortcut_row("Ctrl+K / Ctrl+O / Ctrl+,", "命令面板 / 导入漫画 / 打开设置", "Command Palette / Import / Settings");
+    shortcut_row("Ctrl+Shift+L / G", "切换深浅主题 / 切换中英文界面", "Toggle Theme / Toggle Language");
     etch::end_box();
 
     etch::end_box();

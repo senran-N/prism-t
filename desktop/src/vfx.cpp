@@ -918,7 +918,8 @@ bool comic_button(
     etch::Vec2 viewport,
     bool disabled,
     float height_px,
-    etch::Str shortcut_hint) noexcept
+    etch::Str shortcut_hint,
+    bool full_width) noexcept
 {
     const bool is_hovered = !disabled && etch::hovered(elem_id);
     const bool is_pressed = !disabled && etch::pressed(elem_id);
@@ -936,42 +937,48 @@ bool comic_button(
     etch::Color bg = p.surface;
     etch::Color hover_bg = p.subtle_tint;
     etch::Color fg = p.ink;
-    etch::Color border = p.dark ? p.border_strong : p.ink;
-    float border_w = 1.5f;
-    bool has_offset_shadow = true;
+    etch::Color border = p.border_strong;
+    float border_w = 1.0f;
+    bool has_elevation = false;
+    etch::Color glow_color = {};
 
     switch (style) {
         case ComicBtnStyle::Primary:
             bg = p.primary;
             hover_bg = p.primary_hover;
             fg = etch::Color::white();
-            border = p.dark ? p.primary_hover : p.ink;
+            border = with_alpha(etch::Color::white(), p.dark ? 36u : 28u);
+            has_elevation = true;
+            glow_color = with_alpha(p.primary, p.dark ? 82u : 56u);
             break;
         case ComicBtnStyle::Secondary:
             bg = p.surface;
             hover_bg = p.subtle_tint;
             fg = p.ink;
-            border = p.dark ? p.border_strong : p.ink;
+            border = is_hovered ? p.primary : p.border_strong;
+            has_elevation = true;
+            glow_color = p.dark ? etch::Color::rgba8(4, 3, 14, 72) : etch::Color::rgba8(29, 26, 74, 16);
             break;
         case ComicBtnStyle::Accent:
             bg = p.impact;
-            hover_bg = etch::Color::lerp_oklab(p.impact, etch::Color::white(), 0.12f);
+            hover_bg = etch::Color::lerp_oklab(p.impact, etch::Color::white(), 0.10f);
             fg = etch::Color::white();
-            border = p.dark ? p.impact : p.ink;
+            border = with_alpha(etch::Color::white(), 32u);
+            has_elevation = true;
+            glow_color = with_alpha(p.impact, p.dark ? 84u : 58u);
             break;
         case ComicBtnStyle::Ghost:
             bg = etch::Color::transparent();
             hover_bg = p.subtle_tint;
             fg = is_hovered ? p.ink : p.ink_secondary;
-            border = is_hovered ? p.border_strong : etch::Color::transparent();
+            border = is_hovered ? p.border : etch::Color::transparent();
             border_w = is_hovered ? 1.0f : 0.0f;
-            has_offset_shadow = false;
             break;
         case ComicBtnStyle::Danger:
-            bg = p.danger;
-            hover_bg = etch::Color::lerp_oklab(p.danger, etch::Color::black(), 0.14f);
-            fg = etch::Color::white();
-            border = p.dark ? p.danger : p.ink;
+            bg = is_hovered ? p.danger : with_alpha(p.danger, p.dark ? 36u : 20u);
+            hover_bg = p.danger;
+            fg = is_hovered ? etch::Color::white() : p.danger;
+            border = is_hovered ? p.danger : with_alpha(p.danger, p.dark ? 115u : 95u);
             break;
     }
 
@@ -980,7 +987,7 @@ bool comic_button(
         hover_bg = bg;
         fg = p.ink_muted;
         border = p.border;
-        has_offset_shadow = false;
+        has_elevation = false;
     }
 
     const bool has_label = (label.chars != nullptr && label.length > 0u);
@@ -991,7 +998,7 @@ bool comic_button(
     etch::BoxDesc box = {};
     box.id = elem_id;
     box.axis = etch::Axis::Row;
-    box.width = etch::Sizing::fit();
+    box.width = full_width ? etch::Sizing::grow() : etch::Sizing::fit();
     box.height = etch::Sizing::fixed(height_px);
     box.padding = etch::Padding::xy(pad_x, 0.0f);
     box.gap = 6.0f;
@@ -1004,19 +1011,20 @@ bool comic_button(
     box.radius = etch::Corners::all(8.0f);
     box.continuous_corners = true;
     box.focusable = !disabled;
-    box.hover_scale = disabled ? 1.0f : 1.02f;
-    box.press_scale = disabled ? 1.0f : 0.96f;
+    box.hover_scale = disabled ? 1.0f : 1.01f;
+    box.press_scale = disabled ? 1.0f : 0.97f;
     box.transition = etch::SpringSpec::snappy();
-    box.opacity = disabled ? 0.65f : 1.0f;
+    box.opacity = disabled ? 0.62f : 1.0f;
 
-    if (has_offset_shadow) {
-        const float off = is_pressed ? 1.0f : 3.0f;
+    if (has_elevation) {
+        const float y_off = is_pressed ? 0.5f : 2.0f;
+        const float blur = is_pressed ? 3.0f : (style == ComicBtnStyle::Secondary ? 5.0f : 10.0f);
         box.shadow_count = 1u;
         box.shadows[0] = etch::ShadowLayer{
-            .offset = {off, off},
-            .blur_px = 0.0f,
-            .spread_px = 0.0f,
-            .color = p.offset_shadow,
+            .offset = {0.0f, y_off},
+            .blur_px = blur,
+            .spread_px = -1.0f,
+            .color = glow_color,
             .inset = false,
         };
     }
@@ -1135,9 +1143,9 @@ bool comic_pill_tab(
         pill.id = etch::id_index(tab_id, 0x7AB1u);
         pill.width = etch::Sizing::grow();
         pill.height = etch::Sizing::grow();
-        pill.background = p.surface;
-        pill.border_color = p.dark ? p.primary : p.ink;
-        pill.border_width = 1.5f;
+        pill.background = p.dark ? p.elevated : p.surface;
+        pill.border_color = p.dark ? with_alpha(p.primary, 130u) : p.border_strong;
+        pill.border_width = 1.0f;
         pill.radius = etch::Corners::all(7.0f);
         pill.continuous_corners = true;
         pill.hero_id = hero_group_id;
@@ -1148,16 +1156,16 @@ bool comic_pill_tab(
         pill.hitbox_behavior = etch::HitboxBehavior::Passthrough;
         pill.shadow_count = 1u;
         pill.shadows[0] = etch::ShadowLayer{
-            .offset = {2.0f, 2.0f},
-            .blur_px = 0.0f,
-            .spread_px = 0.0f,
-            .color = p.offset_shadow,
+            .offset = {0.0f, 1.5f},
+            .blur_px = 5.0f,
+            .spread_px = -1.0f,
+            .color = p.dark ? etch::Color::rgba8(4, 3, 14, 90) : etch::Color::rgba8(29, 26, 74, 20),
             .inset = false,
         };
         etch::box(pill);
     }
 
-    const etch::Color fg = active ? p.ink : (is_hovered ? p.ink : p.ink_muted);
+    const etch::Color fg = active ? (p.dark ? p.ink : p.primary) : (is_hovered ? p.ink : p.ink_muted);
     if (icon_id != etch::kInvalidIcon) {
         etch::icon({
             .icon_id = icon_id,
@@ -1178,9 +1186,9 @@ bool comic_pill_tab(
         char buf[24] = {};
         const int n = std::snprintf(buf, sizeof(buf), "%d", badge_count);
         if (n > 0) {
-            const etch::Color b_bg = active ? p.impact : p.chrome;
-            const etch::Color b_fg = active ? etch::Color::white() : p.ink_secondary;
-            const etch::Color b_bd = active ? p.ink : p.border_strong;
+            const etch::Color b_bg = active ? with_alpha(p.primary, p.dark ? 70u : 28u) : p.chrome;
+            const etch::Color b_fg = active ? p.primary : p.ink_secondary;
+            const etch::Color b_bd = active ? with_alpha(p.primary, 90u) : p.border;
             comic_badge(etch::Str{buf, static_cast<uint32_t>(n), false}, b_bg, b_fg, b_bd, fonts);
         }
     }
